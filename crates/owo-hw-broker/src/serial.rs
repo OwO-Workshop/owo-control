@@ -1,0 +1,799 @@
+//! Native Apple Silicon USB CDC serial discovery (IOKit `IOSerialBSDClient`) and
+//! POSIX raw `115200 8N1` framing transport, plus an in-memory wire-level `MockHardwareTransport`.
+
+use std::ffi::{CString, c_char, c_int, c_short, c_void};
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::ptr;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::error::BrokerError;
+use crate::protocol::{
+    OWO_PROTOCOL_FRAME_DELIMITER, OWO_USB_DEFAULT_BAUD_RATE, OwoWireFrameType, SerialPortCandidate,
+    WireFrameStreamDecoder, build_hello_command, pack_wire_frame, select_terminal_serial_ports,
+    take_next_sequence, validate_hello_response_frame,
+};
+
+/// Transport seam abstracting OwO Terminal USB CDC Port 2 communication (`PROG-035`).
+pub trait HardwareTransport: Send {
+    /// Sends one Wire Protocol v1 JSON command and returns the matching decoded JSON response.
+    fn send_command(&mut self, command: &Value) -> Result<Value, BrokerError>;
+
+    /// Returns `true` when currently connected to a handshaken OwO Terminal.
+    fn is_connected(&self) -> bool;
+
+    /// Returns the active serial device path (or mock identifier), if connected.
+    fn port_path(&self) -> Option<&str>;
+
+    /// Drops the active hardware link cleanly.
+    fn disconnect(&mut self);
+}
+
+// --- Native macOS IOKit + POSIX termios serial transport ---
+
+const IO_MAIN_PORT_DEFAULT: u32 = 0;
+const IO_RETURN_SUCCESS: i32 = 0;
+const IO_REGISTRY_ITERATE_PARENTS_RECURSIVELY: u32 = 0x0000_0003;
+const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const CF_BOOLEAN_FALSE: u8 = 0;
+const CF_NUMBER_SINT32_TYPE: isize = 3;
+const CALLOUT_PATH_BUF_LEN: usize = 512;
+const SERIAL_POLL_SLICE_MS: c_int = 50;
+const SERIAL_RX_BUF_LEN: usize = 512;
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+    fn IOServiceGetMatchingServices(
+        main_port: u32,
+        matching: *mut c_void,
+        existing: *mut u32,
+    ) -> i32;
+    fn IOIteratorNext(iterator: u32) -> u32;
+    fn IOObjectRelease(object: u32) -> i32;
+    fn IORegistryEntryCreateCFProperty(
+        entry: u32,
+        key: *const c_void,
+        allocator: *const c_void,
+        options: u32,
+    ) -> *const c_void;
+    fn IORegistryEntrySearchCFProperty(
+        entry: u32,
+        plane: *const c_char,
+        key: *const c_void,
+        allocator: *const c_void,
+        options: u32,
+    ) -> *const c_void;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFStringCreateWithBytes(
+        alloc: *const c_void,
+        bytes: *const u8,
+        num_bytes: isize,
+        encoding: u32,
+        is_external_representation: u8,
+    ) -> *const c_void;
+    fn CFStringGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFStringGetCString(
+        the_string: *const c_void,
+        buffer: *mut c_char,
+        buffer_size: isize,
+        encoding: u32,
+    ) -> u8;
+    fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
+    fn CFRelease(cf: *const c_void);
+}
+
+enum OwnedNativeHandle {
+    IoObject(u32),
+    CfRef(*const c_void),
+}
+
+impl OwnedNativeHandle {
+    const fn as_cf_ptr(&self) -> *const c_void {
+        match *self {
+            Self::CfRef(ptr) => ptr,
+            Self::IoObject(_) => ptr::null(),
+        }
+    }
+}
+
+impl Drop for OwnedNativeHandle {
+    fn drop(&mut self) {
+        // SAFETY: Each variant uniquely owns a handle acquired from IOKit or CoreFoundation.
+        unsafe {
+            match *self {
+                Self::IoObject(obj) if obj != 0 => {
+                    let _ = IOObjectRelease(obj);
+                }
+                Self::CfRef(ptr) if !ptr.is_null() => CFRelease(ptr),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// # Safety
+/// Caller ensures `CoreFoundation` is linked (always true on `aarch64-apple-darwin`).
+unsafe fn create_cf_string(text: &str) -> Option<OwnedNativeHandle> {
+    let len = isize::try_from(text.len()).ok()?;
+    // SAFETY: `text.as_ptr()` is valid for `len` UTF-8 bytes; CFStringCreateWithBytes copies them.
+    let ptr = unsafe {
+        CFStringCreateWithBytes(
+            ptr::null(),
+            text.as_ptr(),
+            len,
+            CF_STRING_ENCODING_UTF8,
+            CF_BOOLEAN_FALSE,
+        )
+    };
+    if ptr.is_null() {
+        None
+    } else {
+        Some(OwnedNativeHandle::CfRef(ptr))
+    }
+}
+
+/// # Safety
+/// `cf_ref` must be null or a valid CoreFoundation object reference.
+unsafe fn cf_ref_to_string(cf_ref: *const c_void) -> Option<String> {
+    if cf_ref.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees `cf_ref` is a valid CFTypeRef; we check CFGetTypeID before decoding.
+    unsafe {
+        if CFGetTypeID(cf_ref) != CFStringGetTypeID() {
+            return None;
+        }
+        let mut buf = [0_i8; CALLOUT_PATH_BUF_LEN];
+        let ok = CFStringGetCString(
+            cf_ref,
+            buf.as_mut_ptr(),
+            buf.len() as isize,
+            CF_STRING_ENCODING_UTF8,
+        );
+        if ok == 0 {
+            return None;
+        }
+        let nul_pos = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let bytes: Vec<u8> = buf[..nul_pos].iter().map(|&b| b as u8).collect();
+        String::from_utf8(bytes).ok()
+    }
+}
+
+/// # Safety
+/// `cf_ref` must be null or a valid CoreFoundation object reference.
+unsafe fn cf_ref_to_u16(cf_ref: *const c_void) -> Option<u16> {
+    if cf_ref.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees `cf_ref` is a valid CFTypeRef; we verify CFNumberGetTypeID first.
+    unsafe {
+        if CFGetTypeID(cf_ref) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut value: i32 = 0;
+        let ok = CFNumberGetValue(
+            cf_ref,
+            CF_NUMBER_SINT32_TYPE,
+            (&raw mut value).cast::<c_void>(),
+        );
+        if ok == 0 {
+            return None;
+        }
+        u16::try_from(value).ok()
+    }
+}
+
+/// Enumerates local macOS USB serial ports directly via IOKit `IOSerialBSDClient` (zero subprocesses).
+#[must_use]
+pub fn enumerate_serial_ports() -> Vec<SerialPortCandidate> {
+    let mut candidates = Vec::new();
+    let Ok(service_class) = CString::new("IOSerialBSDClient") else {
+        return candidates;
+    };
+    let Ok(plane_name) = CString::new("IOService") else {
+        return candidates;
+    };
+
+    // SAFETY: All IOKit/CF objects are wrapped in `OwnedNativeHandle` RAII guards;
+    // `IOServiceMatching`'s returned dictionary is consumed by `IOServiceGetMatchingServices`.
+    unsafe {
+        let Some(callout_key) = create_cf_string("IOCalloutDevice") else {
+            return candidates;
+        };
+        let Some(vid_key) = create_cf_string("idVendor") else {
+            return candidates;
+        };
+
+        let matching = IOServiceMatching(service_class.as_ptr());
+        if matching.is_null() {
+            return candidates;
+        }
+        let mut raw_iterator: u32 = 0;
+        if IOServiceGetMatchingServices(IO_MAIN_PORT_DEFAULT, matching, &raw mut raw_iterator)
+            != IO_RETURN_SUCCESS
+            || raw_iterator == 0
+        {
+            return candidates;
+        }
+        let _iter_guard = OwnedNativeHandle::IoObject(raw_iterator);
+
+        loop {
+            let raw_service = IOIteratorNext(raw_iterator);
+            if raw_service == 0 {
+                break;
+            }
+            let _svc_guard = OwnedNativeHandle::IoObject(raw_service);
+
+            let callout_ref = OwnedNativeHandle::CfRef(IORegistryEntryCreateCFProperty(
+                raw_service,
+                callout_key.as_cf_ptr(),
+                ptr::null(),
+                0,
+            ));
+            let Some(path) = cf_ref_to_string(callout_ref.as_cf_ptr()) else {
+                continue;
+            };
+
+            let vid_ref = OwnedNativeHandle::CfRef(IORegistryEntrySearchCFProperty(
+                raw_service,
+                plane_name.as_ptr(),
+                vid_key.as_cf_ptr(),
+                ptr::null(),
+                IO_REGISTRY_ITERATE_PARENTS_RECURSIVELY,
+            ));
+
+            candidates.push(SerialPortCandidate {
+                path,
+                vendor_id: cf_ref_to_u16(vid_ref.as_cf_ptr()),
+            });
+        }
+    }
+
+    candidates
+}
+
+struct OpenSerialLink {
+    path: String,
+    file: File,
+    decoder: WireFrameStreamDecoder,
+}
+
+impl OpenSerialLink {
+    fn open(path: &str) -> Result<Self, BrokerError> {
+        let meta = std::fs::symlink_metadata(path).map_err(|source| BrokerError::Io {
+            path: path.into(),
+            source,
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_char_device() {
+            return Err(BrokerError::Transport(format!(
+                "{path} is not a non-symlink character serial device"
+            )));
+        }
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|source| BrokerError::Io {
+                path: path.into(),
+                source,
+            })?;
+
+        let fd_meta = file.metadata().map_err(|source| BrokerError::Io {
+            path: path.into(),
+            source,
+        })?;
+        if !fd_meta.file_type().is_char_device() {
+            return Err(BrokerError::Transport(format!(
+                "{path} is not a character serial device"
+            )));
+        }
+
+        configure_raw_termios(file.as_raw_fd(), path)?;
+        Ok(Self {
+            path: path.to_string(),
+            file,
+            decoder: WireFrameStreamDecoder::new(),
+        })
+    }
+
+    fn write_all_bounded(&mut self, bytes: &[u8], timeout: Duration) -> Result<(), BrokerError> {
+        let deadline = Instant::now() + timeout;
+        let mut written = 0usize;
+        while written < bytes.len() {
+            let remaining_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis();
+            if remaining_ms == 0 {
+                return Err(BrokerError::Timeout(timeout.as_millis() as u64));
+            }
+            let slice_ms = c_int::try_from(remaining_ms)
+                .unwrap_or(c_int::MAX)
+                .min(SERIAL_POLL_SLICE_MS);
+            let revents = poll_single_fd(self.file.as_raw_fd(), libc::POLLOUT, slice_ms)?;
+            if (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                return Err(BrokerError::Disconnected(
+                    "serial port hung up on write".into(),
+                ));
+            }
+            if (revents & libc::POLLOUT) == 0 {
+                continue;
+            }
+            match self.file.write(&bytes[written..]) {
+                Ok(0) => {
+                    return Err(BrokerError::Disconnected("zero-byte serial write".into()));
+                }
+                Ok(n) => written += n,
+                Err(e)
+                    if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(BrokerError::Transport(e.to_string())),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_response_for_seq(
+        &mut self,
+        expected_seq: u16,
+        timeout: Duration,
+    ) -> Result<Value, BrokerError> {
+        let deadline = Instant::now() + timeout;
+        let mut rx_buf = [0_u8; SERIAL_RX_BUF_LEN];
+        loop {
+            let remaining_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis();
+            if remaining_ms == 0 {
+                return Err(BrokerError::Timeout(timeout.as_millis() as u64));
+            }
+            let slice_ms = c_int::try_from(remaining_ms)
+                .unwrap_or(c_int::MAX)
+                .min(SERIAL_POLL_SLICE_MS);
+            let revents = poll_single_fd(self.file.as_raw_fd(), libc::POLLIN, slice_ms)?;
+            if (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                return Err(BrokerError::Disconnected(
+                    "serial port hung up on read".into(),
+                ));
+            }
+            if (revents & libc::POLLIN) == 0 {
+                continue;
+            }
+            match self.file.read(&mut rx_buf) {
+                Ok(0) => return Err(BrokerError::Disconnected("serial EOF".into())),
+                Ok(n) => {
+                    for item in self.decoder.feed(&rx_buf[..n]) {
+                        let Ok(frame) = item else {
+                            continue;
+                        };
+                        if frame.frame_type == OwoWireFrameType::Response
+                            && frame.sequence_id == expected_seq
+                        {
+                            let val: Value = serde_json::from_slice(&frame.payload)
+                                .map_err(|_| BrokerError::Framing)?;
+                            return Ok(val);
+                        }
+                    }
+                }
+                Err(e)
+                    if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(BrokerError::Transport(e.to_string())),
+            }
+        }
+    }
+}
+
+fn configure_raw_termios(fd: c_int, path: &str) -> Result<(), BrokerError> {
+    // SAFETY: `fd` is an open owned serial fd; `tio` is zero-initialized and populated by `tcgetattr`.
+    unsafe {
+        let mut tio: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &raw mut tio) != 0 {
+            return Err(BrokerError::Transport(format!(
+                "tcgetattr failed on {path}: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        libc::cfmakeraw(&raw mut tio);
+        tio.c_cflag &= !(libc::PARENB | libc::CSTOPB | libc::CSIZE | libc::CRTSCTS);
+        tio.c_cflag |= libc::CS8 | libc::CREAD | libc::CLOCAL;
+        if libc::cfsetspeed(&raw mut tio, libc::speed_t::from(OWO_USB_DEFAULT_BAUD_RATE)) != 0 {
+            return Err(BrokerError::Transport(format!(
+                "cfsetspeed failed on {path}: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        if libc::tcsetattr(fd, libc::TCSANOW, &raw const tio) != 0 {
+            return Err(BrokerError::Transport(format!(
+                "tcsetattr failed on {path}: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let mut dtr_flag = libc::TIOCM_DTR;
+        let _ = libc::ioctl(fd, libc::TIOCMBIS, &raw mut dtr_flag);
+    }
+    Ok(())
+}
+
+fn poll_single_fd(fd: c_int, events: c_short, timeout_ms: c_int) -> Result<c_short, BrokerError> {
+    loop {
+        let mut pfd = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid single-element `pollfd` for an open fd.
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+        if rc >= 0 {
+            return Ok(pfd.revents);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(BrokerError::Transport(err.to_string()));
+    }
+}
+
+/// Native macOS USB CDC transport holding exclusive ownership of OwO Terminal Port 2 (`VID 0x303A`).
+pub struct MacOsSerialTransport {
+    configured_port: Option<String>,
+    response_timeout: Duration,
+    next_seq: u16,
+    link: Option<OpenSerialLink>,
+}
+
+impl MacOsSerialTransport {
+    /// Creates a new disconnected macOS serial transport.
+    #[must_use]
+    pub fn new(configured_port: Option<String>, response_timeout: Duration) -> Self {
+        Self {
+            configured_port,
+            response_timeout,
+            next_seq: 1,
+            link: None,
+        }
+    }
+
+    fn ensure_connected(&mut self) -> Result<&mut OpenSerialLink, BrokerError> {
+        if self.link.is_none() {
+            let discovered = if self.configured_port.is_some() {
+                Vec::new()
+            } else {
+                enumerate_serial_ports()
+            };
+            let ranked = select_terminal_serial_ports(&discovered, self.configured_port.as_deref());
+            if ranked.is_empty() {
+                return Err(BrokerError::Disconnected(
+                    "no VID 0x303A /dev/cu.* port detected".into(),
+                ));
+            }
+
+            let mut last_err = "handshake failed".to_string();
+            for path in ranked {
+                let mut candidate = match OpenSerialLink::open(&path) {
+                    Ok(link) => link,
+                    Err(e) => {
+                        last_err = e.to_string();
+                        continue;
+                    }
+                };
+                let _ = candidate
+                    .write_all_bounded(&[OWO_PROTOCOL_FRAME_DELIMITER], self.response_timeout);
+                let seq = take_next_sequence(&mut self.next_seq);
+                let hello_payload =
+                    serde_json::to_vec(&build_hello_command()).map_err(|_| BrokerError::Framing)?;
+                let hello_wire = pack_wire_frame(OwoWireFrameType::Command, seq, &hello_payload)?;
+                if let Err(e) = candidate.write_all_bounded(&hello_wire, self.response_timeout) {
+                    last_err = e.to_string();
+                    continue;
+                }
+                match candidate.read_response_for_seq(seq, self.response_timeout) {
+                    Ok(resp) => {
+                        // Validate hello payload structure
+                        let payload_bytes =
+                            serde_json::to_vec(&resp).map_err(|_| BrokerError::Framing)?;
+                        let synthetic = crate::protocol::DecodedWireFrame {
+                            version: crate::protocol::OWO_PROTOCOL_VERSION_V1,
+                            frame_type: OwoWireFrameType::Response,
+                            sequence_id: seq,
+                            payload: payload_bytes,
+                        };
+                        if validate_hello_response_frame(&synthetic, seq).is_ok() {
+                            self.link = Some(candidate);
+                            break;
+                        }
+                        last_err = format!("{path} did not return valid OwO Terminal v1 hello ACK");
+                    }
+                    Err(e) => {
+                        last_err = e.to_string();
+                    }
+                }
+            }
+
+            if self.link.is_none() {
+                return Err(BrokerError::Disconnected(last_err));
+            }
+        }
+
+        self.link
+            .as_mut()
+            .ok_or_else(|| BrokerError::Disconnected("serial link unavailable".into()))
+    }
+}
+
+impl HardwareTransport for MacOsSerialTransport {
+    fn send_command(&mut self, command: &Value) -> Result<Value, BrokerError> {
+        let seq = take_next_sequence(&mut self.next_seq);
+        let payload = serde_json::to_vec(command).map_err(|_| BrokerError::Framing)?;
+        let wire = pack_wire_frame(OwoWireFrameType::Command, seq, &payload)?;
+        let timeout = self.response_timeout;
+
+        let link = self.ensure_connected()?;
+        if let Err(err) = link.write_all_bounded(&wire, timeout) {
+            self.link = None;
+            return Err(err);
+        }
+        match link.read_response_for_seq(seq, timeout) {
+            Ok(resp) => Ok(resp),
+            Err(err) => {
+                self.link = None;
+                Err(err)
+            }
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        self.link.is_some()
+    }
+
+    fn port_path(&self) -> Option<&str> {
+        self.link.as_ref().map(|l| l.path.as_str())
+    }
+
+    fn disconnect(&mut self) {
+        self.link = None;
+    }
+}
+
+// --- Wire-accurate in-memory MockHardwareTransport for deterministic integration tests ---
+
+/// Simulated OwO Terminal S1-Audio device state exercised via real COBS + CRC-16 wire framing.
+#[derive(Debug, Clone)]
+pub struct MockHardwareTransport {
+    port_label: String,
+    connected: bool,
+    next_seq: u16,
+    active_avatar: String,
+    subtitle: String,
+    card_active: bool,
+    card_title: Option<String>,
+    rgb_mode: String,
+    rgb_color: String,
+    rgb_brightness: u8,
+    foley_plays: u64,
+    frames_processed: u64,
+    host_decoder: WireFrameStreamDecoder,
+    device_decoder: WireFrameStreamDecoder,
+}
+
+impl Default for MockHardwareTransport {
+    fn default() -> Self {
+        Self::new("mock://vid-0x303a-port2")
+    }
+}
+
+impl MockHardwareTransport {
+    /// Creates a connected wire-accurate OwO Terminal S1-Audio mock transport.
+    #[must_use]
+    pub fn new(port_label: impl Into<String>) -> Self {
+        Self {
+            port_label: port_label.into(),
+            connected: true,
+            next_seq: 1,
+            active_avatar: "idle".into(),
+            subtitle: String::new(),
+            card_active: false,
+            card_title: None,
+            rgb_mode: "follow_avatar".into(),
+            rgb_color: "#7C5CFF".into(),
+            rgb_brightness: 65,
+            foley_plays: 0,
+            frames_processed: 0,
+            host_decoder: WireFrameStreamDecoder::new(),
+            device_decoder: WireFrameStreamDecoder::new(),
+        }
+    }
+
+    /// Returns total Wire Protocol v1 COBS frames processed by the mock device.
+    #[must_use]
+    pub const fn frames_processed(&self) -> u64 {
+        self.frames_processed
+    }
+
+    fn process_device_command(&mut self, req: &Value) -> Value {
+        let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
+        match cmd {
+            "hello" | "device.ping" => json!({
+                "ok": true,
+                "cmd": "hello",
+                "code": 0,
+                "protocol_version": 1,
+                "fw_version": "0.1.0-mock",
+                "hw_rev": "S1-Audio V3",
+                "board": "OwO-Terminal-S1-Audio-V3"
+            }),
+            "avatar.set" => {
+                if let Some(s) = req.get("state").and_then(Value::as_str) {
+                    self.active_avatar = s.to_string();
+                }
+                if let Some(sub) = req.get("subtitle").and_then(Value::as_str) {
+                    self.subtitle = sub.to_string();
+                }
+                let foley_played = req.get("foley").and_then(Value::as_str).is_some();
+                if foley_played {
+                    self.foley_plays += 1;
+                }
+                json!({
+                    "ok": true,
+                    "cmd": "avatar.set",
+                    "code": 0,
+                    "active_avatar": self.active_avatar,
+                    "subtitle": self.subtitle,
+                    "foley_played": foley_played
+                })
+            }
+            "foley.play" => {
+                let clip_id = req.get("clip_id").and_then(Value::as_str).unwrap_or("");
+                let vol = req.get("volume").and_then(Value::as_u64).unwrap_or(70);
+                self.foley_plays += 1;
+                json!({
+                    "ok": true,
+                    "cmd": "foley.play",
+                    "code": 0,
+                    "clip_id": clip_id,
+                    "played": true,
+                    "muted": false,
+                    "effective_volume": vol
+                })
+            }
+            "rgb.set" => {
+                if let Some(m) = req.get("mode").and_then(Value::as_str) {
+                    self.rgb_mode = m.to_string();
+                }
+                if let Some(c) = req.get("color").and_then(Value::as_str) {
+                    self.rgb_color = c.to_string();
+                }
+                if let Some(b) = req.get("brightness").and_then(Value::as_u64) {
+                    self.rgb_brightness = b as u8;
+                }
+                json!({
+                    "ok": true,
+                    "cmd": "rgb.set",
+                    "code": 0,
+                    "rgb_mode": self.rgb_mode,
+                    "rgb_color": self.rgb_color,
+                    "rgb_brightness": self.rgb_brightness,
+                    "rgb_cap_ma": 180,
+                    "rgb_est_ma": 84
+                })
+            }
+            "card.show" => {
+                self.card_active = true;
+                self.card_title = req.get("title").and_then(Value::as_str).map(String::from);
+                json!({
+                    "ok": true,
+                    "cmd": "card.show",
+                    "code": 0,
+                    "card_active": true,
+                    "title": self.card_title
+                })
+            }
+            "card.clear" => {
+                self.card_active = false;
+                self.card_title = None;
+                json!({
+                    "ok": true,
+                    "cmd": "card.clear",
+                    "code": 0,
+                    "card_active": false,
+                    "active_avatar": self.active_avatar
+                })
+            }
+            "device.info" => json!({
+                "ok": true,
+                "cmd": "device.info",
+                "code": 0,
+                "protocol_version": 1,
+                "fw_version": "0.1.0-mock",
+                "hw_rev": "S1-Audio V3",
+                "board": "OwO-Terminal-S1-Audio-V3",
+                "active_avatar": self.active_avatar,
+                "card_active": self.card_active,
+                "rgb_mode": self.rgb_mode,
+                "rgb_color": self.rgb_color,
+                "rgb_brightness": self.rgb_brightness,
+                "foley_plays": self.foley_plays,
+                "frames_processed": self.frames_processed
+            }),
+            other => json!({
+                "ok": false,
+                "cmd": other,
+                "code": 5,
+                "err": "ERR_UNKNOWN_COMMAND"
+            }),
+        }
+    }
+}
+
+impl HardwareTransport for MockHardwareTransport {
+    fn send_command(&mut self, command: &Value) -> Result<Value, BrokerError> {
+        if !self.connected {
+            return Err(BrokerError::Disconnected("mock device unplugged".into()));
+        }
+        // Exercise the exact Wire Protocol v1 COBS + CRC-16 encode -> decode -> response -> decode loop!
+        let seq = take_next_sequence(&mut self.next_seq);
+        let req_bytes = serde_json::to_vec(command).map_err(|_| BrokerError::Framing)?;
+        let req_wire = pack_wire_frame(OwoWireFrameType::Command, seq, &req_bytes)?;
+
+        let decoded_req = self
+            .device_decoder
+            .feed(&req_wire)
+            .into_iter()
+            .next()
+            .ok_or(BrokerError::Framing)??;
+        if decoded_req.frame_type != OwoWireFrameType::Command || decoded_req.sequence_id != seq {
+            return Err(BrokerError::Framing);
+        }
+        let parsed_req: Value =
+            serde_json::from_slice(&decoded_req.payload).map_err(|_| BrokerError::Framing)?;
+        self.frames_processed += 1;
+
+        let resp_val = self.process_device_command(&parsed_req);
+        let resp_bytes = serde_json::to_vec(&resp_val).map_err(|_| BrokerError::Framing)?;
+        let resp_wire = pack_wire_frame(OwoWireFrameType::Response, seq, &resp_bytes)?;
+
+        let decoded_resp = self
+            .host_decoder
+            .feed(&resp_wire)
+            .into_iter()
+            .next()
+            .ok_or(BrokerError::Framing)??;
+        if decoded_resp.frame_type != OwoWireFrameType::Response || decoded_resp.sequence_id != seq
+        {
+            return Err(BrokerError::Framing);
+        }
+        serde_json::from_slice(&decoded_resp.payload).map_err(|_| BrokerError::Framing)
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    fn port_path(&self) -> Option<&str> {
+        if self.connected {
+            Some(&self.port_label)
+        } else {
+            None
+        }
+    }
+
+    fn disconnect(&mut self) {
+        self.connected = false;
+    }
+}

@@ -127,6 +127,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "owo-fetch"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "owo-config",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "owo-hw-broker"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "owo-config",
+ "owo-ipc",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "owo-ipc"
 version = "0.1.0"
 dependencies = [

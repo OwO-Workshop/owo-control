@@ -1,0 +1,297 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use owo_hw_broker::{
+    BrokerError, BrokerExitReason, BrokerServerConfig, HardwareBroker, MockHardwareTransport,
+    OWO_PROTOCOL_MAX_COBS_BYTES, OWO_USB_ESPRESSIF_VENDOR_ID, OWO_USB_SILABS_CP2102N_VENDOR_ID,
+    OwoWireFrameType, SerialPortCandidate, WireFrameStreamDecoder, compute_crc16_ccitt_false,
+    decode_canonical_cobs, encode_canonical_cobs, is_forbidden_hardware_action, pack_wire_frame,
+    safe_hardware_tools, select_terminal_serial_ports, serve_broker_until, unpack_wire_frame,
+};
+use owo_ipc::RpcClient;
+use serde_json::{Value, json};
+
+static SOCK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn short_test_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    // Keep Unix domain socket paths short (< 103 bytes macOS sun_path cap) and off /tmp.
+    let base = std::env::var_os("OWO_TEST_SOCK_DIR")
+        .filter(|v| !v.is_empty() && v.len() < 55)
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("RUNNER_TEMP")
+                .filter(|v| !v.is_empty() && v.len() < 55)
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("target/s"));
+    fs::create_dir_all(&base)?;
+    let seq = SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = base.join(format!("b-{tag}-{}-{seq}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+fn wait_for_socket(sock: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    for _ in 0..80 {
+        if sock.exists() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Err(format!("timed out waiting for socket {}", sock.display()).into())
+}
+
+#[test]
+fn crc16_and_canonical_cobs_match_protocol_v1_spec() -> Result<(), Box<dyn std::error::Error>> {
+    // Official CRC-16/CCITT-FALSE test vector from owo-terminal/docs/PROTOCOL.md §3.3
+    assert_eq!(compute_crc16_ccitt_false(b"123456789"), 0x29B1);
+
+    // Canonical COBS: exact 254 non-zero bytes must NOT emit trailing 0x01
+    let run_254 = vec![0x42_u8; 254];
+    let enc_254 = encode_canonical_cobs(&run_254);
+    assert_eq!(enc_254.len(), 255);
+    assert_eq!(enc_254[0], 0xFF);
+    assert_eq!(decode_canonical_cobs(&enc_254, 4096)?, run_254);
+
+    // Pack + unpack roundtrip + stream decoder resync over chunked input
+    let payload = br#"{"cmd":"hello"}"#;
+    let wire = pack_wire_frame(OwoWireFrameType::Command, 42, payload)?;
+    assert_eq!(wire.last().copied(), Some(0x00));
+    let decoded = unpack_wire_frame(&wire[..wire.len() - 1])?;
+    assert_eq!(decoded.sequence_id, 42);
+    assert_eq!(decoded.frame_type, OwoWireFrameType::Command);
+    assert_eq!(decoded.payload, payload);
+
+    // Corrupted byte fails CRC check
+    let mut bad = wire[..wire.len() - 1].to_vec();
+    bad[2] ^= 0x01;
+    assert!(matches!(
+        unpack_wire_frame(&bad),
+        Err(BrokerError::CrcMismatch | BrokerError::Framing | BrokerError::UnsupportedVersion(_))
+    ));
+
+    // Stream decoder resyncs cleanly after leading 0x00 flush + oversized garbage
+    let mut stream = WireFrameStreamDecoder::new();
+    let mut noise = vec![0x00, 0x00];
+    noise.extend(vec![0x55_u8; OWO_PROTOCOL_MAX_COBS_BYTES + 10]);
+    noise.push(0x00);
+    noise.extend_from_slice(&wire);
+    let results = stream.feed(&noise);
+    assert_eq!(results.len(), 2);
+    assert!(matches!(results[0], Err(BrokerError::PayloadTooLarge)));
+    assert!(results[1].is_ok());
+    Ok(())
+}
+
+#[test]
+fn port_discovery_selects_vid_303a_and_excludes_cp2102n_10c4() {
+    let candidates = vec![
+        SerialPortCandidate {
+            path: "/dev/cu.Bluetooth-Incoming-Port".into(),
+            vendor_id: None,
+        },
+        SerialPortCandidate {
+            path: "/dev/cu.usbserial-1410".into(),
+            vendor_id: Some(OWO_USB_SILABS_CP2102N_VENDOR_ID),
+        },
+        SerialPortCandidate {
+            path: "/dev/tty.usbmodem14201".into(),
+            vendor_id: Some(OWO_USB_ESPRESSIF_VENDOR_ID),
+        },
+        SerialPortCandidate {
+            path: "/dev/cu.usbmodem14201".into(),
+            vendor_id: Some(OWO_USB_ESPRESSIF_VENDOR_ID),
+        },
+        SerialPortCandidate {
+            path: "/dev/cu.debug-console".into(),
+            vendor_id: Some(OWO_USB_ESPRESSIF_VENDOR_ID),
+        },
+    ];
+
+    let selected = select_terminal_serial_ports(&candidates, None);
+    assert_eq!(selected, vec!["/dev/cu.usbmodem14201".to_string()]);
+}
+
+#[test]
+fn broker_exposes_only_six_safe_tools_and_blocks_destructive_actions() {
+    let tools = safe_hardware_tools();
+    assert_eq!(tools.len(), 6);
+    let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "owo_hardware_set_avatar_state",
+            "owo_hardware_play_foley",
+            "owo_hardware_set_ambient_rgb",
+            "owo_hardware_show_status_card",
+            "owo_hardware_clear_card",
+            "owo_hardware_get_terminal_status",
+        ]
+    );
+    assert!(tools.iter().all(|t| !t.destructive));
+
+    for forbidden in [
+        "factory_wipe",
+        "system.factory_wipe",
+        "owo_hardware_factory_wipe",
+        "espflash",
+        "firmware_flash",
+        "vial_eeprom_write",
+        "bootloader_reset",
+    ] {
+        assert!(
+            is_forbidden_hardware_action(forbidden),
+            "expected {forbidden} to be permanently forbidden"
+        );
+    }
+}
+
+#[test]
+fn broker_multiplexes_concurrent_clients_cleanly_over_0600_unix_socket()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = short_test_dir("mux")?;
+    let cfg_dir = root.join("cfg");
+    let sock_dir = root.join("hw");
+    fs::create_dir_all(&cfg_dir)?;
+    fs::create_dir_all(&sock_dir)?;
+    fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700))?;
+
+    let sock_path = sock_dir.join("control.sock");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let broker = Arc::new(HardwareBroker::new(MockHardwareTransport::default()));
+    let server_cfg = BrokerServerConfig::new(sock_path.clone(), cfg_dir.clone(), None);
+
+    let broker_bg = Arc::clone(&broker);
+    let shutdown_bg = Arc::clone(&shutdown);
+    let server_thread =
+        thread::spawn(move || serve_broker_until(&server_cfg, broker_bg, shutdown_bg));
+
+    wait_for_socket(&sock_path)?;
+
+    // Verify 0600 socket and registered 0600 ~/.config/owo/services/hardware.json descriptor!
+    let sock_mode = fs::symlink_metadata(&sock_path)?.permissions().mode() & 0o777;
+    assert_eq!(sock_mode, 0o600);
+    let desc_path = cfg_dir.join("services").join("hardware.json");
+    assert!(desc_path.is_file());
+    let desc_mode = fs::symlink_metadata(&desc_path)?.permissions().mode() & 0o777;
+    assert_eq!(desc_mode, 0o600);
+    let desc_json: Value = serde_json::from_str(&fs::read_to_string(&desc_path)?)?;
+    assert_eq!(desc_json["service"], "hardware");
+    assert_eq!(
+        desc_json["socket_path"],
+        sock_path.to_string_lossy().as_ref()
+    );
+
+    // Exercise Service RPC v1 metadata & permanent refusal of factory_wipe over IPC.
+    {
+        let mut client = RpcClient::connect(&sock_path, Duration::from_secs(2))?;
+        let ping = client.ping()?;
+        assert!(ping.ok);
+        assert_eq!(ping.service, "hardware");
+        let desc = client.describe()?;
+        assert_eq!(desc.tools.len(), 6);
+        let wiped = client.call_tool("system.factory_wipe", json!({"confirm": "FACTORY_WIPE"}));
+        assert!(wiped.is_err(), "factory_wipe must be permanently refused");
+    }
+
+    // Spawn 6 concurrent clients issuing 10 mixed commands each (60 commands total) with zero contention.
+    let mut client_handles = Vec::new();
+    for worker_idx in 0..6usize {
+        let sock_clone = sock_path.clone();
+        client_handles.push(thread::spawn(move || -> Result<(), String> {
+            let mut client = RpcClient::connect(&sock_clone, Duration::from_secs(3))
+                .map_err(|e| e.to_string())?;
+            for iter in 0..10usize {
+                let res = match (worker_idx + iter) % 6 {
+                    0 => client.call_tool(
+                        "owo_hardware_set_avatar_state",
+                        json!({"state": "working", "subtitle": format!("w{worker_idx}-{iter}")}),
+                    ),
+                    1 => client.call_tool(
+                        "owo_hardware_play_foley",
+                        json!({"clip_id": "click_confirm", "volume": 75}),
+                    ),
+                    2 => client.call_tool(
+                        "owo_hardware_set_ambient_rgb",
+                        json!({"mode": "solid", "color": "#C8A86B", "brightness": 80}),
+                    ),
+                    3 => client.call_tool(
+                        "owo_hardware_show_status_card",
+                        json!({"title": format!("Card {worker_idx}"), "progress": 50}),
+                    ),
+                    4 => client.call_tool("owo_hardware_clear_card", json!({})),
+                    _ => client.call_tool("owo_hardware_get_terminal_status", json!({})),
+                }
+                .map_err(|e| e.to_string())?;
+                if res.is_error {
+                    return Err(format!("unexpected tool error: {:?}", res.content));
+                }
+                let text = res.content.first().map(|c| c.text.as_str()).unwrap_or("");
+                let body: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+                if body.get("ok").and_then(Value::as_bool) != Some(true) {
+                    return Err(format!("expected ok=true device response, got {body}"));
+                }
+            }
+            Ok(())
+        }));
+    }
+
+    for h in client_handles {
+        let outcome = h.join().map_err(|_| "client thread panicked")?;
+        outcome.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    }
+
+    assert_eq!(broker.commands_served(), 60);
+
+    // Verify clean shutdown & socket cleanup
+    shutdown.store(true, Ordering::Release);
+    let reason = server_thread
+        .join()
+        .map_err(|_| "server thread panicked")??;
+    assert_eq!(reason, BrokerExitReason::ShutdownRequested);
+    assert!(!sock_path.exists());
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn broker_auto_exits_cleanly_on_idle_timeout() -> Result<(), Box<dyn std::error::Error>> {
+    let root = short_test_dir("idle")?;
+    let cfg_dir = root.join("cfg");
+    let sock_dir = root.join("hw");
+    fs::create_dir_all(&cfg_dir)?;
+    fs::create_dir_all(&sock_dir)?;
+    fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700))?;
+
+    let sock_path = sock_dir.join("control.sock");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let broker = Arc::new(HardwareBroker::new(MockHardwareTransport::default()));
+    let server_cfg =
+        BrokerServerConfig::new(sock_path.clone(), cfg_dir, Some(Duration::from_millis(120)));
+
+    let server_thread = thread::spawn(move || serve_broker_until(&server_cfg, broker, shutdown));
+    wait_for_socket(&sock_path)?;
+
+    {
+        let mut client = RpcClient::connect(&sock_path, Duration::from_secs(2))?;
+        assert!(client.ping()?.ok);
+    }
+
+    let reason = server_thread
+        .join()
+        .map_err(|_| "server thread panicked")??;
+    assert_eq!(reason, BrokerExitReason::IdleTimeout);
+    assert!(!sock_path.exists());
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
