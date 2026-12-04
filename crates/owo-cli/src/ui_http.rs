@@ -1,7 +1,7 @@
 //! Isolated local-only HTTP/1.1 transports for `owo ui`.
 //!
-//! - **Transport A (`UiUnixServer`):** `0600` `AF_UNIX` socket verified by `getpeereid()` +
-//!   `LOCAL_PEERTOKEN` via `owo-ipc` (zero TCP ports, for `OwO Mux` `owo-ui://` `WKWebView`).
+//! - **Transport A (`UiUnixServer`):** `0600` `AF_UNIX` socket verified by `getpeereid()`
+//!   (`owo-ipc`, zero TCP ports, for `OwO Mux` `owo-ui://` `WKWebView`).
 //! - **Transport B (`UiLoopbackServer`):** Strictly ephemeral loopback-only `TcpListener`
 //!   (`127.0.0.1:0`) protected by `ui_guard` (`Host`/`Origin` allowlist, 32-hex CSPRNG
 //!   `X-OwO-Token`, strict CSP, 64 KiB body cap, idle/close auto-exit).
@@ -9,7 +9,7 @@
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,11 +20,12 @@ use crate::ui_api::UiAppState;
 use crate::ui_approvals::generate_csprng_hex;
 use crate::ui_assets::{embedded_asset, render_index_html};
 use crate::ui_guard::{
-    Denial, MAX_HEADER_BYTES, Method, Request, Route, STRICT_CSP, ServerGuard, TransportMode,
-    UiSurface, route, validate_loopback_addr,
+    Denial, MAX_HEADER_BYTES, Method, Request, Route, STRICT_CSP, TransportMode, UiSurface,
+    is_valid_header_name, route, validate_loopback_addr,
 };
 
-const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(3);
+const CONNECTION_TOTAL_DEADLINE: Duration = Duration::from_secs(5);
+const CONNECTION_READ_SLICE: Duration = Duration::from_millis(250);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const DEFAULT_BROWSER_IDLE_SECS: u64 = 600;
 const DEFAULT_UNIX_IDLE_SECS: u64 = 1800;
@@ -73,7 +74,7 @@ impl UiLoopbackServer {
         &self.token
     }
 
-    /// Builds the browser launch URL using URL-fragment token handoff (never sent in HTTP headers/logs).
+    /// Builds the browser launch URL using URL-fragment token handoff (never sent in HTTP requests).
     #[must_use]
     pub fn url_for_surface(&self, surface: UiSurface) -> String {
         format!(
@@ -86,11 +87,9 @@ impl UiLoopbackServer {
 
     /// Serves requests until `/api/bye` or `idle_timeout` elapses.
     pub fn serve(self) -> Result<(), String> {
-        let guard = ServerGuard {
-            mode: TransportMode::Loopback {
-                port: self.port,
-                token: &self.token,
-            },
+        let mode = TransportMode::Loopback {
+            port: self.port,
+            token: &self.token,
         };
         let mut last_activity = Instant::now();
 
@@ -102,10 +101,11 @@ impl UiLoopbackServer {
                     }
                     last_activity = Instant::now();
                     let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(CONNECTION_IO_TIMEOUT));
-                    let _ = stream.set_write_timeout(Some(CONNECTION_IO_TIMEOUT));
+                    let deadline = Instant::now() + CONNECTION_TOTAL_DEADLINE;
+                    let _ = stream.set_read_timeout(Some(CONNECTION_READ_SLICE));
+                    let _ = stream.set_write_timeout(Some(CONNECTION_TOTAL_DEADLINE));
                     if matches!(
-                        handle_http_stream(&mut stream, &guard, &self.state),
+                        handle_http_stream(&mut stream, mode, &self.state, deadline),
                         Ok(true)
                     ) {
                         return Ok(());
@@ -157,20 +157,21 @@ impl UiUnixServer {
 
     /// Serves peer-verified `AF_UNIX` requests until `/api/bye` or `idle_timeout` elapses.
     pub fn serve(self) -> Result<(), String> {
-        let guard = ServerGuard {
-            mode: TransportMode::UnixSocket,
-        };
+        let mode = TransportMode::UnixSocket;
         let mut last_activity = Instant::now();
 
         loop {
             match self.listener.accept_verified() {
                 Ok((mut stream, _peer)) => {
+                    // shortcut: enforces getpeereid() same-UID via owo-ipc; add SecCodeCopyGuestWithAttributes
+                    // designated-requirement check on peer.audit_token once Developer ID distribution ships.
                     last_activity = Instant::now();
                     let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(CONNECTION_IO_TIMEOUT));
-                    let _ = stream.set_write_timeout(Some(CONNECTION_IO_TIMEOUT));
+                    let deadline = Instant::now() + CONNECTION_TOTAL_DEADLINE;
+                    let _ = stream.set_read_timeout(Some(CONNECTION_READ_SLICE));
+                    let _ = stream.set_write_timeout(Some(CONNECTION_TOTAL_DEADLINE));
                     if matches!(
-                        handle_http_stream(&mut stream, &guard, &self.state),
+                        handle_http_stream(&mut stream, mode, &self.state, deadline),
                         Ok(true)
                     ) {
                         return Ok(());
@@ -192,7 +193,21 @@ impl UiUnixServer {
     }
 }
 
+/// Resolves `owo-mux` from explicit known local install locations (avoids untrusted `$PATH` hijack).
+fn resolve_owo_mux_binary() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let h = PathBuf::from(home);
+        candidates.push(h.join(".local").join("bin").join("owo-mux"));
+        candidates.push(h.join(".cargo").join("bin").join("owo-mux"));
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/bin/owo-mux"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 /// Checks if `OwO Mux` is live and attempts to open `surface` inside its terminal-space `WKWebView`.
+///
+/// Always redirects stdio to null so calling this from `owo mcp` never corrupts JSON-RPC streams.
 #[must_use]
 pub fn try_open_in_mux(surface: UiSurface, runtime_dir: &Path) -> bool {
     let candidates = [
@@ -209,15 +224,39 @@ pub fn try_open_in_mux(surface: UiSurface, runtime_dir: &Path) -> bool {
         return false;
     }
 
-    Command::new("owo-mux")
+    let Some(bin) = resolve_owo_mux_binary() else {
+        return false;
+    };
+
+    let Ok(mut child) = Command::new(bin)
         .arg("ctl")
         .arg("ui")
         .arg("open")
         .arg("--surface")
         .arg(surface.as_str())
-        .status()
-        .map(|st| st.success())
-        .unwrap_or(false)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Executes `owo ui ...` CLI subcommand.
@@ -295,7 +334,12 @@ pub fn run_ui_command(
         server.port()
     );
     if !no_open {
-        let _ = Command::new("/usr/bin/open").arg(&url).status();
+        let _ = Command::new("/usr/bin/open")
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     } else {
         println!("Open in browser: {url}");
     }
@@ -357,10 +401,11 @@ fn ui_usage() -> &'static str {
 
 fn handle_http_stream<S: Read + Write>(
     stream: &mut S,
-    guard: &ServerGuard<'_>,
+    mode: TransportMode<'_>,
     state: &UiAppState,
+    deadline: Instant,
 ) -> Result<bool, String> {
-    let (header_bytes, leftover) = match read_header_block(stream) {
+    let (header_bytes, leftover) = match read_header_block(stream, deadline) {
         Ok(pair) => pair,
         Err(denial) => {
             let _ = write_denial(stream, denial);
@@ -378,13 +423,18 @@ fn handle_http_stream<S: Read + Write>(
         let _ = write_denial(stream, Denial::BadRequest);
         return Ok(false);
     };
-    let mut parts = req_line.split_whitespace();
+    if req_line.contains(['\r', '\n']) {
+        let _ = write_denial(stream, Denial::BadRequest);
+        return Ok(false);
+    }
+
+    let mut parts = req_line.split(' ');
     let (Some(method_str), Some(target), Some(proto)) = (parts.next(), parts.next(), parts.next())
     else {
         let _ = write_denial(stream, Denial::BadRequest);
         return Ok(false);
     };
-    if parts.next().is_some() || !proto.starts_with("HTTP/1.") {
+    if parts.next().is_some() || target.is_empty() || (proto != "HTTP/1.1" && proto != "HTTP/1.0") {
         let _ = write_denial(stream, Denial::BadRequest);
         return Ok(false);
     }
@@ -402,21 +452,42 @@ fn handle_http_stream<S: Read + Write>(
     let mut has_transfer_encoding = false;
 
     for line in lines {
-        if line.is_empty() {
-            continue;
+        if line.is_empty() || line.contains(['\r', '\n']) {
+            let _ = write_denial(stream, Denial::BadRequest);
+            return Ok(false);
         }
         let Some((name, value)) = line.split_once(':') else {
             let _ = write_denial(stream, Denial::BadRequest);
             return Ok(false);
         };
+        if !is_valid_header_name(name) {
+            let _ = write_denial(stream, Denial::BadRequest);
+            return Ok(false);
+        }
         let trimmed = value.trim();
         if name.eq_ignore_ascii_case("host") {
+            if host_header.is_some() {
+                let _ = write_denial(stream, Denial::BadRequest);
+                return Ok(false);
+            }
             host_header = Some(trimmed);
         } else if name.eq_ignore_ascii_case("origin") {
+            if origin_header.is_some() {
+                let _ = write_denial(stream, Denial::BadRequest);
+                return Ok(false);
+            }
             origin_header = Some(trimmed);
         } else if name.eq_ignore_ascii_case("x-owo-token") {
+            if token_header.is_some() {
+                let _ = write_denial(stream, Denial::BadRequest);
+                return Ok(false);
+            }
             token_header = Some(trimmed);
         } else if name.eq_ignore_ascii_case("content-length") {
+            if content_length_header.is_some() {
+                let _ = write_denial(stream, Denial::BadRequest);
+                return Ok(false);
+            }
             content_length_header = Some(trimmed);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             has_transfer_encoding = true;
@@ -433,7 +504,7 @@ fn handle_http_stream<S: Read + Write>(
         has_transfer_encoding,
     };
 
-    let routed = match route(&req, guard) {
+    let routed = match route(&req, mode) {
         Ok(r) => r,
         Err(denial) => {
             let _ = write_denial(stream, denial);
@@ -442,18 +513,12 @@ fn handle_http_stream<S: Read + Write>(
     };
 
     match routed {
-        Route::Index {
-            surface,
-            inject_token,
-        } => {
-            let (theme, tok_opt) = match guard.mode {
-                TransportMode::UnixSocket => (state.current_theme_preset(), None),
-                TransportMode::Loopback { token, .. } if inject_token => {
-                    (state.current_theme_preset(), Some(token))
-                }
-                TransportMode::Loopback { .. } => ("owo_brass", None),
+        Route::Index { surface } => {
+            let theme = match mode {
+                TransportMode::UnixSocket => state.current_theme_preset(),
+                TransportMode::Loopback { .. } => "owo_brass",
             };
-            let html = render_index_html(surface, theme, tok_opt);
+            let html = render_index_html(surface, theme);
             write_http_response(
                 stream,
                 200,
@@ -477,7 +542,7 @@ fn handle_http_stream<S: Read + Write>(
             endpoint,
             body_length,
         } => {
-            let body = match read_exact_body(stream, leftover, body_length) {
+            let body = match read_exact_body(stream, leftover, body_length, deadline) {
                 Ok(b) => b,
                 Err(_) => {
                     let _ = write_denial(stream, Denial::BadRequest);
@@ -498,25 +563,43 @@ fn handle_http_stream<S: Read + Write>(
     }
 }
 
-fn read_header_block<R: Read>(stream: &mut R) -> Result<(Vec<u8>, Vec<u8>), Denial> {
+fn read_header_block<R: Read>(
+    stream: &mut R,
+    deadline: Instant,
+) -> Result<(Vec<u8>, Vec<u8>), Denial> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
 
     loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos > MAX_HEADER_BYTES {
+                return Err(Denial::PayloadTooLarge);
+            }
             let leftover = buf[pos + 4..].to_vec();
             buf.truncate(pos);
             return Ok((buf, leftover));
         }
-        if buf.len() >= MAX_HEADER_BYTES {
+        if buf.len() > MAX_HEADER_BYTES + 4 {
             return Err(Denial::PayloadTooLarge);
         }
-        let n = stream.read(&mut chunk).map_err(|_| Denial::BadRequest)?;
-        if n == 0 {
+        if Instant::now() >= deadline {
             return Err(Denial::BadRequest);
         }
-        let allowed = (MAX_HEADER_BYTES + 4).saturating_sub(buf.len());
-        buf.extend_from_slice(&chunk[..n.min(allowed)]);
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err(Denial::BadRequest),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Err(Denial::BadRequest),
+        }
     }
 }
 
@@ -524,6 +607,7 @@ fn read_exact_body<R: Read>(
     stream: &mut R,
     leftover: Vec<u8>,
     expected_len: usize,
+    deadline: Instant,
 ) -> Result<Vec<u8>, io::Error> {
     if expected_len == 0 {
         return Ok(Vec::new());
@@ -533,10 +617,37 @@ fn read_exact_body<R: Read>(
     }
     let mut body = Vec::with_capacity(expected_len);
     body.extend_from_slice(&leftover);
-    let remaining = expected_len - body.len();
-    let mut rest = vec![0u8; remaining];
-    stream.read_exact(&mut rest)?;
-    body.extend_from_slice(&rest);
+    while body.len() < expected_len {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request deadline exceeded",
+            ));
+        }
+        let need = expected_len - body.len();
+        let mut chunk = [0u8; 4096];
+        let cap = chunk.len().min(need);
+        match stream.read(&mut chunk[..cap]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated HTTP body",
+                ));
+            }
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
     Ok(body)
 }
 

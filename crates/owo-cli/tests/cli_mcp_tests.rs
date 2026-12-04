@@ -470,21 +470,21 @@ fn status_doctor_and_config_cli_commands_work_end_to_end() -> Result<(), Box<dyn
     )?;
     assert!(env_out.contains("export OWO_THEME_PRESET='midnight'"));
 
-    // Create a mock OwO Control.app bundle with Info.plist OwOComponent dict.
-    let contents = env.apps_dir.join("OwO Control.app").join("Contents");
+    // Create a mock OwO Mux.app bundle with Info.plist OwOComponent dict.
+    let contents = env.apps_dir.join("OwO Mux.app").join("Contents");
     fs::create_dir_all(&contents)?;
     let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key>
-  <string>dev.constdecimalserrno.owo-control</string>
+  <string>dev.constdecimalserrno.owo-mux</string>
   <key>CFBundleShortVersionString</key>
   <string>0.1.0</string>
   <key>OwOComponent</key>
   <dict>
     <key>product_id</key>
-    <string>control</string>
+    <string>mux</string>
     <key>schema_version</key>
     <integer>1</integer>
   </dict>
@@ -511,8 +511,8 @@ fn status_doctor_and_config_cli_commands_work_end_to_end() -> Result<(), Box<dyn
     )
     .map_err(|e| format!("status failed: {e}"))?;
     let status_txt = render_status_text(&status);
-    assert!(status_txt.contains("OwO Control.app"));
-    assert!(status_txt.contains("product=control"));
+    assert!(status_txt.contains("OwO Mux.app"));
+    assert!(status_txt.contains("product=mux"));
     assert!(
         status
             .discovery

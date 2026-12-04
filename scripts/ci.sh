@@ -26,17 +26,17 @@ if [ -f "Cargo.lock" ] && grep -nE "$BANNED_CRATES" Cargo.lock; then
   echo "ERROR: Banned network/async crate detected in Cargo.lock!" >&2
   exit 1
 fi
-if grep -rnE --exclude-dir=target '\bUdpSocket\b' crates/; then
+if git grep -nE '\bUdpSocket\b' -- 'crates/'; then
   echo "ERROR: UDP socket usage detected in crates/!" >&2
   exit 1
 fi
 # Isolate loopback-only std::net::TcpListener strictly to crates/owo-cli/src/ui_http.rs (and its integration tests).
-if grep -rnE --exclude-dir=target --exclude='ui_http.rs' --exclude='ui_server_tests.rs' '\b(TcpStream|TcpListener)\b' crates/; then
+if git grep -nE '\b(TcpStream|TcpListener)\b' -- 'crates/' ':!crates/owo-cli/src/ui_http.rs' ':!crates/owo-cli/tests/ui_server_tests.rs'; then
   echo "ERROR: TCP socket usage outside isolated crates/owo-cli/src/ui_http.rs!" >&2
   exit 1
 fi
 if [ -f "crates/owo-cli/src/ui_http.rs" ]; then
-  if grep -nE 'TcpStream::connect|0\.0\.0\.0|\[::\]' crates/owo-cli/src/ui_http.rs; then
+  if grep -nE '\bTcpStream\b|UNSPECIFIED|ToSocketAddrs|0\.0\.0\.0|\[::\]' crates/owo-cli/src/ui_http.rs; then
     echo "ERROR: Outbound TCP connect or non-loopback bind detected in ui_http.rs!" >&2
     exit 1
   fi

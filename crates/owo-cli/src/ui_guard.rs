@@ -110,16 +110,10 @@ pub enum Method {
 /// Active transport security context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportMode<'a> {
-    /// Transport A: `0600` `AF_UNIX` socket verified by `getpeereid()` + `LOCAL_PEERTOKEN`.
+    /// Transport A: `0600` `AF_UNIX` socket verified by `getpeereid()` (`owo-ipc`).
     UnixSocket,
     /// Transport B: Ephemeral `127.0.0.1:<port>` loopback with 32-hex CSPRNG session token.
     Loopback { port: u16, token: &'a str },
-}
-
-/// Guard configuration for a running server instance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ServerGuard<'a> {
-    pub mode: TransportMode<'a>,
 }
 
 /// Parsed HTTP request metadata inspected before reading body or dispatching.
@@ -154,7 +148,6 @@ pub enum ApiEndpoint {
 pub enum Route {
     Index {
         surface: UiSurface,
-        inject_token: bool,
     },
     Static(String),
     Api {
@@ -215,14 +208,40 @@ impl Denial {
     }
 }
 
-/// Single entry point validating Host, Origin, Token, Content-Length, and route path.
-pub fn route(req: &Request<'_>, guard: &ServerGuard<'_>) -> Result<Route, Denial> {
-    check_host_and_origin(req.host_header, req.origin_header, guard.mode)?;
+/// Validates RFC 9110 header field name (`1*tchar`, no whitespace or control bytes).
+#[must_use]
+pub fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
 
-    let (path, query) = split_target(req.target);
+/// Single entry point validating Host, Origin, Token, Content-Length, and route path.
+pub fn route(req: &Request<'_>, mode: TransportMode<'_>) -> Result<Route, Denial> {
+    check_host_and_origin(req.host_header, req.origin_header, mode)?;
+
+    let (path, _query) = split_target(req.target);
 
     if path.starts_with("/api/") {
-        check_api_token(req.token_header, guard.mode)?;
+        check_api_token(req.token_header, mode)?;
         let (endpoint, expects_body) = match (req.method, path) {
             (Method::Get, "/api/status") => (ApiEndpoint::Status, false),
             (Method::Get, "/api/config") => (ApiEndpoint::ConfigGet, false),
@@ -251,18 +270,12 @@ pub fn route(req: &Request<'_>, guard: &ServerGuard<'_>) -> Result<Route, Denial
     match req.method {
         Method::Get => {
             if path == "/" {
-                let inject_token = check_optional_index_query_token(query, guard.mode)?;
                 return Ok(Route::Index {
                     surface: UiSurface::Config,
-                    inject_token,
                 });
             }
             if let Some(surface) = path.strip_prefix('/').and_then(UiSurface::parse) {
-                let inject_token = check_optional_index_query_token(query, guard.mode)?;
-                return Ok(Route::Index {
-                    surface,
-                    inject_token,
-                });
+                return Ok(Route::Index { surface });
             }
             static_path(path).map(Route::Static).ok_or(Denial::NotFound)
         }
@@ -308,24 +321,6 @@ fn check_api_token(token_header: Option<&str>, mode: TransportMode<'_>) -> Resul
                 Ok(())
             } else {
                 Err(Denial::Forbidden)
-            }
-        }
-    }
-}
-
-fn check_optional_index_query_token(query: &str, mode: TransportMode<'_>) -> Result<bool, Denial> {
-    match mode {
-        TransportMode::UnixSocket => Ok(false),
-        TransportMode::Loopback { token, .. } => {
-            let has_t = query
-                .split('&')
-                .any(|pair| pair.split_once('=').is_some_and(|(k, _)| k == "t"));
-            if !has_t {
-                return Ok(false);
-            }
-            match query_value(query, "t") {
-                Some(given) if tokens_match(given, token) => Ok(true),
-                _ => Err(Denial::Forbidden),
             }
         }
     }
@@ -389,16 +384,6 @@ fn check_body_length(req: &Request<'_>) -> Result<usize, Denial> {
 
 fn split_target(target: &str) -> (&str, &str) {
     target.split_once('?').unwrap_or((target, ""))
-}
-
-fn query_value<'a>(query: &'a str, name: &str) -> Option<&'a str> {
-    let mut vals = query.split('&').filter_map(|pair| {
-        pair.split_once('=')
-            .filter(|(k, _)| *k == name)
-            .map(|(_, v)| v)
-    });
-    let first = vals.next()?;
-    vals.next().is_none().then_some(first)
 }
 
 fn parse_decimal(text: &str) -> Option<usize> {

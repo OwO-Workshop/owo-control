@@ -6,6 +6,8 @@ use owo_config::{
 };
 use serde_json::json;
 
+use crate::ui_assets::normalize_theme_preset;
+
 /// Executes `owo config <subcommand>` and returns stdout text.
 pub fn run_config_command(config_dir: &Path, args: &[String]) -> Result<String, String> {
     let Some(sub) = args.first().map(String::as_str) else {
@@ -146,12 +148,18 @@ fn cmd_set(config_dir: &Path, args: &[String]) -> Result<String, String> {
         }
     };
 
-    set_config_key(config_dir, file, key_path, raw_val).map_err(|e| e.to_string())?;
+    let value_to_set = if file == ConfigFile::Owo && key_path == "theme.preset" {
+        normalize_theme_preset(raw_val).unwrap_or(raw_val.as_str())
+    } else {
+        raw_val.as_str()
+    };
+
+    set_config_key(config_dir, file, key_path, value_to_set).map_err(|e| e.to_string())?;
     Ok(format!(
         "updated {}: {} = {}\n",
         file.filename(),
         key_path,
-        raw_val
+        value_to_set
     ))
 }
 

@@ -12,7 +12,7 @@ use owo_cli::ui_api::UiAppState;
 use owo_cli::ui_approvals::{ApprovalDecision, ApprovalKind, ApprovalStatus, ApprovalStore};
 use owo_cli::ui_assets::{embedded_asset, render_index_html};
 use owo_cli::ui_guard::{
-    Denial, MAX_BODY_BYTES, Method, Request, STRICT_CSP, ServerGuard, TransportMode, UiSurface,
+    Denial, MAX_BODY_BYTES, Method, Request, STRICT_CSP, TransportMode, UiSurface,
     check_json_depth, route, tokens_match, validate_loopback_addr,
 };
 use owo_cli::ui_http::{UiLoopbackServer, UiUnixServer};
@@ -173,11 +173,9 @@ fn guard_rejects_non_loopback_wrong_origin_dns_rebind_missing_token_and_oversize
     assert!(!tokens_match("0123456789abcdef0123456789abcdee", tok));
     assert!(!tokens_match("", tok));
 
-    let guard = ServerGuard {
-        mode: TransportMode::Loopback {
-            port: 4321,
-            token: tok,
-        },
+    let mode = TransportMode::Loopback {
+        port: 4321,
+        token: tok,
     };
 
     // Valid API GET
@@ -190,41 +188,41 @@ fn guard_rejects_non_loopback_wrong_origin_dns_rebind_missing_token_and_oversize
         content_length_header: None,
         has_transfer_encoding: false,
     };
-    assert!(route(&ok_req, &guard).is_ok());
+    assert!(route(&ok_req, mode).is_ok());
 
     // Missing token -> 403
     let no_tok = Request {
         token_header: None,
         ..ok_req
     };
-    assert_eq!(route(&no_tok, &guard), Err(Denial::Forbidden));
+    assert_eq!(route(&no_tok, mode), Err(Denial::Forbidden));
 
     // Wrong token -> 403
     let bad_tok = Request {
         token_header: Some("deadbeefdeadbeefdeadbeefdeadbeef"),
         ..ok_req
     };
-    assert_eq!(route(&bad_tok, &guard), Err(Denial::Forbidden));
+    assert_eq!(route(&bad_tok, mode), Err(Denial::Forbidden));
 
     // Wrong Origin -> 403
     let bad_origin = Request {
         origin_header: Some("http://evil.example"),
         ..ok_req
     };
-    assert_eq!(route(&bad_origin, &guard), Err(Denial::Forbidden));
+    assert_eq!(route(&bad_origin, mode), Err(Denial::Forbidden));
 
     // DNS rebinding Host -> 403
     let rebind_host = Request {
         host_header: Some("evil.example:4321"),
         ..ok_req
     };
-    assert_eq!(route(&rebind_host, &guard), Err(Denial::Forbidden));
+    assert_eq!(route(&rebind_host, mode), Err(Denial::Forbidden));
 
     let localhost_host = Request {
         host_header: Some("localhost:4321"),
         ..ok_req
     };
-    assert_eq!(route(&localhost_host, &guard), Err(Denial::Forbidden));
+    assert_eq!(route(&localhost_host, mode), Err(Denial::Forbidden));
 
     // 64 KiB body cap
     let over = (MAX_BODY_BYTES + 1).to_string();
@@ -234,14 +232,14 @@ fn guard_rejects_non_loopback_wrong_origin_dns_rebind_missing_token_and_oversize
         content_length_header: Some(&over),
         ..ok_req
     };
-    assert_eq!(route(&too_big, &guard), Err(Denial::PayloadTooLarge));
+    assert_eq!(route(&too_big, mode), Err(Denial::PayloadTooLarge));
 
     // Path traversal refused
     let trav = Request {
         target: "/../etc/passwd",
         ..ok_req
     };
-    assert_eq!(route(&trav, &guard), Err(Denial::NotFound));
+    assert_eq!(route(&trav, mode), Err(Denial::NotFound));
 
     // JSON nesting depth cap (64 ok, 65 rejected)
     let depth_64 = format!("{}{}", "[".repeat(64), "]".repeat(64));
@@ -287,16 +285,15 @@ fn embedded_ui_assets_contain_zero_external_urls_and_all_spec_files() -> Result<
         }
     }
 
-    let html_unix = render_index_html(UiSurface::Config, "owo_brass", None);
-    assert!(html_unix.contains("data-owo-theme=\"owo_brass\""));
-    assert!(html_unix.contains("data-owo-surface=\"config\""));
-    assert!(!html_unix.contains("meta name=\"owo-token\""));
-    assert!(!html_unix.contains("http://") && !html_unix.contains("https://"));
+    let html_cfg = render_index_html(UiSurface::Config, "owo_brass");
+    assert!(html_cfg.contains("data-owo-theme=\"owo_brass\""));
+    assert!(html_cfg.contains("data-owo-surface=\"config\""));
+    assert!(!html_cfg.contains("meta name=\"owo-token\""));
+    assert!(!html_cfg.contains("http://") && !html_cfg.contains("https://"));
 
-    let tok = "0123456789abcdef0123456789abcdef";
-    let html_tok = render_index_html(UiSurface::Approve, "nord", Some(tok));
-    assert!(html_tok.contains("data-owo-surface=\"approve\""));
-    assert!(html_tok.contains(&format!("content=\"{tok}\"")));
+    let html_approve = render_index_html(UiSurface::Approve, "nord");
+    assert!(html_approve.contains("data-owo-surface=\"approve\""));
+    assert!(html_approve.contains("data-owo-theme=\"nord\""));
     Ok(())
 }
 
@@ -547,18 +544,47 @@ fn approval_store_persists_0600_and_deny_fails_closed() -> Result<(), Box<dyn Er
             .resolve(&card.id, ApprovalDecision::Approve, &env.config_dir)
             .is_err()
     );
+
+    // Expired card (expires_at_secs = 0) fails closed to ApprovalStatus::Expired
+    let exp_card = store.stage(ApprovalKind::InstallComponent {
+        component: "owo-mux".into(),
+    })?;
+    let mut expired_json = exp_card.clone();
+    expired_json.expires_at_secs = 0;
+    let exp_path = env
+        .runtime_dir
+        .join("approvals")
+        .join(format!("{}.json", exp_card.id));
+    write_atomic_secure(&exp_path, &serde_json::to_vec(&expired_json)?)?;
+    assert!(
+        store
+            .resolve(&exp_card.id, ApprovalDecision::Approve, &env.config_dir)
+            .is_err()
+    );
+    let reloaded = store.get(&exp_card.id)?;
+    assert_eq!(reloaded.status, ApprovalStatus::Expired);
     Ok(())
 }
 
 #[test]
-fn loopback_server_auto_exits_on_idle_timeout_and_rejects_deep_json() -> Result<(), Box<dyn Error>>
-{
+fn loopback_server_auto_exits_on_idle_timeout_and_rejects_deep_json_and_duplicate_headers()
+-> Result<(), Box<dyn Error>> {
     let env = ShortEnv::new("id")?;
     let server = UiLoopbackServer::bind_ephemeral(env.ui_state(), Duration::from_millis(120))?;
     let port = server.port();
     let token = server.token().to_string();
 
     let handle = thread::spawn(move || server.serve());
+
+    // Duplicate Host header rejected with 400 + strict CSP.
+    let dup_host = send_tcp_request(
+        port,
+        &format!(
+            "GET /api/status HTTP/1.1\r\nHost: evil.example:{port}\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\nConnection: close\r\n\r\n"
+        ),
+    )?;
+    assert_eq!(dup_host.status, 400);
+    assert_eq!(dup_host.header("content-security-policy"), Some(STRICT_CSP));
 
     // Deeply nested JSON (depth 65 > 64) rejected with 400 + strict CSP.
     let deep = format!("{}{}", "[".repeat(65), "]".repeat(65));

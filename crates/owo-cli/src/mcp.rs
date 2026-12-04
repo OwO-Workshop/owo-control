@@ -17,8 +17,11 @@ use serde_json::{Value, json};
 
 use crate::discovery::{SOCKET_PROBE_TIMEOUT, collect_service_sockets, default_app_search_dirs};
 use crate::status::build_status_report;
-use crate::ui_approvals::{ApprovalKind, ApprovalStore};
-use crate::ui_assets::normalize_theme_preset;
+use crate::ui_approvals::{
+    ALLOWED_COMPONENTS, ALLOWED_POLICY_MODES, ALLOWED_POLICY_SERVICES, ApprovalCard, ApprovalKind,
+    ApprovalStore,
+};
+use crate::ui_assets::{CANONICAL_THEME_PRESETS, normalize_theme_preset};
 use crate::ui_guard::UiSurface;
 use crate::ui_http::try_open_in_mux;
 
@@ -347,6 +350,10 @@ impl McpGateway {
         let discovered =
             collect_service_sockets(&self.opts.config_dir, &self.opts.runtime_dir, &[]);
         for (svc, (sock_path, _source)) in discovered {
+            // Built-in services cannot be shadowed by external socket descriptors.
+            if matches!(svc.as_str(), "control" | "config" | "harness") {
+                continue;
+            }
             let tier = service_permitted(&svc);
             if !tier.is_enabled() {
                 continue;
@@ -429,27 +436,26 @@ impl McpGateway {
             "list_services" => {
                 let sockets =
                     collect_service_sockets(&self.opts.config_dir, &self.opts.runtime_dir, &[]);
-                let services: Vec<Value> =
-                    ["control", "mux", "speak", "hardware", "config", "harness"]
-                        .iter()
-                        .map(|svc| {
-                            let eff_tier = effective
-                                .mcp_policy
-                                .effective_tier(svc, self.opts.profile.as_deref());
-                            let socket = sockets.get(*svc).map(|(p, src)| {
-                                json!({
-                                    "path": p,
-                                    "source": src,
-                                    "exists": p.exists(),
-                                })
-                            });
+                let services: Vec<Value> = ALLOWED_POLICY_SERVICES
+                    .iter()
+                    .map(|svc| {
+                        let eff_tier = effective
+                            .mcp_policy
+                            .effective_tier(svc, self.opts.profile.as_deref());
+                        let socket = sockets.get(*svc).map(|(p, src)| {
                             json!({
-                                "service": svc,
-                                "tier": eff_tier.as_str(),
-                                "socket": socket,
+                                "path": p,
+                                "source": src,
+                                "exists": p.exists(),
                             })
+                        });
+                        json!({
+                            "service": svc,
+                            "tier": eff_tier.as_str(),
+                            "socket": socket,
                         })
-                        .collect();
+                    })
+                    .collect();
                 let text = serde_json::to_string_pretty(&json!({ "services": services }))
                     .map_err(|e| e.to_string())?;
                 Ok(ToolCallResult {
@@ -510,18 +516,7 @@ impl McpGateway {
                         key: "theme.preset".into(),
                         value: preset.into(),
                     })?;
-                    let payload = json!({
-                        "status": "prompt_user_required",
-                        "approval_id": card.id,
-                        "ui_surface": "approve",
-                        "ui_command": "owo ui approve",
-                        "card": card,
-                    });
-                    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-                    Ok(ToolCallResult {
-                        content: vec![ToolContent::text(text)],
-                        is_error: false,
-                    })
+                    staged_approval_reply(&card)
                 }
             }
             "open_ui" => {
@@ -531,13 +526,15 @@ impl McpGateway {
                     .unwrap_or("config");
                 let surface = UiSurface::parse(raw_surface).ok_or_else(|| {
                     format!(
-                        "unknown ui surface '{raw_surface}' (expected one of: config, mux, speak, hardware, harness, install, approve)"
+                        "unknown ui surface '{raw_surface}' (expected one of: {})",
+                        UiSurface::ALL.map(UiSurface::as_str).join(", ")
                     )
                 })?;
                 let dry_run = args
                     .get("dry_run")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || matches!(tier, PolicyTier::ReadOnly);
                 let opened_in_mux = if dry_run {
                     false
                 } else {
@@ -564,18 +561,7 @@ impl McpGateway {
                 let card = approvals.stage(ApprovalKind::InstallComponent {
                     component: component.to_string(),
                 })?;
-                let payload = json!({
-                    "status": "prompt_user_required",
-                    "approval_id": card.id,
-                    "ui_surface": "approve",
-                    "ui_command": "owo ui approve",
-                    "card": card,
-                });
-                let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-                Ok(ToolCallResult {
-                    content: vec![ToolContent::text(text)],
-                    is_error: false,
-                })
+                staged_approval_reply(&card)
             }
             "update_mcp_policy" => {
                 let service = args
@@ -591,18 +577,7 @@ impl McpGateway {
                     service: service.to_string(),
                     mode: mode.to_string(),
                 })?;
-                let payload = json!({
-                    "status": "prompt_user_required",
-                    "approval_id": card.id,
-                    "ui_surface": "approve",
-                    "ui_command": "owo ui approve",
-                    "card": card,
-                });
-                let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-                Ok(ToolCallResult {
-                    content: vec![ToolContent::text(text)],
-                    is_error: false,
-                })
+                staged_approval_reply(&card)
             }
             "confirm_approval" => {
                 // Fail-closed: agents can inspect approval status via MCP but NEVER self-approve!
@@ -965,7 +940,23 @@ pub fn is_hard_denied(
     }
 }
 
+fn staged_approval_reply(card: &ApprovalCard) -> Result<ToolCallResult, String> {
+    let payload = json!({
+        "status": "prompt_user_required",
+        "approval_id": card.id,
+        "ui_surface": "approve",
+        "ui_command": "owo ui approve",
+        "card": card,
+    });
+    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    Ok(ToolCallResult {
+        content: vec![ToolContent::text(text)],
+        is_error: false,
+    })
+}
+
 fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
+    let surfaces = UiSurface::ALL.map(UiSurface::as_str);
     let mut tools = vec![
         ResolvedTool {
             wire_name: "owo_control_list_services".into(),
@@ -1031,7 +1022,7 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
                     "properties": {
                         "surface": {
                             "type": "string",
-                            "enum": ["config", "mux", "speak", "hardware", "harness", "install", "approve"]
+                            "enum": surfaces
                         },
                         "dry_run": { "type": "boolean" }
                     },
@@ -1077,17 +1068,7 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
                     "properties": {
                         "preset": {
                             "type": "string",
-                            "enum": [
-                                "owo_brass",
-                                "midnight",
-                                "nord",
-                                "gruvbox",
-                                "catppuccin",
-                                "tokyo_night",
-                                "monochrome_dark",
-                                "slate_light",
-                                "monochrome_light"
-                            ]
+                            "enum": CANONICAL_THEME_PRESETS
                         }
                     },
                     "required": ["preset"],
@@ -1110,7 +1091,7 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
                     "properties": {
                         "component": {
                             "type": "string",
-                            "enum": ["owo-mux", "owo-speak", "owo-hardware", "owo-harness", "owo-control", "owo-mcp"]
+                            "enum": ALLOWED_COMPONENTS
                         }
                     },
                     "required": ["component"],
@@ -1133,11 +1114,11 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
                     "properties": {
                         "service": {
                             "type": "string",
-                            "enum": ["control", "mux", "speak", "hardware", "config", "harness"]
+                            "enum": ALLOWED_POLICY_SERVICES
                         },
                         "mode": {
                             "type": "string",
-                            "enum": ["off", "read-only", "prompt-user", "allow"]
+                            "enum": ALLOWED_POLICY_MODES
                         }
                     },
                     "required": ["service", "mode"],

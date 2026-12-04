@@ -175,20 +175,40 @@ const APP_JS: &str = r#"
   };
 
   function hydrateFragmentToken() {
+    const STORAGE_KEY = 'owo_ui_session_token';
     const hash = typeof window !== 'undefined' ? window.location.hash : '';
+    let token = null;
     if (hash && hash.startsWith('#t=')) {
       const candidate = hash.slice(3).trim();
       if (/^[0-9a-f]{32,128}$/i.test(candidate)) {
+        token = candidate;
         try {
-          window.OwOUI.setToken(candidate);
+          window.sessionStorage.setItem(STORAGE_KEY, candidate);
         } catch (_err) {
-          // Fail closed; API calls will surface error cleanly.
+          // Ignore restricted storage contexts.
         }
         try {
           window.history.replaceState(null, '', window.location.pathname);
         } catch (_err) {
           // Ignore restricted history APIs.
         }
+      }
+    }
+    if (!token) {
+      try {
+        const stored = window.sessionStorage.getItem(STORAGE_KEY);
+        if (stored && /^[0-9a-f]{32,128}$/i.test(stored)) {
+          token = stored;
+        }
+      } catch (_err) {
+        // Ignore restricted storage contexts.
+      }
+    }
+    if (token) {
+      try {
+        window.OwOUI.setToken(token);
+      } catch (_err) {
+        // Fail closed; API calls will surface error cleanly.
       }
     }
   }
@@ -537,33 +557,41 @@ const APP_JS: &str = r#"
         el('div', 'owo-empty', 'No pending trust-boundary approvals. Privileged MCP actions (install_component, update_mcp_policy) will appear here as Concept C Micro-Approval Cards.')
       );
     } else {
+      // Mount one interactive Micro-Approval Card at a time so Escape never bulk-denies queued cards.
       const host = el('div', 'owo-stack');
       container.appendChild(host);
-      for (const item of pending) {
-        window.OwOUI.confirmApproval({
-          title: item.title,
-          badge: item.badge,
-          summary: item.summary,
-          scope: item.scope,
-          diffLines: item.diff_lines,
-          danger: Boolean(item.danger),
-          approveLabel: 'Approve & Apply',
-          denyLabel: 'Deny (Fail Closed)',
-          container: host,
-        }).then(async (approved) => {
-          try {
-            const decision = approved ? 'approve' : 'deny';
-            await window.OwOUI.call('/api/approve/confirm', { id: item.id, decision });
-            window.OwOUI.toast(
-              approved ? `Approved ${item.id}` : `Denied ${item.id}`,
-              approved ? 'ok' : 'warn'
-            );
-            await refreshAll();
-          } catch (err) {
-            window.OwOUI.toast(err.message, 'error');
-          }
-        });
+      const item = pending[0];
+      if (pending.length > 1) {
+        host.appendChild(
+          el('p', 'owo-muted', `Reviewing 1 of ${pending.length} pending trust-boundary cards.`)
+        );
       }
+      window.OwOUI.confirmApproval({
+        title: item.title,
+        badge: item.badge,
+        summary: item.summary,
+        scope: item.scope,
+        diffLines: item.diff_lines,
+        danger: Boolean(item.danger),
+        approveLabel: 'Approve & Apply',
+        denyLabel: 'Deny (Fail Closed)',
+        container: host,
+      }).then(async (approved) => {
+        if (!host.isConnected) {
+          return;
+        }
+        try {
+          const decision = approved ? 'approve' : 'deny';
+          await window.OwOUI.call('/api/approve/confirm', { id: item.id, decision });
+          window.OwOUI.toast(
+            approved ? `Approved ${item.id}` : `Denied ${item.id}`,
+            approved ? 'ok' : 'warn'
+          );
+          await refreshAll();
+        } catch (err) {
+          window.OwOUI.toast(err.message, 'error');
+        }
+      });
     }
 
     if (resolved.length > 0) {
@@ -633,10 +661,38 @@ const APP_JS: &str = r#"
     }
   }
 
+  function wireTabCloseAutoExit() {
+    if (window.OwOUI.transport() !== 'loopback') {
+      return;
+    }
+    let byeSent = false;
+    window.addEventListener('pagehide', (event) => {
+      if (byeSent || event.persisted) {
+        return;
+      }
+      const token = window.OwOUI.getToken();
+      if (!token) {
+        return;
+      }
+      byeSent = true;
+      fetch('/api/bye', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-OwO-Token': token,
+        },
+        body: '{}',
+        credentials: 'same-origin',
+        keepalive: true,
+      }).catch(() => {});
+    });
+  }
+
   document.addEventListener('DOMContentLoaded', () => {
     hydrateFragmentToken();
     window.OwOUI.applyTheme(state.activePreset);
     wireTopbarActions();
+    wireTabCloseAutoExit();
     refreshAll().catch((err) => {
       window.OwOUI.toast(err.message || 'Failed to reach local owo ui server', 'error');
       renderNav();
@@ -692,23 +748,13 @@ pub fn embedded_asset(relative_path: &str) -> Option<EmbeddedAsset> {
 
 /// Renders the strict-CSP HTML shell for `surface`.
 ///
-/// Injects `<meta name="owo-token">` ONLY when `loopback_token` is `Some`.
+/// Zero tokens are embedded in HTML; standalone loopback uses `#t=` fragment handoff.
 #[must_use]
-pub fn render_index_html(
-    surface: UiSurface,
-    initial_theme: &str,
-    loopback_token: Option<&str>,
-) -> String {
+pub fn render_index_html(surface: UiSurface, initial_theme: &str) -> String {
     let safe_theme = normalize_theme_preset(initial_theme).unwrap_or("owo_brass");
     let scheme = theme_color_scheme(safe_theme);
     let surface_id = surface.as_str();
     let title = surface.label();
-    let token_meta = match loopback_token {
-        Some(tok) if tok.len() == 32 && tok.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            format!("\n  <meta name=\"owo-token\" content=\"{tok}\">")
-        }
-        _ => String::new(),
-    };
 
     format!(
         r#"<!doctype html>
@@ -716,7 +762,7 @@ pub fn render_index_html(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="{scheme}">{token_meta}
+  <meta name="color-scheme" content="{scheme}">
   <title>OwO Control — {title}</title>
   <link rel="stylesheet" href="/tokens/tokens.css">
   <link rel="stylesheet" href="/themes/themes.css">

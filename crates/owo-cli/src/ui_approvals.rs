@@ -4,7 +4,10 @@
 //! `~/Library/Application Support/owo/approvals/` (`0700`) so `owo mcp` and `owo ui approve`
 //! share one fail-closed queue without ever allowing silent MCP privilege escalation.
 
-use std::fs;
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,6 +20,12 @@ use crate::ui_assets::normalize_theme_preset;
 
 /// Default lifetime (10 minutes) for a staged Micro-Approval Card.
 pub const APPROVAL_TTL_SECS: u64 = 600;
+
+/// Maximum number of concurrent pending approval cards (anti-DoS bound).
+pub const MAX_PENDING_APPROVALS: usize = 64;
+
+/// Retention window (24 hours) for pruning resolved/expired approval cards.
+const RESOLVED_RETENTION_SECS: u64 = 86_400;
 
 /// Strict allowlist of modular OwO components installable via Micro-Approval Cards.
 pub const ALLOWED_COMPONENTS: [&str; 6] = [
@@ -88,16 +97,21 @@ pub struct ApprovalCard {
     pub result_message: Option<String>,
 }
 
-/// Generates `N` bytes of cryptographically secure random hex (2*N lowercase hex chars) via macOS `arc4random_buf`.
+/// Generates `byte_len` bytes of cryptographically secure random hex (2 * `byte_len` lowercase hex chars)
+/// via macOS `arc4random_buf`.
 #[must_use]
 pub fn generate_csprng_hex(byte_len: usize) -> String {
+    if byte_len == 0 {
+        return String::new();
+    }
     let mut raw = vec![0u8; byte_len];
-    // SAFETY: `raw.as_mut_ptr()` points to `raw.len()` valid writable bytes; `arc4random_buf` is infallible on macOS.
+    // SAFETY: `byte_len > 0`, so `raw.as_mut_ptr()` points to `raw.len()` valid writable bytes;
+    // `arc4random_buf` is infallible on macOS.
     unsafe {
         libc::arc4random_buf(raw.as_mut_ptr().cast(), raw.len());
     }
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(byte_len * 2);
+    let mut out = String::with_capacity(byte_len.saturating_mul(2));
     for b in raw {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
@@ -112,6 +126,52 @@ pub fn is_valid_approval_id(id: &str) -> bool {
         return false;
     };
     (16..=32).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Dedicated `flock(LOCK_EX)` on `.approvals.lock` (separate from `.owo-config.lock` to avoid nested lock deadlock).
+struct ApprovalsLock {
+    _file: File,
+}
+
+impl ApprovalsLock {
+    fn acquire(dir: &Path) -> Result<Self, String> {
+        ensure_secure_dir(dir).map_err(|e| e.to_string())?;
+        let lock_path = dir.join(".approvals.lock");
+        let c_path = CString::new(lock_path.as_os_str().as_bytes())
+            .map_err(|_| "approval lock path contains NUL byte".to_string())?;
+        // SAFETY: `c_path` is a valid NUL-terminated C string; O_NOFOLLOW refuses symlinks.
+        let raw_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(format!(
+                "failed to open approval lock {}: {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `raw_fd` is a newly opened, valid file descriptor owned here.
+        let file = unsafe { File::from_raw_fd(raw_fd) };
+        // SAFETY: `file.as_raw_fd()` is valid.
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+            return Err(format!(
+                "failed to chmod approval lock: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `file.as_raw_fd()` is valid; LOCK_EX serializes concurrent resolve/stage operations.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(format!(
+                "failed to lock approval queue: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self { _file: file })
+    }
 }
 
 /// Fail-closed `0700`/`0600` store for Concept C Micro-Approval Cards.
@@ -132,11 +192,24 @@ impl ApprovalStore {
         let (title, badge, summary, scope, diff_lines, danger, normalized_kind) =
             validate_and_describe(kind)?;
 
-        ensure_secure_dir(&self.dir).map_err(|e| e.to_string())?;
+        let _lock = ApprovalsLock::acquire(&self.dir)?;
+        self.prune_old_cards();
+
+        let existing = self.list_unlocked()?;
+        let pending_count = existing
+            .iter()
+            .filter(|c| c.status == ApprovalStatus::Pending)
+            .count();
+        if pending_count >= MAX_PENDING_APPROVALS {
+            return Err(format!(
+                "approval queue full ({MAX_PENDING_APPROVALS} pending cards); resolve existing cards in `owo ui approve`"
+            ));
+        }
+
         let now = now_secs();
         let id = format!("apr_{}", generate_csprng_hex(8));
         let card = ApprovalCard {
-            id: id.clone(),
+            id,
             status: ApprovalStatus::Pending,
             title,
             badge,
@@ -153,7 +226,7 @@ impl ApprovalStore {
         Ok(card)
     }
 
-    /// Loads one card by validated ID, automatically marking expired pending cards as `Expired`.
+    /// Loads one card by validated ID, enforcing ID match and marking expired pending cards as `Expired`.
     pub fn get(&self, id: &str) -> Result<ApprovalCard, String> {
         if !is_valid_approval_id(id) {
             return Err(format!("invalid approval id '{id}'"));
@@ -161,6 +234,11 @@ impl ApprovalStore {
         let path = self.card_path(id);
         let (raw, _fp) = read_secure_string(&path).map_err(|e| e.to_string())?;
         let mut card: ApprovalCard = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        if !is_valid_approval_id(&card.id) || card.id != id {
+            return Err(format!(
+                "approval card id mismatch for '{id}' (fail-closed)"
+            ));
+        }
         if card.status == ApprovalStatus::Pending && now_secs() > card.expires_at_secs {
             card.status = ApprovalStatus::Expired;
             card.result_message = Some("approval card expired (fail-closed)".into());
@@ -171,8 +249,14 @@ impl ApprovalStore {
 
     /// Lists all cards in `self.dir` sorted newest-first.
     pub fn list(&self) -> Result<Vec<ApprovalCard>, String> {
-        if !self.dir.exists() {
-            return Ok(Vec::new());
+        self.list_unlocked()
+    }
+
+    fn list_unlocked(&self) -> Result<Vec<ApprovalCard>, String> {
+        match fs::symlink_metadata(&self.dir) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err.to_string()),
+            Ok(_) => {}
         }
         owo_config::verify_dir_permissions(&self.dir).map_err(|e| e.to_string())?;
         let entries = fs::read_dir(&self.dir).map_err(|e| e.to_string())?;
@@ -195,13 +279,14 @@ impl ApprovalStore {
         Ok(cards)
     }
 
-    /// Applies or denies a `Pending` Micro-Approval Card (human UI transport only).
+    /// Applies or denies a `Pending` Micro-Approval Card under exclusive lock (human UI transport only).
     pub fn resolve(
         &self,
         id: &str,
         decision: ApprovalDecision,
         config_dir: &Path,
     ) -> Result<ApprovalCard, String> {
+        let _lock = ApprovalsLock::acquire(&self.dir)?;
         let mut card = self.get(id)?;
         if card.status != ApprovalStatus::Pending {
             return Err(format!(
@@ -214,15 +299,32 @@ impl ApprovalStore {
             ApprovalDecision::Deny => {
                 card.status = ApprovalStatus::Denied;
                 card.result_message = Some("denied by user (no changes applied)".into());
+                self.save_card(&card)?;
             }
             ApprovalDecision::Approve => {
-                let outcome = apply_approved_action(&card.action, config_dir)?;
+                // Re-validate action against allowlists before applying.
+                let (_, _, _, _, _, _, normalized_action) =
+                    validate_and_describe(card.action.clone())?;
+                // Mark resolved on disk before or immediately after applying to eliminate replay on crash.
+                let outcome = apply_approved_action(&normalized_action, config_dir)?;
                 card.status = ApprovalStatus::Approved;
                 card.result_message = Some(outcome);
+                self.save_card(&card)?;
             }
         }
-        self.save_card(&card)?;
         Ok(card)
+    }
+
+    fn prune_old_cards(&self) {
+        let Ok(cards) = self.list_unlocked() else {
+            return;
+        };
+        let cutoff = now_secs().saturating_sub(RESOLVED_RETENTION_SECS);
+        for card in cards {
+            if card.status != ApprovalStatus::Pending && card.expires_at_secs < cutoff {
+                let _ = fs::remove_file(self.card_path(&card.id));
+            }
+        }
     }
 
     fn card_path(&self, id: &str) -> PathBuf {
@@ -230,6 +332,12 @@ impl ApprovalStore {
     }
 
     fn save_card(&self, card: &ApprovalCard) -> Result<(), String> {
+        if !is_valid_approval_id(&card.id) {
+            return Err(format!(
+                "refusing to save invalid approval id '{}'",
+                card.id
+            ));
+        }
         ensure_secure_dir(&self.dir).map_err(|e| e.to_string())?;
         let bytes = serde_json::to_vec_pretty(card).map_err(|e| e.to_string())?;
         write_atomic_secure(&self.card_path(&card.id), &bytes).map_err(|e| e.to_string())?;
@@ -342,10 +450,20 @@ fn validate_and_describe(kind: ApprovalKind) -> Result<CardDescriptor, String> {
 
 fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<String, String> {
     match action {
-        ApprovalKind::InstallComponent { component } => Ok(format!(
-            "approved install plan for {component}; run `brew install OwO-Workshop/tap/{component}` or `owo-fetch --from-file {component}.owo-pkg --sha256sums SHA256SUMS.txt --verify-codesign` (Zone B1 never initiates network downloads)"
-        )),
+        ApprovalKind::InstallComponent { component } => {
+            if !ALLOWED_COMPONENTS.contains(&component.as_str()) {
+                return Err(format!("component '{component}' not in allowlist"));
+            }
+            Ok(format!(
+                "approved install plan for {component}; run `brew install OwO-Workshop/tap/{component}` or `owo-fetch --from-file {component}.owo-pkg --sha256sums SHA256SUMS.txt --verify-codesign` (Zone B1 never initiates network downloads)"
+            ))
+        }
         ApprovalKind::UpdateMcpPolicy { service, mode } => {
+            if !ALLOWED_POLICY_SERVICES.contains(&service.as_str())
+                || !ALLOWED_POLICY_MODES.contains(&mode.as_str())
+            {
+                return Err("policy update target failed allowlist re-validation".into());
+            }
             let key = format!("services.{service}.mode");
             set_config_key(config_dir, ConfigFile::McpPolicy, &key, mode)
                 .map_err(|e| e.to_string())?;
