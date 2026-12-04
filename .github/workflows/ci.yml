@@ -18,18 +18,20 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Run CI checks
+      - name: Run CI checks (Rust + zero-network audit + OwO Control.app)
         run: /bin/bash ./scripts/ci.sh
-      - name: Verify arm64 release binary size (< 2 MB)
+      - name: Verify arm64 release binary sizes (< 2 MiB each)
         run: |
           set -euo pipefail
-          cargo build --release --locked --bin owo
-          BIN="target/release/owo"
-          file "$BIN"
-          file "$BIN" | grep -q "arm64"
-          SIZE_BYTES="$(stat -f '%z' "$BIN")"
-          echo "owo release binary size: ${SIZE_BYTES} bytes"
-          if [ "$SIZE_BYTES" -gt 2097152 ]; then
-            echo "ERROR: owo binary exceeds 2 MiB budget (${SIZE_BYTES} bytes)" >&2
-            exit 1
-          fi
+          cargo build --release --locked --bins
+          for name in owo owo-fetch owo-hw-broker; do
+            BIN="target/release/${name}"
+            file "$BIN"
+            file "$BIN" | grep -q "arm64"
+            SIZE_BYTES="$(stat -f '%z' "$BIN")"
+            echo "${name} release binary size: ${SIZE_BYTES} bytes"
+            if [ "$SIZE_BYTES" -gt 2097152 ]; then
+              echo "ERROR: ${name} binary exceeds 2 MiB budget (${SIZE_BYTES} bytes)" >&2
+              exit 1
+            fi
+          done

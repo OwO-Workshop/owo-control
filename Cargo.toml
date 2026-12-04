@@ -4,6 +4,8 @@ members = [
     "crates/owo-config",
     "crates/owo-ipc",
     "crates/owo-cli",
+    "crates/owo-fetch",
+    "crates/owo-hw-broker",
 ]
 
 [workspace.package]

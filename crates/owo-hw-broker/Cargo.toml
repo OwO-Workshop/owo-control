@@ -1,0 +1,24 @@
+[package]
+name = "owo-hw-broker"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Zone B1 zero-network Apple Silicon USB CDC hardware broker for OwO Terminal (VID 0x303A Port 2)"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "owo-hw-broker"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true
+owo-config.workspace = true
+owo-ipc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

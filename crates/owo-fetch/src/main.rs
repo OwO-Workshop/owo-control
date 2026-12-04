@@ -1,0 +1,155 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use owo_fetch::{DigestSpec, FetchRequest, FetchSource, ValidatedUrl, run_fetch};
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("owo-fetch: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn usage() -> &'static str {
+    "owo-fetch — Zone B2 isolated zero-TCC downloader & Zone B3 air-gap verifier\n\n\
+Usage:\n\
+  owo-fetch --from-file <path> (--sha256 <hex> | --sha256sums <file>) [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--verify-stapler] [--json]\n\
+  owo-fetch --url <https-url>  (--sha256 <hex> | --sha256sums <file>) [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--verify-stapler] [--json]\n\
+  owo-fetch verify-url <https-url>\n\
+  owo-fetch --version | --help\n"
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(first) = args.first().map(String::as_str) else {
+        print!("{}", usage());
+        return Ok(());
+    };
+
+    match first {
+        "-h" | "--help" | "help" => {
+            print!("{}", usage());
+            return Ok(());
+        }
+        "-V" | "--version" => {
+            println!("owo-fetch {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        "verify-url" => {
+            let raw = args
+                .get(1)
+                .ok_or_else(|| "usage: owo-fetch verify-url <https-url>".to_string())?;
+            let validated = ValidatedUrl::parse(raw).map_err(|e| e.to_string())?;
+            println!("OK: {} (host={})", validated.as_str(), validated.host());
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let mut from_file: Option<PathBuf> = None;
+    let mut url: Option<String> = None;
+    let mut sha256: Option<String> = None;
+    let mut sha256sums: Option<PathBuf> = None;
+    let mut output_path: Option<PathBuf> = None;
+    let mut stage_root: Option<PathBuf> = None;
+    let mut verify_codesign = false;
+    let mut verify_stapler = false;
+    let mut as_json = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--from-file" => {
+                i += 1;
+                from_file = Some(PathBuf::from(
+                    args.get(i).ok_or("--from-file requires a path")?,
+                ));
+            }
+            "--url" => {
+                i += 1;
+                url = Some(args.get(i).ok_or("--url requires an https:// URL")?.clone());
+            }
+            "--sha256" => {
+                i += 1;
+                sha256 = Some(
+                    args.get(i)
+                        .ok_or("--sha256 requires a 64-hex digest")?
+                        .clone(),
+                );
+            }
+            "--sha256sums" => {
+                i += 1;
+                sha256sums = Some(PathBuf::from(
+                    args.get(i).ok_or("--sha256sums requires a file path")?,
+                ));
+            }
+            "--out" => {
+                i += 1;
+                output_path = Some(PathBuf::from(args.get(i).ok_or("--out requires a path")?));
+            }
+            "--stage-dir" => {
+                i += 1;
+                stage_root = Some(PathBuf::from(
+                    args.get(i).ok_or("--stage-dir requires a directory path")?,
+                ));
+            }
+            "--verify-codesign" => verify_codesign = true,
+            "--verify-stapler" => verify_stapler = true,
+            "--json" => as_json = true,
+            other => return Err(format!("unknown argument '{other}'\n\n{}", usage())),
+        }
+        i += 1;
+    }
+
+    let source = match (from_file, url) {
+        (Some(p), None) => FetchSource::FromFile(p),
+        (None, Some(u)) => FetchSource::HttpsUrl(u),
+        (Some(_), Some(_)) => {
+            return Err("specify exactly one of --from-file or --url (not both)".into());
+        }
+        (None, None) => {
+            return Err(format!("missing --from-file or --url\n\n{}", usage()));
+        }
+    };
+
+    let digest = match (sha256, sha256sums) {
+        (Some(hex), None) => DigestSpec::Hex(hex),
+        (None, Some(p)) => DigestSpec::Sha256SumsFile(p),
+        (Some(_), Some(_)) => {
+            return Err("specify exactly one of --sha256 or --sha256sums".into());
+        }
+        (None, None) => {
+            return Err(
+                "missing pinned digest: supply --sha256 <hex> or --sha256sums <file>".into(),
+            );
+        }
+    };
+
+    let report = run_fetch(&FetchRequest {
+        source,
+        digest,
+        output_path,
+        stage_root,
+        verify_codesign,
+        verify_stapler,
+    })
+    .map_err(|e| e.to_string())?;
+
+    if as_json {
+        let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        println!("{text}");
+    } else {
+        println!(
+            "verified [{}] -> {} (sha256={}, bytes={}, archive_checked={})",
+            report.mode,
+            report.output_path.display(),
+            report.verification.sha256,
+            report.verification.bytes,
+            report.verification.archive_checked
+        );
+    }
+    Ok(())
+}
