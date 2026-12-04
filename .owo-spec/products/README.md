@@ -8,7 +8,7 @@ We dogfood [`OwO-Workshop/owo-harness`](https://github.com/OwO-Workshop/owo-harn
 
 ---
 
-## 1. Complete Product Index (11 Product Families Across 6 Core Repositories)
+## 1. Complete Product Index (12 Product Families Across 7 Core Repositories)
 
 | Layer | Product | Repository / Path | Role | Platform Target | License | Design Doc |
 |---|---|---|---|---|---|---|
@@ -23,6 +23,7 @@ We dogfood [`OwO-Workshop/owo-harness`](https://github.com/OwO-Workshop/owo-harn
 | **Layer 2** | **OwO Pad** | `OwO-Workshop/owo-hardware` (`hardware/`, `firmware/owo-pad/`) | Detachable CNC aluminum/brass `2x1` smooth-top 3-key MX hot-swap keypad that snaps magnetically onto OwO Terminal's 5-pin pogo dock or runs standalone over rear USB-C | `RP2040` MCU (QMK + Vial HID) | Apache-2.0 (core) + CERN-OHL-P-2.0 (hw) + GPLv2 QMK `.uf2` notice | [owo-hardware.md](owo-hardware.md#part-2-owo-pad) |
 | **Layer 2** | **OwO Studio** | `OwO-Workshop/owo-hardware` (`host/web/`) + `owo ui hardware` | On-demand local WebView Hardware Studio via `owo ui hardware` (backed by `owo-hw-broker` IOKit Serial/Vial HID + `.owo-spec/ui-kit/`, rendered in `OwO Mux` or browser) + zero-install static web configurator (GitHub Pages public demo & non-Mac recovery fallback, strict CSP, zero external fetches) | `aarch64-apple-darwin` (`owo ui hardware`) + Chromium static web fallback | Apache-2.0 | [owo-hardware.md](owo-hardware.md#part-3-owo-studio) |
 | **Layer 2** | **OwO Helper** | `OwO-Workshop/owo-hardware` (`host/helper-macos/`) | Tiny native OS surface #2 (zero settings window): headless Apple Silicon global-hotkey menu-bar daemon (`OwO Helper.app`, Developer ID + notarized) turning OwO Pad or Wooting UwU keys into one-hand Hop + Macro controls targeting `owo-mux` first, then iTerm2/Ghostty; configured via `owo ui hardware` | `aarch64-apple-darwin` (Swift/AppKit/Carbon) | Apache-2.0 | [owo-hardware.md](owo-hardware.md#part-4-owo-helper) |
+| **Layer 2** | **OwO Print** | `OwO-Workshop/owo-print` | 100% local, LAN-only 3D printer control (`owo-print`, `owo-printd`), headless slicing wrapper (`OrcaSlicer` / `BambuStudio` CLI via `SlicerBackend`), live bed camera/telemetry WebView (`owo ui print`), and Pillar 5 MCP (`owo_print_*`) targeting Bambu Lab H2C (Vortek multi-hotend) in LAN Only + Developer Mode with fail-closed RFC 1918 IP validation and human Micro-Approval Cards for all physical actions | `aarch64-apple-darwin` (`owo-print`, `owo-printd`) | Apache-2.0 | [owo-print.md](owo-print.md) |
 
 Supporting org repositories:
 - **`OwO-Workshop/homebrew-tap`** (MIT): À-la-carte distribution tap shipping standalone Apple Silicon (`aarch64-apple-darwin`) casks (`owo-mux`, `owo-speak`, `owo-helper`) and formulae (`owo` via `Formula/owo.rb`, `owo-mcp`, `owo-monitor`, `owo-harness`) with zero forced transitive installs and zero silent edits to agent configs.
@@ -53,6 +54,7 @@ flowchart LR
         SPEAK["OwO Speak.app + owo-core.xpc (Tiny OS Surface #1)\nZero-net XPC · Fn 120 Hz Metal pill · zero settings UI\n.owoe AES-256-GCM vaults (Keychain/SE)"]
         BROKER["owo-hw-broker (launchd Rust)\n0% idle unplugged · USB CDC 0x303A + Vial HID"]
         HELPER["OwO Helper.app (Tiny OS Surface #2)\nHeadless Dev ID + Notarized hotkey daemon\nF13 Hop + F16-F18 Macros · zero settings UI"]
+        PRINT["OwO Print (owo-print + owo-printd)\nHeadless OrcaSlicer/BambuStudio CLI wrapper\nPinned RFC 1918 LAN TLS ONLY · 0600 control.sock"]
     end
 
     subgraph ZONE_B2["Trust Zone B2: Ephemeral Sandboxed Fetcher (Zero TCC)"]
@@ -63,9 +65,10 @@ flowchart LR
         STUDIO["OwO Studio (GitHub Pages)\nPublic demo & non-Mac recovery fallback\nWebSerial + Vial WebHID + 3D Twin"]
     end
 
-    subgraph ZONE_D["Trust Zone D: 100% FOSS Open Desk Hardware MCUs (ADR-0014: build123d + KiCad 10 + Blender 5.2.1)"]
+    subgraph ZONE_D["Trust Zone D: 100% FOSS Open Desk Hardware MCUs & LAN Fabrication Peripherals"]
         TERM["OwO Terminal S1-Audio V3\nESP32-S3 + 2.41 AMOLED + 300 Hz Audio\n6x RGB + 4-port USB 2.0 Hub"]
         PAD["OwO Pad (2x1 3-Key)\nRP2040 QMK/Vial + MX Hot-Swap\n5-pin Magnetic Pogo / USB-C"]
+        PRINTER["LAN 3D Printer (Bambu Lab H2C / Klipper)\nLAN Only + Dev Mode (Pinned RFC 1918)\nTLS MQTT :8883 · FTPS :990 · Local Camera"]
     end
 
     SPEC -. "sync-spec.sh -> .owo-spec/ (zero drift CI)" .-> HARNESS
@@ -73,6 +76,7 @@ flowchart LR
     SPEC -. "sync-spec.sh -> .owo-spec/ (zero drift CI)" .-> MUX
     SPEC -. "sync-spec.sh -> .owo-spec/ (zero drift CI)" .-> SPEAK
     SPEC -. "sync-spec.sh -> .owo-spec/ (zero drift CI)" .-> TERM
+    SPEC -. "sync-spec.sh -> .owo-spec/ (zero drift CI)" .-> PRINT
 
     CONTROL -- "Zone B2 fetch -> Zone B3 verify" --> FETCH
     CONTROL -. "<5ms kqueue ~/.config/owo/*.toml" .-> MUX
@@ -85,7 +89,9 @@ flowchart LR
     MCP -- "AF_UNIX 0600 + PTY-ancestry guard" --> MUX
     MCP -- "opt-in Touch ID 16 KiB lease" --> SPEAK
     MCP -- "safe direct + prompt-user approvals" --> BROKER
+    MCP -- "read/slice direct + physical prompt-user" --> PRINT
     MCP -- "owo_harness_* (read + prompt-user)" --> HARNESS
+    PRINT -- "Pinned RFC 1918 TLS ONLY\n(MQTT :8883 / FTPS :990 / Camera)" --> PRINTER
 
     HARNESS -- "allowlisted 0600 ctl IPC\n(sessions create / artifact open)" --> MUX
     MONITOR -. "read-only 6-col TSV\n(cache/usage.txt)" .-> MUX
@@ -104,11 +110,11 @@ flowchart LR
 ### Trust Boundary Rules
 
 0. **Mandatory Per-Product MCP & 100% Agent-User Action Parity (`CHARTER.md` Pillar 5):**
-   - Every OwO product MUST expose its own local MCP surface over `0600` `AF_UNIX` **Service RPC v1** (`owo_control_*` / `owo_config_*`, `owo_mux_*`, `owo_speak_*`, `owo_hardware_*`, `owo_harness_*`), invokable both standalone and via `owo mcp` / `owo mcp --service <product>`.
+   - Every OwO product MUST expose its own local MCP surface over `0600` `AF_UNIX` **Service RPC v1** (`owo_control_*` / `owo_config_*`, `owo_mux_*`, `owo_speak_*`, `owo_hardware_*`, `owo_print_*`, `owo_harness_*`), invokable both standalone and via `owo mcp` / `owo mcp --service <product>`.
    - Anything a human user can do in an OwO product MUST be invokable by an agent via MCP through the exact same core command layer — zero GUI-only capabilities.
-   - Everyday/non-destructive actions execute directly per `mcp-policy.toml`; privileged or trust-boundary actions (software installs, `mcp-policy.toml` edits, enabling `allow_orchestrate`, unlocking encrypted `OwO Speak` transcripts/vaults, destructive hardware resets/flashes, Vial EEPROM writes) remain 100% agent-invokable and resolve to **`prompt-user`**, staging the exact diff/action into a 1-click human **Micro-Approval Card** (`owo ui` / `OwO Mux` `WKWebView`) or macOS Touch ID confirmation so prompt-injected agents never silently cross trust boundaries.
+   - Everyday/non-destructive actions execute directly per `mcp-policy.toml`; privileged or trust-boundary actions (software installs, `mcp-policy.toml` edits, enabling `allow_orchestrate`, unlocking encrypted `OwO Speak` transcripts/vaults, destructive hardware resets/flashes, Vial EEPROM writes, and `OwO Print` physical actions `start_print` / `set_temps` / `stop_print` / `send_gcode`) remain 100% agent-invokable and resolve to **`prompt-user`**, staging the exact diff/action (including live bed camera frame, temps, and Vortek/AMS mapping for `OwO Print`) into a 1-click human **Micro-Approval Card** (`owo ui` / `OwO Mux` `WKWebView`) or macOS Touch ID confirmation so prompt-injected agents never silently cross trust boundaries.
 1. **Zero-Network OwO Core & 3-Zone Installer Separation (Zones B1 / B2 / B3):**
-   - **Zone B1 (Runtime Apps & Daemons):** `OwO Mux.app`, `OwO Speak.app` / `owo-core.xpc`, `OwO Helper.app`, `owo`, `owo ui`, `owo mcp`, and `owo-hw-broker` hold UI, TCC grants, and encrypted vaults with **zero network entitlements** (CI-linted). The sole network activity during normal use comes from user-launched coding agents, shells, or SSH sessions running *inside* an `OwO Mux` PTY.
+   - **Zone B1 (Runtime Apps & Daemons):** `OwO Mux.app`, `OwO Speak.app` / `owo-core.xpc`, `OwO Helper.app`, `owo`, `owo ui`, `owo mcp`, and `owo-hw-broker` hold UI, TCC grants, and encrypted vaults with **zero network entitlements** (CI-linted). The sole network activity during normal use comes from user-launched coding agents, shells, or SSH sessions running *inside* an `OwO Mux` PTY — plus `OwO Print`'s strictly scoped **LAN-only local-hardware peripheral boundary**, which restricts TLS exclusively to user-pinned RFC 1918 / link-local printer IPs (`MQTT :8883`, `FTPS :990`, local camera; zero internet, zero Bambu Cloud, public IPs rejected fail-closed).
    - **Zone B2 (`owo-fetch`):** Ephemeral, App-Sandboxed one-shot downloader holding `com.apple.security.network.client` **only** (zero Microphone, zero Accessibility, zero Keychain, zero home-dir access), fetching from allowlisted TLS 1.3 origins or importing local air-gapped `.owo-pkg` bundles (`--from-file`).
    - **Zone B3 (Offline Verifier):** Zero-network fail-closed verifier validating pinned SHA-256, SLSA Sigstore `.sigstore.json`, Developer ID Team ID, dual-stapled Apple notarization, and zero-network entitlements lint before atomic `rename(2)`.
 2. **3-Zone Config/Vault Layout & Encrypted `.owoe` Rest Storage:**
@@ -140,8 +146,8 @@ flowchart LR
 | **Five Locked Pillars & Target Matrix** | `owo-spec/CHARTER.md` | `.owo-spec/` zero-drift CI (`check-owo-spec.yml`) |
 | **Security-to-a-Fault Invariants** | `owo-spec/policies/security.md` | CodeQL, `clippy -D warnings`, `cargo audit`, `npm audit`, `ADR-0002` privacy gate |
 | **Apple Silicon Performance & SIMD/ASM Gate** | `owo-spec/policies/apple-silicon-performance.md` | `macos-15` CI, `-C target-cpu=apple-m1`, committed microbenchmarks + scalar equivalence tests |
-| **Product Catalog & Design Docs** | `owo-spec/products/` (`README.md`, `owo-harness.md`, `owo-control.md`, `owo-mux.md`, `owo-speak.md`, `owo-hardware.md`) | Synced into every repo's `.owo-spec/products/` via `scripts/sync-spec.sh` |
-| **Unified Config & Policy Schemas** | `owo-spec/schemas/v1/` (`owo`, `mux`, `speak`, `hardware`, `harness`, `mcp-policy` JSON Schema Draft 2020-12) | Synced into `.owo-spec/schemas/v1/`; validated in CI and enforced by `owo-config-core` |
+| **Product Catalog & Design Docs** | `owo-spec/products/` (`README.md`, `owo-harness.md`, `owo-control.md`, `owo-mux.md`, `owo-speak.md`, `owo-hardware.md`, `owo-print.md`) | Synced into every repo's `.owo-spec/products/` via `scripts/sync-spec.sh` |
+| **Unified Config & Policy Schemas** | `owo-spec/schemas/v1/` (`owo`, `mux`, `speak`, `hardware`, `print`, `harness`, `mcp-policy` JSON Schema Draft 2020-12) | Synced into `.owo-spec/schemas/v1/`; validated in CI and enforced by `owo-config-core` |
 | **Color, State, Theme, UI Kit & Buddy Tokens** | `owo-spec/tokens/`, `owo-spec/themes/` (9 presets), `owo-spec/ui-kit/`, `BRAND-KIT.md`, `assets/owo-buddies/` | Automated theme parity (`check-themes.py`), `<30 kB` font & zero-URL gates, 2-color sprite invariant test |
 | **Legal & Governance Templates** | `owo-spec/templates/` (Apache-2.0, MIT, No-CLA `CONTRIBUTING.md`, `SECURITY.md`, `TRADEMARK.md`) | Verbatim byte-equality check in CI |
 | **Day-to-Day Engineering Workflow (Dogfooding)** | `OwO-Workshop/owo-harness` (`rules/AGENTS.md`, `skills/ticket-runbook/`, `guides/`) | TDD (`RULE-030`), 1 agent per worktree (`RULE-034`), clean-slate audits (`RULE-018`) |
@@ -152,14 +158,15 @@ flowchart LR
 
 | Seam | Canonical Contract | Producers | Consumers |
 |---|---|---|---|
-| **Unified Config Hub** | `~/.config/owo/{owo,mux,speak,hardware,harness}.toml` (`0700`/`0600`, `schemas/v1/*.schema.json`) | User / `owo` / `owo ui <product>` | Every installed OwO product via `owo-config-core` (`< 5 ms` `kqueue`) |
+| **Unified Config Hub** | `~/.config/owo/{owo,mux,speak,hardware,print,harness}.toml` (`0700`/`0600`, `schemas/v1/*.schema.json`) | User / `owo` / `owo ui <product>` | Every installed OwO product via `owo-config-core` (`< 5 ms` `kqueue`) |
 | **On-Demand Local WebView Seam** | `owo ui <product>` + `.owo-spec/{ui-kit,themes}/` (`owo-ui://` `0600` `AF_UNIX` in Mux, or ephemeral `127.0.0.1` + 32-hex `X-OwO-Token` in browser) | `owo ui` / `owo-ui` agent skill | `OwO Mux.app` (terminal-space `WKWebView`) or any standalone browser |
-| **Unified MCP Policy & Per-Product Service RPC v1** | `~/.config/owo/mcp-policy.toml` (`0600`, fail-closed) + `owo_<service>_<action>` (**100% Agent-User Action Parity**, `CHARTER.md` Pillar 5: `owo_control_*` / `owo_config_*`, `owo_mux_*`, `owo_speak_*`, `owo_hardware_*`, `owo_harness_*`) | Every OwO product (`0600` `AF_UNIX` Service RPC v1) + `owo ui mcp` | Standalone `owo mcp` / `<product> mcp` — everyday actions direct, privileged mutations gated via `prompt-user` Micro-Approval Cards or Touch ID |
+| **Unified MCP Policy & Per-Product Service RPC v1** | `~/.config/owo/mcp-policy.toml` (`0600`, fail-closed) + `owo_<service>_<action>` (**100% Agent-User Action Parity**, `CHARTER.md` Pillar 5: `owo_control_*` / `owo_config_*`, `owo_mux_*`, `owo_speak_*`, `owo_hardware_*`, `owo_print_*`, `owo_harness_*`) | Every OwO product (`0600` `AF_UNIX` Service RPC v1) + `owo ui mcp` | Standalone `owo mcp` / `<product> mcp` — everyday actions direct, privileged mutations gated via `prompt-user` Micro-Approval Cards or Touch ID |
 | **Harness root** | `$OWO_HOME` (`$OWO_HOME` -> `~/.owo` -> `~/context` fallback -> `~/.owo`) | `owo-harness/tools/lib/owo-home.sh` | `owo-harness`, `owo-monitor`, `statusline.py`, `owo-mux` (read-only) |
 | **Usage telemetry TSV** | `$OWO_HOME/cache/usage.txt` (`epoch\t5h%\t5h_reset\t7d%\t7d_reset\tpace`) | `statusline.py` | `owo-monitor`, `owo-mux` (optional read-only pill) |
 | **Mux control IPC** | `~/Library/Application Support/owo/mux/control.sock` (`0700`/`0600`, `getpeereid()` + `LOCAL_PEERTOKEN` + `LOCAL_PEERPID`) | `OwO Mux.app` | `owo-mux ctl`, standalone `owo mcp`, `OwO Helper.app`, `owo-harness` macros/artifacts |
 | **Speak encrypted vault & IPC** | `~/Library/Application Support/owo/speak/{vault/{dictionary.owoe,snippets.owoe,transcripts/},control.sock}` (`AES-256-GCM`, Keychain `WhenUnlockedThisDeviceOnly`, opt-in `0600` IPC) | `OwO Speak.app` / `owo-core.xpc` | `OwO Mux.app` (optional read-only `Transcripts` tab), `owo mcp` (default `off`, opt-in `prompt-user` Touch ID lease) |
 | **Hardware broker & Wire v1** | `~/Library/Application Support/owo/hardware/broker.sock` (`launchd` `0%` idle) + COBS + `CRC-16/CCITT-FALSE` (`VID 0x303A`) | `owo-hw-broker` / `OwO Terminal` (`ESP32-S3`) | `owo ui hardware` (Hardware Studio), standalone `owo mcp`, `OwO Mux` (opt-in bridge), web `OwO Studio` (fallback) |
+| **Print daemon & LAN peripheral IPC** | `~/Library/Application Support/owo/print/control.sock` (`0600`, `getpeereid()` + `LOCAL_PEERTOKEN`) + pinned RFC 1918 TLS (`MQTT :8883`, `FTPS :990`, local camera) | `owo-printd` / `owo-print` | `owo ui print`, standalone `owo mcp --service print`, `OwO Mux` WebView, `OwO Hardware` (`build123d` outputs) |
 | **SSH ControlPath sockets** | `$DARWIN_USER_TEMP_DIR/owo-ssh/` (`0700`, non-symlink; never `/tmp`) | `OwO Mux.app` | Remote SSH `tmux -CC` sessions |
 | **Shared Themes & 6-State Vocabulary** | `owo-spec/themes/themes.json` (9 presets, `owo_brass` default) + `idle`/`thinking`/`working`/`happy`/`alert`/`sleeping` | `owo-spec/themes/` & `tokens/` | Every product (`OwO Mux`, `owo ui` WebViews, `OwO Speak` pill, `OwO Monitor`, `OwO Terminal`, `OwO Studio`) |
 
@@ -174,3 +181,4 @@ Read the detailed design document for each product family:
 3. [**OwO Mux & OwO Buddy**](owo-mux.md) - Layer 1 **1 Native Desktop GUI**: Apple Silicon Rust/GPUI Metal Agent Cockpit + generic terminal-space `WKWebView` host (`owo-ui://` `0600` `AF_UNIX`, 0 TCP ports), Sticky Sessions + Collapsible Folders, `libghostty-vt`, remote SSH `tmux -CC`, `LOCAL_PEERPID` PTY-ancestry guard, shared `.owo-spec/themes/`, and 16-character 2-color Pincer-family sprite kit.
 4. [**OwO Speak**](owo-speak.md) - Layer 1 tiny native OS surface #1 (zero settings window): Apple Silicon (macOS 15/26+) zero-network 3-fabric local dictation (`Fn` / Talk key, 120 Hz Metal pill) and encrypted dual-stream raw meeting transcription (`Me` / `Others`, `.owoe` `AES-256-GCM` vaults, opt-in `control.sock`; configured via `owo ui speak`).
 5. [**OwO Hardware (Terminal, Pad, Studio & Helper)**](owo-hardware.md) - Layer 2 `ADR-0014` 100% FOSS (`build123d` + `KiCad 10` + `Blender 5.2.1 LTS`) CNC aluminum/brass `S1-Audio V3` desk companion, magnetic `2x1` hot-swap keypad, `owo ui hardware` Hardware Studio + static web demo fallback, `owo-hw-broker`, and tiny native OS surface #2 (`OwO Helper.app` headless hotkey daemon).
+6. [**OwO Print**](owo-print.md) - Layer 2 100% local, LAN-only 3D printer control (`owo-print`, `owo-printd`), headless slicing wrapper (`OrcaSlicer` / `BambuStudio` CLI via `SlicerBackend`), live bed camera/telemetry WebView (`owo ui print`), and Pillar 5 MCP (`owo_print_*`) targeting Bambu Lab H2C (Vortek multi-hotend) in LAN Only + Developer Mode with fail-closed RFC 1918 IP validation and human Micro-Approval Cards for every physical action.

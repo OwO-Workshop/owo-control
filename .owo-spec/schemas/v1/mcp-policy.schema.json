@@ -141,6 +141,48 @@
             }
           }
         },
+        "print": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/policyTier",
+              "default": "prompt-user",
+              "description": "OwO Print (`owo_print_*`) LAN-only 3D printer control & headless slicing. Read-only telemetry, slicing, and bed camera inspection run directly; physical actions (start_print, set_temps, stop_print, send_gcode) ALWAYS resolve to 'prompt-user' staging a 1-click Micro-Approval Card showing live bed camera frame, temps, and Vortek/AMS filament mapping."
+            },
+            "require_approval_for_physical_actions": {
+              "const": true,
+              "default": true,
+              "description": "Hard invariant: start_print, set_temps, stop_print, and send_gcode always require 1-click human Micro-Approval Card confirmation."
+            },
+            "allow_unapproved_start_print": {
+              "const": false,
+              "default": false,
+              "description": "Never silently auto-applied: starting a physical print always resolves to 'prompt-user' with live bed camera frame and Vortek/AMS mapping."
+            },
+            "allow_unapproved_temps": {
+              "const": false,
+              "default": false,
+              "description": "Never silently auto-applied: nozzle, bed, or chamber temperature changes always resolve to 'prompt-user'."
+            },
+            "allow_unapproved_stop_print": {
+              "const": false,
+              "default": false,
+              "description": "Never silently auto-applied: stopping an active print always resolves to 'prompt-user'."
+            },
+            "allow_unapproved_gcode": {
+              "const": false,
+              "default": false,
+              "description": "Never silently auto-applied: raw G-code transmission always resolves to 'prompt-user'."
+            },
+            "allow_public_ip_connections": {
+              "const": false,
+              "default": false,
+              "description": "Hard denial: printer traffic is restricted strictly to pinned RFC 1918 / link-local LAN IPs (zero internet, zero Bambu Cloud)."
+            }
+          }
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -198,6 +240,7 @@
                 "mux": { "$ref": "#/$defs/policyTier" },
                 "speak": { "$ref": "#/$defs/policyTier" },
                 "hardware": { "$ref": "#/$defs/policyTier" },
+                "print": { "$ref": "#/$defs/policyTier" },
                 "config": { "$ref": "#/$defs/policyTier" },
                 "harness": { "$ref": "#/$defs/policyTier" }
               }
