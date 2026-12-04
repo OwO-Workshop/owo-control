@@ -1,4 +1,5 @@
-//! Unified zero-network CLI and standalone MCP JSON-RPC 2.0 gateway for **The OwO Line**.
+//! Unified zero-network CLI, local WebView UI server, and standalone MCP JSON-RPC 2.0 gateway
+//! for **The OwO Line**.
 
 pub mod config_cmd;
 pub mod discovery;
@@ -6,3 +7,8 @@ pub mod mcp;
 pub mod mcp_doctor;
 pub mod mcp_print;
 pub mod status;
+pub mod ui_api;
+pub mod ui_approvals;
+pub mod ui_assets;
+pub mod ui_guard;
+pub mod ui_http;

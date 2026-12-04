@@ -1,0 +1,701 @@
+//! Isolated local-only HTTP/1.1 transports for `owo ui`.
+//!
+//! - **Transport A (`UiUnixServer`):** `0600` `AF_UNIX` socket verified by `getpeereid()`
+//!   (`owo-ipc`, zero TCP ports, for `OwO Mux` `owo-ui://` `WKWebView`).
+//! - **Transport B (`UiLoopbackServer`):** Strictly ephemeral loopback-only `TcpListener`
+//!   (`127.0.0.1:0`) protected by `ui_guard` (`Host`/`Origin` allowlist, 32-hex CSPRNG
+//!   `X-OwO-Token`, strict CSP, 64 KiB body cap, idle/close auto-exit).
+
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use owo_ipc::{IpcError, UnixIpcListener, verify_socket_file};
+use serde_json::json;
+
+use crate::ui_api::UiAppState;
+use crate::ui_approvals::generate_csprng_hex;
+use crate::ui_assets::{embedded_asset, render_index_html};
+use crate::ui_guard::{
+    Denial, MAX_HEADER_BYTES, Method, Request, Route, STRICT_CSP, TransportMode, UiSurface,
+    is_valid_header_name, route, validate_loopback_addr,
+};
+
+const CONNECTION_TOTAL_DEADLINE: Duration = Duration::from_secs(5);
+const CONNECTION_READ_SLICE: Duration = Duration::from_millis(250);
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const DEFAULT_BROWSER_IDLE_SECS: u64 = 600;
+const DEFAULT_UNIX_IDLE_SECS: u64 = 1800;
+
+/// Transport B: Hardened ephemeral `127.0.0.1:0` loopback HTTP/1.1 server for standalone browsers.
+pub struct UiLoopbackServer {
+    listener: TcpListener,
+    port: u16,
+    token: String,
+    state: UiAppState,
+    idle_timeout: Duration,
+}
+
+impl UiLoopbackServer {
+    /// Binds strictly on `127.0.0.1:0` with a fresh 32-hex CSPRNG session token.
+    pub fn bind_ephemeral(state: UiAppState, idle_timeout: Duration) -> Result<Self, String> {
+        let addr = validate_loopback_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+        let listener = TcpListener::bind(addr).map_err(|e| format!("loopback bind failed: {e}"))?;
+        let local = listener
+            .local_addr()
+            .map_err(|e| format!("failed to inspect loopback addr: {e}"))?;
+        validate_loopback_addr(local)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("failed to set non-blocking loopback listener: {e}"))?;
+
+        let token = generate_csprng_hex(16);
+        Ok(Self {
+            listener,
+            port: local.port(),
+            token,
+            state,
+            idle_timeout,
+        })
+    }
+
+    /// Ephemeral local port bound on `127.0.0.1`.
+    #[must_use]
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Per-session 32-hex CSPRNG token.
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Builds the browser launch URL using URL-fragment token handoff (never sent in HTTP requests).
+    #[must_use]
+    pub fn url_for_surface(&self, surface: UiSurface) -> String {
+        format!(
+            "http://127.0.0.1:{}/{}#t={}",
+            self.port,
+            surface.as_str(),
+            self.token
+        )
+    }
+
+    /// Serves requests until `/api/bye` or `idle_timeout` elapses.
+    pub fn serve(self) -> Result<(), String> {
+        let mode = TransportMode::Loopback {
+            port: self.port,
+            token: &self.token,
+        };
+        let mut last_activity = Instant::now();
+
+        loop {
+            match self.listener.accept() {
+                Ok((mut stream, peer)) => {
+                    if !peer.ip().is_loopback() {
+                        continue;
+                    }
+                    last_activity = Instant::now();
+                    let _ = stream.set_nonblocking(false);
+                    let deadline = Instant::now() + CONNECTION_TOTAL_DEADLINE;
+                    let _ = stream.set_read_timeout(Some(CONNECTION_READ_SLICE));
+                    let _ = stream.set_write_timeout(Some(CONNECTION_TOTAL_DEADLINE));
+                    if matches!(
+                        handle_http_stream(&mut stream, mode, &self.state, deadline),
+                        Ok(true)
+                    ) {
+                        return Ok(());
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if !self.idle_timeout.is_zero() && last_activity.elapsed() >= self.idle_timeout
+                    {
+                        return Ok(());
+                    }
+                    thread::sleep(POLL_INTERVAL);
+                }
+                Err(err) => return Err(format!("loopback accept failed: {err}")),
+            }
+        }
+    }
+}
+
+/// Transport A: Zero-TCP-port `0600` `AF_UNIX` HTTP/1.1 server (`getpeereid()` verified via `owo-ipc`).
+pub struct UiUnixServer {
+    listener: UnixIpcListener,
+    state: UiAppState,
+    idle_timeout: Duration,
+}
+
+impl UiUnixServer {
+    /// Binds a `0600` `AF_UNIX` listener at `socket_path` inside a verified `0700` directory.
+    pub fn bind(
+        socket_path: &Path,
+        state: UiAppState,
+        idle_timeout: Duration,
+    ) -> Result<Self, String> {
+        let listener = UnixIpcListener::bind(socket_path).map_err(|e| e.to_string())?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("failed to set non-blocking AF_UNIX listener: {e}"))?;
+        Ok(Self {
+            listener,
+            state,
+            idle_timeout,
+        })
+    }
+
+    /// Bound Unix socket path.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        self.listener.path()
+    }
+
+    /// Serves peer-verified `AF_UNIX` requests until `/api/bye` or `idle_timeout` elapses.
+    pub fn serve(self) -> Result<(), String> {
+        let mode = TransportMode::UnixSocket;
+        let mut last_activity = Instant::now();
+
+        loop {
+            match self.listener.accept_verified() {
+                Ok((mut stream, _peer)) => {
+                    // shortcut: enforces getpeereid() same-UID via owo-ipc; add SecCodeCopyGuestWithAttributes
+                    // designated-requirement check on peer.audit_token once Developer ID distribution ships.
+                    last_activity = Instant::now();
+                    let _ = stream.set_nonblocking(false);
+                    let deadline = Instant::now() + CONNECTION_TOTAL_DEADLINE;
+                    let _ = stream.set_read_timeout(Some(CONNECTION_READ_SLICE));
+                    let _ = stream.set_write_timeout(Some(CONNECTION_TOTAL_DEADLINE));
+                    if matches!(
+                        handle_http_stream(&mut stream, mode, &self.state, deadline),
+                        Ok(true)
+                    ) {
+                        return Ok(());
+                    }
+                }
+                Err(IpcError::Io { source, .. }) if source.kind() == io::ErrorKind::WouldBlock => {
+                    if !self.idle_timeout.is_zero() && last_activity.elapsed() >= self.idle_timeout
+                    {
+                        return Ok(());
+                    }
+                    thread::sleep(POLL_INTERVAL);
+                }
+                Err(IpcError::PeerUidMismatch { .. } | IpcError::PeerVerification(_)) => {
+                    // Fail-closed: reject unverified peer and continue serving.
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+    }
+}
+
+/// Resolves `owo-mux` from explicit known local install locations (avoids untrusted `$PATH` hijack).
+fn resolve_owo_mux_binary() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let h = PathBuf::from(home);
+        candidates.push(h.join(".local").join("bin").join("owo-mux"));
+        candidates.push(h.join(".cargo").join("bin").join("owo-mux"));
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/bin/owo-mux"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Checks if `OwO Mux` is live and attempts to open `surface` inside its terminal-space `WKWebView`.
+///
+/// Always redirects stdio to null so calling this from `owo mcp` never corrupts JSON-RPC streams.
+#[must_use]
+pub fn try_open_in_mux(surface: UiSurface, runtime_dir: &Path) -> bool {
+    let candidates = [
+        runtime_dir
+            .parent()
+            .map(|p| p.join("owo-mux").join("control.sock")),
+        Some(runtime_dir.join("mux").join("control.sock")),
+    ];
+    let mux_live = candidates
+        .iter()
+        .flatten()
+        .any(|sock| verify_socket_file(sock).is_ok());
+    if !mux_live {
+        return false;
+    }
+
+    let Some(bin) = resolve_owo_mux_binary() else {
+        return false;
+    };
+
+    let Ok(mut child) = Command::new(bin)
+        .arg("ctl")
+        .arg("ui")
+        .arg("open")
+        .arg("--surface")
+        .arg(surface.as_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Executes `owo ui ...` CLI subcommand.
+pub fn run_ui_command(
+    config_dir: &Path,
+    runtime_dir: &Path,
+    app_search_dirs: &[PathBuf],
+    args: &[String],
+) -> Result<(), String> {
+    if let Some(first) = args.first().map(String::as_str) {
+        match first {
+            "-h" | "--help" | "help" => {
+                print!("{}", ui_usage());
+                return Ok(());
+            }
+            "serve-socket" => {
+                return run_serve_socket(config_dir, runtime_dir, app_search_dirs, &args[1..]);
+            }
+            _ => {}
+        }
+    }
+
+    let mut surface = UiSurface::Config;
+    let mut surface_set = false;
+    let mut force_browser = false;
+    let mut no_open = false;
+    let mut idle_secs = DEFAULT_BROWSER_IDLE_SECS;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--browser" => force_browser = true,
+            "--no-open" => no_open = true,
+            "--idle-timeout-secs" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--idle-timeout-secs requires a non-negative integer")?;
+                idle_secs = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --idle-timeout-secs '{raw}'"))?;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown ui flag '{flag}'\n\n{}", ui_usage()));
+            }
+            pos => {
+                if surface_set {
+                    return Err(format!("unexpected ui argument '{pos}'\n\n{}", ui_usage()));
+                }
+                surface = UiSurface::parse(pos).ok_or_else(|| {
+                    format!(
+                        "unknown ui surface '{pos}' (expected one of: config, mux, speak, hardware, harness, install, approve)"
+                    )
+                })?;
+                surface_set = true;
+            }
+        }
+        i += 1;
+    }
+
+    if !force_browser && try_open_in_mux(surface, runtime_dir) {
+        return Ok(());
+    }
+
+    let state = UiAppState::new(
+        config_dir.to_path_buf(),
+        runtime_dir.to_path_buf(),
+        app_search_dirs.to_vec(),
+    );
+    let server = UiLoopbackServer::bind_ephemeral(state, Duration::from_secs(idle_secs))?;
+    let url = server.url_for_surface(surface);
+    println!(
+        "OwO UI ({}) listening on 127.0.0.1:{}",
+        surface.as_str(),
+        server.port()
+    );
+    if !no_open {
+        let _ = Command::new("/usr/bin/open")
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    } else {
+        println!("Open in browser: {url}");
+    }
+    server.serve()
+}
+
+fn run_serve_socket(
+    config_dir: &Path,
+    runtime_dir: &Path,
+    app_search_dirs: &[PathBuf],
+    args: &[String],
+) -> Result<(), String> {
+    let mut socket_path = runtime_dir.join("ui.sock");
+    let mut idle_secs = DEFAULT_UNIX_IDLE_SECS;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--socket requires a path")?;
+                socket_path = PathBuf::from(raw);
+            }
+            "--idle-timeout-secs" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--idle-timeout-secs requires a non-negative integer")?;
+                idle_secs = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --idle-timeout-secs '{raw}'"))?;
+            }
+            other => {
+                return Err(format!(
+                    "unknown serve-socket flag '{other}'\n\n{}",
+                    ui_usage()
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let state = UiAppState::new(
+        config_dir.to_path_buf(),
+        runtime_dir.to_path_buf(),
+        app_search_dirs.to_vec(),
+    );
+    let server = UiUnixServer::bind(&socket_path, state, Duration::from_secs(idle_secs))?;
+    println!(
+        "OwO UI AF_UNIX server listening at {} (0600, getpeereid verified)",
+        server.socket_path().display()
+    );
+    server.serve()
+}
+
+fn ui_usage() -> &'static str {
+    "Usage:\n  owo ui [config|mux|speak|hardware|harness|install|approve] [--browser] [--no-open] [--idle-timeout-secs <n>]\n  owo ui serve-socket [--socket <path>] [--idle-timeout-secs <n>]\n"
+}
+
+fn handle_http_stream<S: Read + Write>(
+    stream: &mut S,
+    mode: TransportMode<'_>,
+    state: &UiAppState,
+    deadline: Instant,
+) -> Result<bool, String> {
+    let (header_bytes, leftover) = match read_header_block(stream, deadline) {
+        Ok(pair) => pair,
+        Err(denial) => {
+            let _ = write_denial(stream, denial);
+            return Ok(false);
+        }
+    };
+
+    let Ok(header_str) = std::str::from_utf8(&header_bytes) else {
+        let _ = write_denial(stream, Denial::BadRequest);
+        return Ok(false);
+    };
+
+    let mut lines = header_str.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        let _ = write_denial(stream, Denial::BadRequest);
+        return Ok(false);
+    };
+    if req_line.contains(['\r', '\n']) {
+        let _ = write_denial(stream, Denial::BadRequest);
+        return Ok(false);
+    }
+
+    let mut parts = req_line.split(' ');
+    let (Some(method_str), Some(target), Some(proto)) = (parts.next(), parts.next(), parts.next())
+    else {
+        let _ = write_denial(stream, Denial::BadRequest);
+        return Ok(false);
+    };
+    if parts.next().is_some() || target.is_empty() || (proto != "HTTP/1.1" && proto != "HTTP/1.0") {
+        let _ = write_denial(stream, Denial::BadRequest);
+        return Ok(false);
+    }
+
+    let method = match method_str {
+        "GET" => Method::Get,
+        "POST" => Method::Post,
+        _ => Method::Other,
+    };
+
+    let mut host_header: Option<&str> = None;
+    let mut origin_header: Option<&str> = None;
+    let mut token_header: Option<&str> = None;
+    let mut content_length_header: Option<&str> = None;
+    let mut has_transfer_encoding = false;
+
+    for line in lines {
+        if line.is_empty() || line.contains(['\r', '\n']) {
+            let _ = write_denial(stream, Denial::BadRequest);
+            return Ok(false);
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            let _ = write_denial(stream, Denial::BadRequest);
+            return Ok(false);
+        };
+        if !is_valid_header_name(name) {
+            let _ = write_denial(stream, Denial::BadRequest);
+            return Ok(false);
+        }
+        let trimmed = value.trim();
+        if name.eq_ignore_ascii_case("host") {
+            if host_header.is_some() {
+                let _ = write_denial(stream, Denial::BadRequest);
+                return Ok(false);
+            }
+            host_header = Some(trimmed);
+        } else if name.eq_ignore_ascii_case("origin") {
+            if origin_header.is_some() {
+                let _ = write_denial(stream, Denial::BadRequest);
+                return Ok(false);
+            }
+            origin_header = Some(trimmed);
+        } else if name.eq_ignore_ascii_case("x-owo-token") {
+            if token_header.is_some() {
+                let _ = write_denial(stream, Denial::BadRequest);
+                return Ok(false);
+            }
+            token_header = Some(trimmed);
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if content_length_header.is_some() {
+                let _ = write_denial(stream, Denial::BadRequest);
+                return Ok(false);
+            }
+            content_length_header = Some(trimmed);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            has_transfer_encoding = true;
+        }
+    }
+
+    let req = Request {
+        method,
+        target,
+        host_header,
+        origin_header,
+        token_header,
+        content_length_header,
+        has_transfer_encoding,
+    };
+
+    let routed = match route(&req, mode) {
+        Ok(r) => r,
+        Err(denial) => {
+            let _ = write_denial(stream, denial);
+            return Ok(false);
+        }
+    };
+
+    match routed {
+        Route::Index { surface } => {
+            let theme = match mode {
+                TransportMode::UnixSocket => state.current_theme_preset(),
+                TransportMode::Loopback { .. } => "owo_brass",
+            };
+            let html = render_index_html(surface, theme);
+            write_http_response(
+                stream,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+            )?;
+            Ok(false)
+        }
+        Route::Static(rel) => match embedded_asset(&rel) {
+            Some(asset) => {
+                write_http_response(stream, 200, "OK", asset.content_type, asset.bytes)?;
+                Ok(false)
+            }
+            None => {
+                write_denial(stream, Denial::NotFound)?;
+                Ok(false)
+            }
+        },
+        Route::Api {
+            endpoint,
+            body_length,
+        } => {
+            let body = match read_exact_body(stream, leftover, body_length, deadline) {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = write_denial(stream, Denial::BadRequest);
+                    return Ok(false);
+                }
+            };
+            let reply = state.dispatch_api(endpoint, &body);
+            let bytes = serde_json::to_vec(&reply.body).map_err(|e| e.to_string())?;
+            write_http_response(
+                stream,
+                reply.status,
+                status_reason(reply.status),
+                "application/json; charset=utf-8",
+                &bytes,
+            )?;
+            Ok(reply.should_shutdown)
+        }
+    }
+}
+
+fn read_header_block<R: Read>(
+    stream: &mut R,
+    deadline: Instant,
+) -> Result<(Vec<u8>, Vec<u8>), Denial> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+
+    loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos > MAX_HEADER_BYTES {
+                return Err(Denial::PayloadTooLarge);
+            }
+            let leftover = buf[pos + 4..].to_vec();
+            buf.truncate(pos);
+            return Ok((buf, leftover));
+        }
+        if buf.len() > MAX_HEADER_BYTES + 4 {
+            return Err(Denial::PayloadTooLarge);
+        }
+        if Instant::now() >= deadline {
+            return Err(Denial::BadRequest);
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err(Denial::BadRequest),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Err(Denial::BadRequest),
+        }
+    }
+}
+
+fn read_exact_body<R: Read>(
+    stream: &mut R,
+    leftover: Vec<u8>,
+    expected_len: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, io::Error> {
+    if expected_len == 0 {
+        return Ok(Vec::new());
+    }
+    if leftover.len() >= expected_len {
+        return Ok(leftover[..expected_len].to_vec());
+    }
+    let mut body = Vec::with_capacity(expected_len);
+    body.extend_from_slice(&leftover);
+    while body.len() < expected_len {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request deadline exceeded",
+            ));
+        }
+        let need = expected_len - body.len();
+        let mut chunk = [0u8; 4096];
+        let cap = chunk.len().min(need);
+        match stream.read(&mut chunk[..cap]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated HTTP body",
+                ));
+            }
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(body)
+}
+
+fn write_denial<W: Write>(stream: &mut W, denial: Denial) -> Result<(), String> {
+    let body = serde_json::to_vec(&json!({ "error": denial.code() })).map_err(|e| e.to_string())?;
+    write_http_response(
+        stream,
+        denial.status(),
+        denial.reason(),
+        "application/json; charset=utf-8",
+        &body,
+    )
+}
+
+fn write_http_response<W: Write>(
+    stream: &mut W,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(), String> {
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+Content-Type: {content_type}\r\n\
+Content-Length: {}\r\n\
+Content-Security-Policy: {STRICT_CSP}\r\n\
+X-Content-Type-Options: nosniff\r\n\
+Referrer-Policy: no-referrer\r\n\
+Cache-Control: no-store\r\n\
+Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|e| e.to_string())?;
+    stream.write_all(body).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())
+}
+
+const fn status_reason(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        _ => "Internal Server Error",
+    }
+}

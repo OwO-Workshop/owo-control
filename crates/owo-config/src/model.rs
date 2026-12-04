@@ -97,7 +97,7 @@ impl Default for ThemeConfig {
 }
 
 fn default_theme_preset() -> String {
-    "owo-brass".to_string()
+    "owo_brass".to_string()
 }
 fn default_accent_hex() -> String {
     "#C8A86B".to_string()
@@ -357,6 +357,11 @@ impl McpPolicyConfig {
     #[must_use]
     pub fn effective_tier(&self, service: &str, profile: Option<&str>) -> PolicyTier {
         let base = match service {
+            "control" => self
+                .services
+                .control
+                .as_ref()
+                .map_or(self.default_action, |s| s.mode),
             "mux" => self
                 .services
                 .mux
@@ -388,6 +393,7 @@ impl McpPolicyConfig {
         let tier = if let Some(prof_name) = profile {
             if let Some(prof) = self.profiles.get(prof_name) {
                 match service {
+                    "control" => prof.services.control.unwrap_or(base),
                     "mux" => prof.services.mux.unwrap_or(base),
                     "speak" => prof.services.speak.unwrap_or(base),
                     "hardware" => prof.services.hardware.unwrap_or(base),
@@ -419,11 +425,20 @@ impl McpPolicyConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct McpServicesPolicy {
+    pub control: Option<McpControlServicePolicy>,
     pub mux: Option<McpMuxServicePolicy>,
     pub speak: Option<McpSpeakServicePolicy>,
     pub hardware: Option<McpHardwareServicePolicy>,
     pub config: Option<McpReadOnlyServicePolicy>,
     pub harness: Option<McpHarnessServicePolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpControlServicePolicy {
+    pub mode: PolicyTier,
+    #[serde(default = "default_true")]
+    pub require_approval_for_writes: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -504,6 +519,7 @@ pub struct McpProfilePolicy {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct McpProfileServices {
+    pub control: Option<PolicyTier>,
     pub mux: Option<PolicyTier>,
     pub speak: Option<PolicyTier>,
     pub hardware: Option<PolicyTier>,

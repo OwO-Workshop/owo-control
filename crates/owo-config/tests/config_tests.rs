@@ -51,7 +51,7 @@ schema_version = 1
 active_profile = "focus"
 
 [theme]
-preset = "owo-brass"
+preset = "owo_brass"
 font_size_pt = 14
 
 [profiles.base]
@@ -141,12 +141,18 @@ fn validates_all_six_schemas_and_rejects_violations() -> Result<(), Box<dyn Erro
         Err(ConfigError::SchemaViolation { .. })
     ));
 
-    // Reject mcp-policy config.mode = "allow" (strictly off|read-only)
+    // Reject mcp-policy config.allow_writes = true (strictly const: false)
     let bad_mcp = parse_and_validate_toml(
         ConfigFile::McpPolicy,
-        "schema_version = 1\ndefault_action = \"off\"\n[services.config]\nmode = \"allow\"\n",
+        "schema_version = 1\ndefault_action = \"off\"\n[services.config]\nmode = \"read-only\"\nallow_writes = true\n",
     );
     assert!(matches!(bad_mcp, Err(ConfigError::SchemaViolation { .. })));
+
+    // Valid mcp-policy with services.control
+    parse_and_validate_toml(
+        ConfigFile::McpPolicy,
+        "schema_version = 1\ndefault_action = \"off\"\n[services.control]\nmode = \"prompt-user\"\nrequire_approval_for_writes = true\n",
+    )?;
 
     Ok(())
 }
@@ -218,7 +224,7 @@ fn enforces_0700_0600_and_rejects_symlinks() -> Result<(), Box<dyn Error>> {
 #[test]
 fn atomic_flock_write_preserves_comments_and_formatting() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new("edit")?;
-    let initial = "# Top header comment\nschema_version = 1\n\n[theme]\n# Keep this comment!\npreset = \"owo-brass\"\nfont_size_pt = 13\n";
+    let initial = "# Top header comment\nschema_version = 1\n\n[theme]\n# Keep this comment!\npreset = \"owo_brass\"\nfont_size_pt = 13\n";
     let owo_path = ConfigFile::Owo.path_in(&tmp.path);
     write_atomic_secure(&owo_path, initial.as_bytes())?;
 
@@ -295,11 +301,11 @@ fn kqueue_watcher_reloads_live_on_atomic_update() -> Result<(), Box<dyn Error>> 
     let owo_path = ConfigFile::Owo.path_in(&tmp.path);
     write_atomic_secure(
         &owo_path,
-        b"schema_version = 1\n[theme]\npreset = \"owo-brass\"\n",
+        b"schema_version = 1\n[theme]\npreset = \"owo_brass\"\n",
     )?;
 
     let lkg = LkgConfigStore::new(&tmp.path, None);
-    assert_eq!(lkg.current()?.theme.preset, "owo-brass");
+    assert_eq!(lkg.current()?.theme.preset, "owo_brass");
 
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_cb = Arc::clone(&hits);
@@ -308,11 +314,11 @@ fn kqueue_watcher_reloads_live_on_atomic_update() -> Result<(), Box<dyn Error>> 
     })?;
 
     // Trigger an atomic config change.
-    set_config_key(&tmp.path, ConfigFile::Owo, "theme.preset", "high-contrast")?;
+    set_config_key(&tmp.path, ConfigFile::Owo, "theme.preset", "tokyo_night")?;
 
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        if hits.load(Ordering::SeqCst) > 0 && lkg.current()?.theme.preset == "high-contrast" {
+        if hits.load(Ordering::SeqCst) > 0 && lkg.current()?.theme.preset == "tokyo_night" {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -322,7 +328,7 @@ fn kqueue_watcher_reloads_live_on_atomic_update() -> Result<(), Box<dyn Error>> 
         hits.load(Ordering::SeqCst) >= 1,
         "expected kqueue reload callback"
     );
-    assert_eq!(lkg.current()?.theme.preset, "high-contrast");
+    assert_eq!(lkg.current()?.theme.preset, "tokyo_night");
     Ok(())
 }
 
@@ -368,11 +374,11 @@ fn export_env_is_shell_safe_and_rejects_control_chars() -> Result<(), Box<dyn Er
     let built = build_env_map(&eff);
     assert_eq!(
         built.get("OWO_THEME_PRESET").map(String::as_str),
-        Some("owo-brass")
+        Some("owo_brass")
     );
     assert_eq!(
         get_effective_key(&eff, "theme.preset")?,
-        serde_json::json!("owo-brass")
+        serde_json::json!("owo_brass")
     );
     Ok(())
 }

@@ -25,10 +25,10 @@ pub use fs_sec::{
 };
 pub use model::{
     AgentProfile, HardwareConfig, HarnessConfig, HarnessWorkspaceConfig, HotkeysConfig,
-    McpAuditPolicy, McpHardwareServicePolicy, McpHarnessServicePolicy, McpMuxServicePolicy,
-    McpPolicyConfig, McpProfilePolicy, McpReadOnlyServicePolicy, McpServicesPolicy,
-    McpSpeakServicePolicy, MuxConfig, OwoConfig, PolicyTier, ProfileOverlay, SecurityConfig,
-    SpeakConfig, ThemeConfig,
+    McpAuditPolicy, McpControlServicePolicy, McpHardwareServicePolicy, McpHarnessServicePolicy,
+    McpMuxServicePolicy, McpPolicyConfig, McpProfilePolicy, McpReadOnlyServicePolicy,
+    McpServicesPolicy, McpSpeakServicePolicy, MuxConfig, OwoConfig, PolicyTier, ProfileOverlay,
+    SecurityConfig, SpeakConfig, ThemeConfig,
 };
 pub use paths::{
     ConfigFile, default_app_support_dir, default_config_dir, expand_config_path, resolve_owo_home,

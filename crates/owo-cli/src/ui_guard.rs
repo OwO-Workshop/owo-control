@@ -1,0 +1,429 @@
+//! Pure-function security guard for `owo ui` local WebViews.
+//!
+//! Zero I/O, zero clocks, zero logging: parses untrusted request metadata and returns
+//! either a validated [`Route`] or a fail-closed [`Denial`].
+
+use std::net::SocketAddr;
+
+/// Maximum POST request body size (64 KiB).
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// Maximum HTTP header block size (16 KiB).
+pub const MAX_HEADER_BYTES: usize = 16 * 1024;
+
+/// Maximum allowed JSON nesting depth before parsing.
+pub const MAX_JSON_DEPTH: usize = 64;
+
+/// Maximum length of a static asset path.
+const MAX_STATIC_PATH_LENGTH: usize = 160;
+
+/// Strict Content-Security-Policy emitted on every `owo ui` response (`.owo-spec/ui-kit/README.md`).
+pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+/// Strict compile-time enum of supported `owo ui` surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiSurface {
+    Config,
+    Mux,
+    Speak,
+    Hardware,
+    Harness,
+    Install,
+    Approve,
+}
+
+impl UiSurface {
+    /// All canonical surface names in display order.
+    pub const ALL: [Self; 7] = [
+        Self::Config,
+        Self::Mux,
+        Self::Speak,
+        Self::Hardware,
+        Self::Harness,
+        Self::Install,
+        Self::Approve,
+    ];
+
+    /// Parses a strict lowercase surface identifier. Rejects unknown names and traversal.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "config" => Some(Self::Config),
+            "mux" => Some(Self::Mux),
+            "speak" => Some(Self::Speak),
+            "hardware" => Some(Self::Hardware),
+            "harness" => Some(Self::Harness),
+            "install" => Some(Self::Install),
+            "approve" => Some(Self::Approve),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Mux => "mux",
+            Self::Speak => "speak",
+            Self::Hardware => "hardware",
+            Self::Harness => "harness",
+            Self::Install => "install",
+            Self::Approve => "approve",
+        }
+    }
+
+    /// Human-readable title for the surface.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Config => "Config",
+            Self::Mux => "OwO Mux",
+            Self::Speak => "OwO Speak",
+            Self::Hardware => "Hardware Studio",
+            Self::Harness => "OwO Harness",
+            Self::Install => "Modular Installer",
+            Self::Approve => "Approvals",
+        }
+    }
+}
+
+/// Validates that a bind address is strictly loopback (`127.0.0.1` or `::1`).
+pub fn validate_loopback_addr(addr: SocketAddr) -> Result<SocketAddr, String> {
+    if addr.ip().is_loopback() {
+        Ok(addr)
+    } else {
+        Err(format!(
+            "refusing non-loopback bind address '{addr}' (Zone B1 allows loopback only)"
+        ))
+    }
+}
+
+/// Supported HTTP methods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Post,
+    Other,
+}
+
+/// Active transport security context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportMode<'a> {
+    /// Transport A: `0600` `AF_UNIX` socket verified by `getpeereid()` (`owo-ipc`).
+    UnixSocket,
+    /// Transport B: Ephemeral `127.0.0.1:<port>` loopback with 32-hex CSPRNG session token.
+    Loopback { port: u16, token: &'a str },
+}
+
+/// Parsed HTTP request metadata inspected before reading body or dispatching.
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'a> {
+    pub method: Method,
+    pub target: &'a str,
+    pub host_header: Option<&'a str>,
+    pub origin_header: Option<&'a str>,
+    pub token_header: Option<&'a str>,
+    pub content_length_header: Option<&'a str>,
+    pub has_transfer_encoding: bool,
+}
+
+/// Validated API endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiEndpoint {
+    Status,
+    ConfigGet,
+    ConfigSet,
+    ThemeGet,
+    ThemeSet,
+    McpDoctor,
+    ApproveList,
+    ApproveStage,
+    ApproveConfirm,
+    Bye,
+}
+
+/// Validated route returned by [`route`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    Index {
+        surface: UiSurface,
+    },
+    Static(String),
+    Api {
+        endpoint: ApiEndpoint,
+        body_length: usize,
+    },
+}
+
+/// Fail-closed refusal mapped directly to an HTTP status code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Denial {
+    BadRequest,
+    Forbidden,
+    NotFound,
+    MethodNotAllowed,
+    LengthRequired,
+    PayloadTooLarge,
+}
+
+impl Denial {
+    /// HTTP numeric status code.
+    #[must_use]
+    pub const fn status(self) -> u16 {
+        match self {
+            Self::BadRequest => 400,
+            Self::Forbidden => 403,
+            Self::NotFound => 404,
+            Self::MethodNotAllowed => 405,
+            Self::LengthRequired => 411,
+            Self::PayloadTooLarge => 413,
+        }
+    }
+
+    /// HTTP reason phrase.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::BadRequest => "Bad Request",
+            Self::Forbidden => "Forbidden",
+            Self::NotFound => "Not Found",
+            Self::MethodNotAllowed => "Method Not Allowed",
+            Self::LengthRequired => "Length Required",
+            Self::PayloadTooLarge => "Payload Too Large",
+        }
+    }
+
+    /// Machine-readable JSON error code.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::BadRequest => "bad_request",
+            Self::Forbidden => "forbidden",
+            Self::NotFound => "not_found",
+            Self::MethodNotAllowed => "method_not_allowed",
+            Self::LengthRequired => "length_required",
+            Self::PayloadTooLarge => "payload_too_large",
+        }
+    }
+}
+
+/// Validates RFC 9110 header field name (`1*tchar`, no whitespace or control bytes).
+#[must_use]
+pub fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Single entry point validating Host, Origin, Token, Content-Length, and route path.
+pub fn route(req: &Request<'_>, mode: TransportMode<'_>) -> Result<Route, Denial> {
+    check_host_and_origin(req.host_header, req.origin_header, mode)?;
+
+    let (path, _query) = split_target(req.target);
+
+    if path.starts_with("/api/") {
+        check_api_token(req.token_header, mode)?;
+        let (endpoint, expects_body) = match (req.method, path) {
+            (Method::Get, "/api/status") => (ApiEndpoint::Status, false),
+            (Method::Get, "/api/config") => (ApiEndpoint::ConfigGet, false),
+            (Method::Post, "/api/config/set") => (ApiEndpoint::ConfigSet, true),
+            (Method::Get, "/api/theme") => (ApiEndpoint::ThemeGet, false),
+            (Method::Post, "/api/theme") => (ApiEndpoint::ThemeSet, true),
+            (Method::Get, "/api/mcp/doctor") => (ApiEndpoint::McpDoctor, false),
+            (Method::Get, "/api/approve/list") => (ApiEndpoint::ApproveList, false),
+            (Method::Post, "/api/approve/stage") => (ApiEndpoint::ApproveStage, true),
+            (Method::Post, "/api/approve/confirm") => (ApiEndpoint::ApproveConfirm, true),
+            (Method::Post, "/api/bye") => (ApiEndpoint::Bye, true),
+            (Method::Get | Method::Post, _) => return Err(Denial::NotFound),
+            (Method::Other, _) => return Err(Denial::MethodNotAllowed),
+        };
+        let body_length = if expects_body {
+            check_body_length(req)?
+        } else {
+            0
+        };
+        return Ok(Route::Api {
+            endpoint,
+            body_length,
+        });
+    }
+
+    match req.method {
+        Method::Get => {
+            if path == "/" {
+                return Ok(Route::Index {
+                    surface: UiSurface::Config,
+                });
+            }
+            if let Some(surface) = path.strip_prefix('/').and_then(UiSurface::parse) {
+                return Ok(Route::Index { surface });
+            }
+            static_path(path).map(Route::Static).ok_or(Denial::NotFound)
+        }
+        Method::Post => Err(Denial::NotFound),
+        Method::Other => Err(Denial::MethodNotAllowed),
+    }
+}
+
+/// Validates Host (anti-DNS-rebinding) and Origin headers according to active transport.
+fn check_host_and_origin(
+    host: Option<&str>,
+    origin: Option<&str>,
+    mode: TransportMode<'_>,
+) -> Result<(), Denial> {
+    match mode {
+        TransportMode::UnixSocket => {
+            if let Some(orig) = origin {
+                let allowed = orig.starts_with("owo-ui://") || orig == "null";
+                if !allowed {
+                    return Err(Denial::Forbidden);
+                }
+            }
+            Ok(())
+        }
+        TransportMode::Loopback { port, .. } => {
+            let expected_host = format!("127.0.0.1:{port}");
+            let host_ok = host.is_some_and(|h| h == expected_host);
+            let origin_ok = origin_allowed_loopback(origin, port);
+            if host_ok && origin_ok {
+                Ok(())
+            } else {
+                Err(Denial::Forbidden)
+            }
+        }
+    }
+}
+
+fn check_api_token(token_header: Option<&str>, mode: TransportMode<'_>) -> Result<(), Denial> {
+    match mode {
+        TransportMode::UnixSocket => Ok(()),
+        TransportMode::Loopback { token, .. } => {
+            if token_header.is_some_and(|given| tokens_match(given, token)) {
+                Ok(())
+            } else {
+                Err(Denial::Forbidden)
+            }
+        }
+    }
+}
+
+/// Constant-time token comparison (fixed 32-hex session token length).
+#[must_use]
+pub fn tokens_match(given: &str, expected: &str) -> bool {
+    if expected.is_empty() || given.len() != expected.len() {
+        return false;
+    }
+    let diff = given
+        .bytes()
+        .zip(expected.bytes())
+        .fold(0u8, |acc, (l, r)| acc | (l ^ r));
+    diff == 0
+}
+
+/// Checks `Origin` header on loopback transport: absent is ok (same-origin GET / curl),
+/// present must match `http://127.0.0.1:<port>` exactly.
+#[must_use]
+pub fn origin_allowed_loopback(origin: Option<&str>, port: u16) -> bool {
+    match origin {
+        None => true,
+        Some(orig) => orig
+            .strip_prefix("http://127.0.0.1:")
+            .is_some_and(|rest| rest == port.to_string()),
+    }
+}
+
+/// Validates a relative static asset path with strict segment rules (no `..`, no leading `.`, no `%`).
+#[must_use]
+pub fn static_path(path: &str) -> Option<String> {
+    let relative = path.strip_prefix('/')?;
+    let valid = !relative.is_empty()
+        && relative.len() <= MAX_STATIC_PATH_LENGTH
+        && relative.split('/').all(is_valid_segment);
+    valid.then(|| relative.to_string())
+}
+
+fn is_valid_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.starts_with('.')
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+}
+
+fn check_body_length(req: &Request<'_>) -> Result<usize, Denial> {
+    if req.has_transfer_encoding {
+        return Err(Denial::LengthRequired);
+    }
+    let text = req.content_length_header.ok_or(Denial::LengthRequired)?;
+    let len = parse_decimal(text).ok_or(Denial::BadRequest)?;
+    if len > MAX_BODY_BYTES {
+        Err(Denial::PayloadTooLarge)
+    } else {
+        Ok(len)
+    }
+}
+
+fn split_target(target: &str) -> (&str, &str) {
+    target.split_once('?').unwrap_or((target, ""))
+}
+
+fn parse_decimal(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Validates that `bytes` does not exceed `max_depth` nested JSON arrays/objects.
+#[must_use]
+pub fn check_json_depth(bytes: &[u8], max_depth: usize) -> bool {
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth = depth.saturating_add(1);
+                if depth > max_depth {
+                    return false;
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    true
+}

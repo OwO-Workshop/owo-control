@@ -470,21 +470,21 @@ fn status_doctor_and_config_cli_commands_work_end_to_end() -> Result<(), Box<dyn
     )?;
     assert!(env_out.contains("export OWO_THEME_PRESET='midnight'"));
 
-    // Create a mock OwO Control.app bundle with Info.plist OwOComponent dict.
-    let contents = env.apps_dir.join("OwO Control.app").join("Contents");
+    // Create a mock OwO Mux.app bundle with Info.plist OwOComponent dict.
+    let contents = env.apps_dir.join("OwO Mux.app").join("Contents");
     fs::create_dir_all(&contents)?;
     let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key>
-  <string>dev.constdecimalserrno.owo-control</string>
+  <string>dev.constdecimalserrno.owo-mux</string>
   <key>CFBundleShortVersionString</key>
   <string>0.1.0</string>
   <key>OwOComponent</key>
   <dict>
     <key>product_id</key>
-    <string>control</string>
+    <string>mux</string>
     <key>schema_version</key>
     <integer>1</integer>
   </dict>
@@ -511,8 +511,8 @@ fn status_doctor_and_config_cli_commands_work_end_to_end() -> Result<(), Box<dyn
     )
     .map_err(|e| format!("status failed: {e}"))?;
     let status_txt = render_status_text(&status);
-    assert!(status_txt.contains("OwO Control.app"));
-    assert!(status_txt.contains("product=control"));
+    assert!(status_txt.contains("OwO Mux.app"));
+    assert!(status_txt.contains("product=mux"));
     assert!(
         status
             .discovery
@@ -620,5 +620,146 @@ fn mcp_kqueue_emits_tools_list_changed_notification() -> Result<(), Box<dyn Erro
         saw_note,
         "expected kqueue-driven notifications/tools/list_changed"
     );
+    Ok(())
+}
+
+#[test]
+fn mcp_pillar5_control_tools_and_prompt_user_approval_cards() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("p5")?;
+    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+
+    // 1. control = prompt-user exposes safe tools + staging tools (never silently mutates!).
+    let policy_toml = r#"
+schema_version = 1
+default_action = "off"
+
+[services.control]
+mode = "prompt-user"
+require_approval_for_writes = true
+
+[audit]
+enabled = false
+"#;
+    write_atomic_secure(&policy_path, policy_toml.as_bytes())?;
+
+    let gw = McpGateway::new(McpOptions {
+        config_dir: env.config_dir.clone(),
+        runtime_dir: env.runtime_dir.clone(),
+        services_filter: Vec::new(),
+        profile: None,
+        watch_kqueue: false,
+    });
+
+    let responses = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "owo_control_list_services", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "owo_control_get_status", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "owo_control_get_config", "arguments": {"key": "theme.preset"}}}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "owo_control_open_ui", "arguments": {"surface": "approve", "dry_run": true}}}),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "owo_control_install_component", "arguments": {"component": "owo-speak"}}}),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "owo_control_update_mcp_policy", "arguments": {"service": "hardware", "mode": "allow"}}}),
+        ],
+    )?;
+
+    let tools = responses[0]["result"]["tools"]
+        .as_array()
+        .ok_or("expected tools array")?;
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    for expected in [
+        "owo_control_list_services",
+        "owo_control_get_status",
+        "owo_control_get_config",
+        "owo_control_set_theme",
+        "owo_control_open_ui",
+        "owo_control_install_component",
+        "owo_control_update_mcp_policy",
+        "owo_control_confirm_approval",
+    ] {
+        assert!(names.contains(&expected), "missing MCP tool {expected}");
+    }
+
+    assert_eq!(responses[1]["result"]["isError"], json!(false));
+    assert_eq!(responses[2]["result"]["isError"], json!(false));
+    assert_eq!(responses[3]["result"]["isError"], json!(false));
+    assert_eq!(responses[4]["result"]["isError"], json!(false));
+
+    // Privileged install_component stages a Micro-Approval Card (never auto-installs).
+    let install_txt = responses[5]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing install_component text")?;
+    let install_json: Value = serde_json::from_str(install_txt)?;
+    assert_eq!(install_json["status"], json!("prompt_user_required"));
+    let install_id = install_json["approval_id"]
+        .as_str()
+        .ok_or("missing install approval_id")?
+        .to_string();
+
+    // Privileged update_mcp_policy stages a Micro-Approval Card (mcp-policy.toml NOT mutated!).
+    let pol_txt = responses[6]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing update_mcp_policy text")?;
+    let pol_json: Value = serde_json::from_str(pol_txt)?;
+    assert_eq!(pol_json["status"], json!("prompt_user_required"));
+    let pol_id = pol_json["approval_id"]
+        .as_str()
+        .ok_or("missing policy approval_id")?
+        .to_string();
+    let policy_after_stage = fs::read_to_string(&policy_path)?;
+    assert!(!policy_after_stage.contains("[services.hardware]"));
+
+    // owo_control_confirm_approval is strictly read-only from MCP (never self-approves!).
+    let check_res = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "owo_control_confirm_approval", "arguments": {"id": pol_id}}}),
+        ],
+    )?;
+    let check_txt = check_res[0]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing confirm_approval text")?;
+    let check_json: Value = serde_json::from_str(check_txt)?;
+    assert_eq!(check_json["status"], json!("pending"));
+    assert_eq!(check_json["can_agent_self_approve"], json!(false));
+
+    // Confirming via human UI ApprovalStore applies the staged policy update!
+    let store = owo_cli::ui_approvals::ApprovalStore::new(env.runtime_dir.join("approvals"));
+    let approved = store.resolve(
+        &pol_id,
+        owo_cli::ui_approvals::ApprovalDecision::Approve,
+        &env.config_dir,
+    )?;
+    assert_eq!(
+        approved.status,
+        owo_cli::ui_approvals::ApprovalStatus::Approved
+    );
+    let policy_after_human = fs::read_to_string(&policy_path)?;
+    assert!(policy_after_human.contains("hardware"));
+    assert!(install_id.starts_with("apr_"));
+
+    // 2. control = allow lets safe set_theme apply directly, while install/policy still stage!
+    let allow_policy = r#"
+schema_version = 1
+default_action = "off"
+
+[services.control]
+mode = "allow"
+require_approval_for_writes = true
+
+[audit]
+enabled = false
+"#;
+    write_atomic_secure(&policy_path, allow_policy.as_bytes())?;
+    let theme_res = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "owo_control_set_theme", "arguments": {"preset": "gruvbox"}}}),
+        ],
+    )?;
+    assert_eq!(theme_res[0]["result"]["isError"], json!(false));
+    let got_theme = run_config_command(&env.config_dir, &["get".into(), "theme.preset".into()])?;
+    assert_eq!(got_theme.trim(), "gruvbox");
+
     Ok(())
 }

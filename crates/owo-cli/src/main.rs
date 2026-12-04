@@ -7,6 +7,7 @@ use owo_cli::mcp::{McpGateway, McpOptions};
 use owo_cli::mcp_doctor::{render_doctor_text, run_doctor};
 use owo_cli::mcp_print::render_mcp_print;
 use owo_cli::status::{build_status_report, render_status_text};
+use owo_cli::ui_http::run_ui_command;
 use owo_config::{default_app_support_dir, default_config_dir};
 
 fn main() -> ExitCode {
@@ -20,10 +21,12 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> &'static str {
-    "owo — Unified local-only control CLI & modular MCP gateway for The OwO Line\n\n\
+    "owo — Unified local-only control CLI, local WebView UI & modular MCP gateway for The OwO Line\n\n\
 Usage:\n\
   owo status [--json]\n\
   owo config <get|set|profile|validate|export-env> [args...]\n\
+  owo ui [config|mux|speak|hardware|harness|install|approve] [--browser] [--no-open] [--idle-timeout-secs <n>]\n\
+  owo ui serve-socket [--socket <path>] [--idle-timeout-secs <n>]\n\
   owo mcp [--service <svc>...] [--profile <name>]\n\
   owo mcp print [--agent <claude|codex|agy|opencode|goose|cursor|all>] [--service <svc>...] [--profile <name>]\n\
   owo mcp doctor [--json]\n\
@@ -66,6 +69,11 @@ fn run() -> Result<(), String> {
             let out = run_config_command(&config_dir, rest)?;
             print!("{out}");
             Ok(())
+        }
+        "ui" => {
+            let config_dir = default_config_dir().map_err(|e| e.to_string())?;
+            let runtime_dir = default_app_support_dir().map_err(|e| e.to_string())?;
+            run_ui_command(&config_dir, &runtime_dir, &default_app_search_dirs(), rest)
         }
         "mcp" => run_mcp_subcommand(rest),
         other => Err(format!("unknown command '{other}'\n\n{}", usage())),

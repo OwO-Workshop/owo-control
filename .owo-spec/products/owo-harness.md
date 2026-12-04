@@ -7,7 +7,7 @@
 ## 1. Product Description
 
 ### OwO Harness
-An agent-agnostic, pull-only workflow layer that sits on top of any coding agent (Claude Code, Codex, Antigravity, OpenCode, Goose, Cursor, Aider, or plain shell workflows). It ships the master rulebook (`rules/AGENTS.md`), engineering guides (`programming`, `voice`, `extensions`), repeatable skills (`ticket-runbook`, `clean-slate-audit`, `cleanup-comments`, `agent-fuzzing`, `control-panel`, `wipe-agent-context`), and small local tools (`artifact`, `macros`, `ticket-close`, `install-wizard`, `control-panel`, `statusline`) as a `~0.16 MiB` MIT repository cloned to `$OWO_HOME/harness/`.
+An agent-agnostic, pull-only workflow layer that sits on top of any coding agent (Claude Code, Codex, Antigravity, OpenCode, Goose, Cursor, Aider, or plain shell workflows). It ships the master rulebook (`rules/AGENTS.md`), engineering guides (`programming`, `voice`, `extensions`), repeatable skills (`ticket-runbook`, `clean-slate-audit`, `cleanup-comments`, `agent-fuzzing`, `owo-ui`, `control-panel`, `wipe-agent-context`), and small local tools (`artifact`, `macros`, `ticket-close`, `install-wizard`, `control-panel`, `statusline`) as a `~0.16 MiB` MIT repository cloned to `$OWO_HOME/harness/`.
 
 ### OwO Monitor
 A fast, single-binary Rust TUI dashboard (`owo-monitor`, inside `tools/monitor/`) and matching stdlib Python status-line writer (`tools/statusline/statusline.py`). It displays live CPU (global + per-core), RAM/swap, memory by process, disks, disk usage by project, active coding agent sessions (context usage + current task), per-process network throughput, agent plan usage/pace gauges (`5h` / `7d`), and keeps the Mac awake while running.
@@ -29,7 +29,7 @@ A fast, single-binary Rust TUI dashboard (`owo-monitor`, inside `tools/monitor/`
 |---|---|---|
 | **GitHub Repo** | `OwO-Workshop/owo-harness` | `OwO-Workshop/owo-harness` (`tools/monitor/`) |
 | **Replaces / Absorbs** | `const-decimals-harness` | `system-tui` |
-| **CLI / Binary** | Shell tools (`artifact`, `new-chat`, `new-ticket`, `ticket-close`), `control-panel` (Rust) | `owo-monitor` (optional shell aliases `monitor`, `caffeine`) |
+| **CLI & Mandatory MCP Surface** | Shell tools (`artifact`, `new-chat`, `new-ticket`, `ticket-close`), `control-panel` (Rust), `owo_harness_*` (`owo mcp --service harness`, 100% Agent-User Action Parity) | `owo-monitor` (optional shell aliases `monitor`, `caffeine`; telemetry exposed via `owo_harness_*`) |
 | **macOS App / Bundle ID** | CLI / browser local page only (no `.app` bundle) | CLI / TUI only (no `.app` bundle) |
 | **Root Directory** | `$OWO_HOME` (precedence: `$OWO_HOME` -> `~/.owo` -> `~/context` legacy fallback -> `~/.owo`) | Reads `$OWO_HOME` via identical 4-step precedence |
 | **Repo Checkout Path** | `$OWO_HOME/harness/` (pull-only, `RULE-002`) | Built from `$OWO_HOME/harness/tools/monitor/` |
@@ -69,7 +69,7 @@ Key architectural modules in `OwO-Workshop/owo-harness`:
 - **Agent-agnostic skill vocabulary (`rules/AGENTS.md`, `INSTALL.md`):** Uses canonical bare `agentskills.io` skill names (`tdd`, `code-review`, `ponytail-review`, `ticket-runbook`, `cleanup-comments`) translated via `$OWO_HOME/harnesses.md` across 7 harnesses (Claude Code, Codex, Antigravity, OpenCode, Goose, Cursor, Aider).
 - **13-step Ticket Runbook (`skills/ticket-runbook/SKILL.md`):** Standardizes ticket execution from worktree creation (`RULE-034`), TDD (`RULE-030`), comment cleanup, dual review, CI verification, and automated closing via `tools/ticket-close/ticket-close.sh`.
 - **Artifact opener (`tools/artifact/artifact.sh` + `hook.sh`):** Opens local HTML artifacts or links on the user's machine, maintains `$OWO_HOME/artifacts/log.tsv` and `latest.html`, supports remote `artifact pull <host>` (trying `.owo/artifacts/latest.html` first with `context/artifacts/latest.html` legacy fallback), and hooks opportunistically into `owo-mux ctl artifact open`.
-- **Browser Control Panel (`tools/control-panel/`):** Zero-external-dependency Rust binary (`~641 KB`, `edition = "2024"`, `unwrap_used = "deny"`, `expect_used = "deny"`) partitioned into `guard.rs` (pure security validator), `server.rs`, `store.rs`, and `main.rs`, serving a local-only interactive install/configuration page.
+- **Browser Control Panel (`tools/control-panel/`) & `owo-ui` Agent Skill:** Zero-external-dependency Rust binary (`~641 KB`, `edition = "2024"`, `unwrap_used = "deny"`, `expect_used = "deny"`) partitioned into `guard.rs` (pure security validator: `127.0.0.1` loopback, `Origin`/`Host` allowlist, 32-hex `X-OwO-Token`, `64 KiB` body / `64` JSON depth caps), `server.rs`, `store.rs`, and `main.rs`. Its `guard.rs` pattern underpins standalone browser fallback for **`owo ui <product>`**, while the **`owo-ui` skill** lets any coding agent summon `.owo-spec/ui-kit/` + `.owo-spec/themes/` inspectors and **Micro-Approval Cards** inside `OwO Mux` (`owo-ui://` `AF_UNIX`) or a standalone browser.
 - **Macros & Aliases (`tools/macros/`, `tools/aliases/`):** Key-bound `new-ticket.sh` and `new-chat.sh` backed by `macro-helpers.sh` (targeting `owo-mux ctl` first when live, then native terminal fallback) plus Bash/Zsh-portable `aliases.sh` (with `aliases.zsh` compatibility wrapper).
 
 ### Part 2: OwO Monitor
@@ -79,7 +79,7 @@ Built under `tools/monitor/` (Rust, `edition = "2024"`, pinned exact dependencie
 - **Shared usage TSV contract (`$OWO_HOME/cache/usage.txt`):**
   - Single tab-separated line written atomically by `statusline.py`: `epoch\t5h_pct\t5h_reset\t7d_pct\t7d_reset\tpace`.
   - Partial rows render missing fields as `--` instead of discarding valid metrics; entries older than 5 minutes display `(stale)`.
-- **Palette contract:** Maps directly to `tokens/tokens.json` ANSI codes (`cyan` headers/thinking, `magenta` active AI/idle, `green`/`yellow`/`red` pace and threshold bands, `blue` project bars) and honors `NO_COLOR`.
+- **Palette contract:** Maps directly to `.owo-spec/themes/themes.json` & `tokens/tokens.json` ANSI codes (`cyan` headers/thinking, `magenta` active AI/idle, `green`/`yellow`/`red` pace and threshold bands, `blue` project bars) and honors `NO_COLOR`.
 
 ---
 
@@ -114,8 +114,8 @@ Per [`policies/security.md`](../policies/security.md):
 
 ## 6. Interfaces & Integration Points
 
-- **With OwO Spec:** Mirrors `CHARTER.md`, `policies/`, `products/`, `schemas/`, `tokens/`, and `templates/` into `.owo-spec/` and runs `check-owo-spec.yml` in CI.
-- **With OwO Control & Standalone `owo mcp`:** Declarative non-secret settings live in `~/.config/owo/harness.toml` (`schemas/v1/harness.schema.json`), shell tools can consume `owo config export-env`, and `owo mcp` exposes strictly read-only `owo_harness_*` inspection (never auto-executing Zone A scripts from Zone B).
+- **With OwO Spec:** Mirrors `CHARTER.md`, `policies/`, `products/`, `schemas/`, `tokens/`, `themes/`, `ui-kit/`, and `templates/` into `.owo-spec/` and runs `check-owo-spec.yml` in CI.
+- **With OwO Control & Mandatory MCP Surface (`owo_harness_*`, `CHARTER.md` Pillar 5):** Declarative non-secret settings live in `~/.config/owo/harness.toml` (`schemas/v1/harness.schema.json`), edited on demand via `owo ui harness`; shell tools consume `owo config export-env`; `owo-ui` renders local WebViews using `.owo-spec/{ui-kit,themes}/`; and `owo_harness_*` (standalone and via `owo mcp --service harness`) delivers **100% Agent-User Action Parity** across harness rules, skills, audits, artifacts, and `owo-monitor` telemetry — read-only queries execute directly while privileged Zone A mutations or script invocations resolve to **`prompt-user` Micro-Approval Cards** (never silently auto-executed from Zone B).
 - **With OwO Mux (Option C: Standalone Layer 0 + First-Class Opt-In Bridge):**
   - `tools/macros/macro-helpers.sh`: When `owo-mux` is on `PATH` and `control.sock` is live, launches sessions via `owo-mux ctl sessions create --cwd <dir> --program <cmd> --arg ...` before falling back to iTerm2 / Ghostty / Terminal.app.
   - `tools/artifact/artifact.sh`: When `TERM_PROGRAM="OwOMux"` or `OWO_MUX_SOCKET` is live, calls `owo-mux ctl artifact open --path <file> --title <title>` (additive to Mux's passive PTY `ArtifactStreamScanner`), falling back cleanly to local browser or remote `artifact pull`.

@@ -20,22 +20,35 @@ if git grep -nE '(/Users/[a-zA-Z0-9._-]+/|/Volumes/[a-zA-Z0-9._-]+/|100\.(6[4-9]
   exit 1
 fi
 
-echo "==> Auditing Cargo.lock, crates/, app-macos/, and entitlements/ for zero-network compliance"
+echo "==> Auditing Cargo.lock, crates/, and entitlements/ for zero-network & loopback-isolation compliance"
 BANNED_CRATES='name = "(reqwest|hyper|hyper-util|ureq|curl|curl-sys|socket2|tokio|tokio-rustls|rustls|native-tls|openssl-sys|h2|quinn|tungstenite|surf|isahc|attohttpc|http|mio|async-std|smol)"'
 if [ -f "Cargo.lock" ] && grep -nE "$BANNED_CRATES" Cargo.lock; then
   echo "ERROR: Banned network/async crate detected in Cargo.lock!" >&2
   exit 1
 fi
-if grep -rnE '\b(TcpStream|TcpListener|UdpSocket)\b' crates/; then
-  echo "ERROR: TCP/UDP network socket usage detected in crates/!" >&2
+if git grep -nE '\bUdpSocket\b' -- 'crates/'; then
+  echo "ERROR: UDP socket usage detected in crates/!" >&2
   exit 1
 fi
-if grep -rnE '\b(URLSession|CFNetwork|NSURLConnection|WKWebView|AF_INET)\b|^[[:space:]]*import[[:space:]]+Network\b' app-macos/src/; then
-  echo "ERROR: Forbidden network API detected in Zone B1 app-macos/src/!" >&2
+# Isolate loopback-only std::net::TcpListener strictly to crates/owo-cli/src/ui_http.rs (and its integration tests).
+if git grep -nE '\b(TcpStream|TcpListener)\b' -- 'crates/' ':!crates/owo-cli/src/ui_http.rs' ':!crates/owo-cli/tests/ui_server_tests.rs'; then
+  echo "ERROR: TCP socket usage outside isolated crates/owo-cli/src/ui_http.rs!" >&2
   exit 1
 fi
-if grep -qE 'com\.apple\.security\.network\.(client|server)' entitlements/owo-control.plist; then
-  echo "ERROR: Zone B1 entitlements/owo-control.plist must declare zero network entitlements!" >&2
+if [ -f "crates/owo-cli/src/ui_http.rs" ]; then
+  if grep -nE '\bTcpStream\b|UNSPECIFIED|ToSocketAddrs|0\.0\.0\.0|\[::\]' crates/owo-cli/src/ui_http.rs; then
+    echo "ERROR: Outbound TCP connect or non-loopback bind detected in ui_http.rs!" >&2
+    exit 1
+  fi
+fi
+if [ -f "crates/owo-cli/src/ui_assets.rs" ]; then
+  if grep -nE 'https?://' crates/owo-cli/src/ui_assets.rs; then
+    echo "ERROR: External http(s) URL detected in embedded UI assets!" >&2
+    exit 1
+  fi
+fi
+if [ -d "app-macos" ] || [ -f "entitlements/owo-control.plist" ]; then
+  echo "ERROR: Retired SwiftUI app-macos/ or entitlements/owo-control.plist still present!" >&2
   exit 1
 fi
 if ! grep -q 'com.apple.security.app-sandbox' entitlements/owo-fetch.plist || \
@@ -56,10 +69,5 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 echo "==> Running cargo test --workspace --locked"
 cargo test --workspace --locked
-
-echo "==> Running Swift unit tests and Apple Silicon build for OwO Control.app"
-bash -n app-macos/install.sh
-./app-macos/install.sh test
-./app-macos/install.sh build
 
 echo "==> All CI checks passed"

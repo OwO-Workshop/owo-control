@@ -18,7 +18,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Run CI checks (Rust + zero-network audit + OwO Control.app)
+      - name: Run CI checks (Rust + zero-network audit + owo ui)
         run: /bin/bash ./scripts/ci.sh
       - name: Verify arm64 release binary sizes (< 2 MiB each)
         run: |
