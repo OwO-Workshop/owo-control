@@ -9,7 +9,7 @@ Every repository in **The OwO Line** fails closed. Local developer tools sit on 
 Across **The OwO Line**, **no Zone B1 runtime binary, daemon, XPC service, static web UI, or hardware firmware may initiate or accept network connections** - zero telemetry, zero update checks, zero cloud APIs, zero external CDN or GitHub API fetches.
 
 - **3-Zone trust separation for installs & updates:**
-  1. **Zone B1 (Zero-Network Runtime Apps & Daemons):** Signed, Apple-notarized apps and daemons (`OwO Mux.app`, `OwO Speak.app` / `owo-core.xpc`, `OwO Control.app`, `OwO Helper.app`, `owo`, `owo mcp`, `owo-hw-broker`) hold UI, TCC grants, and encrypted `.owoe` vaults with **zero `com.apple.security.network.client` / `network.server` entitlements** (enforced by CI entitlements lint). User-launched coding agents, shells, `gh`, or SSH sessions running *inside* an `OwO Mux` PTY are the sole runtime network workloads.
+  1. **Zone B1 (Zero-Network Runtime Apps & Daemons):** Signed, Apple-notarized apps and daemons (`OwO Mux.app`, `OwO Speak.app` / `owo-core.xpc`, `OwO Helper.app`, `owo`, `owo ui`, `owo mcp`, `owo-hw-broker`) hold UI, TCC grants, and encrypted `.owoe` vaults with **zero `com.apple.security.network.client` / `network.server` entitlements** (enforced by CI entitlements lint). User-launched coding agents, shells, `gh`, or SSH sessions running *inside* an `OwO Mux` PTY are the sole runtime network workloads.
   2. **Zone B2 (Ephemeral Zero-TCC `owo-fetch`):** Explicitly user-invoked, short-lived, App-Sandboxed fetcher holding `com.apple.security.network.client` **only** - **zero TCC permissions** (no Microphone, Accessibility, Screen Recording, Keychain, or user home-dir reads). Connects exclusively to allowlisted TLS 1.3 origins or reads offline air-gapped `.owo-pkg` bundles via `--from-file`.
   3. **Zone B3 (Offline Fail-Closed Verifier):** Zero-network verifier gating every downloaded or air-gap byte before anything touches `/Applications` or `~/.local/bin`: validates **pinned SHA-256**, **SLSA Sigstore `.sigstore.json`**, **Developer ID Team ID**, **dual-stapled Apple notarization**, and **zero-network entitlements lint** before atomic `rename(2)`.
 - **OS-enforced zero-network sandboxing:** Sandboxed core XPC services (such as `owo-core.xpc` in `OwO Speak`) MUST set `com.apple.security.app-sandbox = true` with **zero network entitlements** (neither `com.apple.security.network.client` nor `com.apple.security.network.server`).
@@ -41,7 +41,7 @@ Configuration, sensitive vaults, and mutable harness workspaces are strictly sep
   1. Effective UID matches `geteuid()` via **`getpeereid()`**;
   2. Code-signing identity via **`LOCAL_PEERTOKEN`** (and `SecStaticCodeCheckValidity` against the Developer ID Team ID for discovered `OwOComponent` bundles);
   3. Process-tree ancestry via **`LOCAL_PEERPID`** on `OwO Mux` control/orchestration calls, blocking any agent running inside a Mux PTY from invoking `ctl/call` (`send_keys`, `read_terminal`) on sibling panes.
-- **Fail-closed human-only `mcp-policy.toml`:** Standalone `owo mcp` enforces `~/.config/owo/mcp-policy.toml` (`0600`, immutable via MCP, per-service tiers `off|read-only|prompt-user|allow`, default `off`). Malformed or group/world-writable policy fails closed to `off`. `speak` defaults `off` (opt-in `prompt-user` requires Touch ID / AppKit modal with `16 KiB` cap and `10-min` PID-scoped RAM lease); `hardware` never exposes `system.factory_wipe`, `espflash`, or Vial EEPROM writes; `config` and `harness` stay strictly `read-only`.
+- **Fail-closed `mcp-policy.toml` & Mandatory Per-Product MCP Parity (`CHARTER.md` Pillar 5):** Every OwO product exposes its own local `0600` `AF_UNIX` Service RPC v1 MCP surface (`owo_<service>_<action>`, standalone and via `owo mcp`) with **100% Agent-User Action Parity** — zero GUI-only capabilities. Standalone `owo mcp` enforces `~/.config/owo/mcp-policy.toml` (`0600`, per-service tiers `off|read-only|prompt-user|allow`, default `off`); malformed or group/world-writable policy fails closed to `off`. Everyday/non-destructive actions execute directly via MCP; **privileged or trust-boundary mutations** (installing software, modifying `mcp-policy.toml`, enabling `allow_orchestrate`, editing `~/.config/owo/*.toml`, unlocking encrypted `OwO Speak` transcripts/vaults with `16 KiB` cap and `10-min` PID-scoped RAM lease, destructive hardware `system.factory_wipe` / `espflash` / Vial EEPROM writes, or executing Zone A harness actions) remain **100% agent-invokable via MCP**, resolving to **`prompt-user`** — staging the exact diff/action and opening a 1-click human **Micro-Approval Card** (`owo ui` / `OwO Mux` `WKWebView`) or macOS Touch ID prompt so prompt-injected agents can never silently auto-apply privileged mutations. Raw Keychain/Secure Enclave vault keys and raw PCM meeting audio are never exported.
 - **Signed component discovery:** Never rely on a mutable unsigned `installed.json` manifest; discover installed OwO components via LaunchServices + code-signed `Info.plist` `OwOComponent` dictionaries + live `lstat()`/`getpeereid()` socket probes.
 
 ---
@@ -90,7 +90,7 @@ Configuration, sensitive vaults, and mutable harness workspaces are strictly sep
 - Recover poisoned `Mutex` / `RwLock` locks explicitly or return errors rather than panicking.
 - Confine `unsafe` strictly to audited FFI (Metal, IOKit, Mach, `libghostty-vt`, `libowo_config.a`) and benchmark-gated `aarch64` SIMD/asm kernels, each with a `// SAFETY:` block proving every invariant.
 
-### Swift (`OwO Control`, `OwO Helper`)
+### Swift (`OwO Helper`, `OwO Speak` Metal Pill)
 - Zero force unwraps (`!`), `try!`, or implicitly unwrapped optionals on untrusted config, IPC, or HID/USB input.
 - Validate `~/.config/owo/hardware.toml` (and migrated `actions.json`) strictly via `owo-config-core` (`libowo_config.a`) before executing any action; never execute arbitrary shell strings from untrusted sources without explicit user configuration and safe argument handling.
 - Check macOS Accessibility and Input Monitoring permissions explicitly and fail closed with a clear status prompt when absent; sign and notarize with Developer ID (`ADR-0005`) so TCC grants survive upgrades cleanly.
@@ -109,14 +109,23 @@ Configuration, sensitive vaults, and mutable harness workspaces are strictly sep
 
 ---
 
-## 9. Web & Local Artifact Hardening
+## 9. Web, On-Demand Local WebView (`owo ui`) & Artifact Hardening
 
-- **Strict Content-Security-Policy** on `OwO Studio` and local HTML artifacts:
-  ```text
-  default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'
-  ```
-- **Zero third-party runtime fetches:** Self-host all scripts, styles, icons, and subsetted OFL webfonts (budget `< 30 kB` for fonts). No Google Fonts, analytics scripts, or remote CDNs.
-- **No silent telemetry:** WebSerial and WebHID permissions are requested only on explicit user click.
+- **Unified Local-WebView Transports (`owo ui <product>` & `owo-ui` agent skill):**
+  - **Inside `OwO Mux.app` (primary):** Terminal-space `WKWebView` loads assets exclusively through custom scheme **`owo-ui://`** bridged via `WKURLSchemeHandler` to a `0600` `AF_UNIX` socket verified by `getpeereid()` + `LOCAL_PEERTOKEN` — **0 TCP ports**.
+  - **Standalone browser (outside `OwO Mux`):** Ephemeral `127.0.0.1` loopback server protected by `guard.rs` (`Origin`/`Host` loopback allowlist, 32-hex `X-OwO-Token` header on every mutating/API call, JSON nesting depth cap `64`, body cap `64 KiB`, auto-exit on tab close/idle; never binds `0.0.0.0`).
+  - **Trust-boundary Micro-Approval Cards:** Sensitive mutations (MCP policy edits, package installs, firmware flashes, Touch ID leases) render an explicit `ui-kit` Micro-Approval Card that fails closed on cancel/`Escape`.
+- **Strict Content-Security-Policy:**
+  - Static web surfaces (`OwO Studio` and offline HTML artifacts):
+    ```text
+    default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'
+    ```
+  - Interactive local WebViews (`owo ui <product>` over `owo-ui://` or ephemeral `127.0.0.1` + `X-OwO-Token`):
+    ```text
+    default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'
+    ```
+- **Zero third-party runtime fetches:** Self-host all scripts, styles, icons, and subsetted OFL webfonts from `.owo-spec/ui-kit/` + `.owo-spec/themes/` (budget `< 30 kB` for `.woff2` fonts). No Google Fonts, analytics scripts, or remote CDNs.
+- **No silent telemetry:** WebSerial and WebHID permissions (web `OwO Studio` fallback) are requested only on explicit user click.
 
 ---
 

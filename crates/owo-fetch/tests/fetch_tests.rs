@@ -288,8 +288,8 @@ fn entitlements_templates_enforce_zone_b1_and_b2_separation()
     assert!(!b2.contains("audio-input"));
     assert!(!b2.contains("files.user-selected"));
 
-    let b1 = fs::read_to_string(repo_root.join("entitlements/owo-control.plist"))?;
-    assert!(!b1.contains("com.apple.security.network.client"));
-    assert!(!b1.contains("com.apple.security.network.server"));
+    // Standalone SwiftUI OwO Control.app and entitlements/owo-control.plist are retired.
+    assert!(!repo_root.join("entitlements/owo-control.plist").exists());
+    assert!(!repo_root.join("app-macos").exists());
     Ok(())
 }

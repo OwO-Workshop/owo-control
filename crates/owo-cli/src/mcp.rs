@@ -8,14 +8,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_config::{
     ConfigFile, ConfigStore, ConfigWatcher, EffectiveConfig, LkgConfigStore, PolicyTier,
-    ensure_secure_dir, expand_config_path, get_effective_key, resolve_owo_home_env,
+    ensure_secure_dir, expand_config_path, get_effective_key, resolve_owo_home_env, set_config_key,
     validate_no_traversal,
 };
 use owo_ipc::{RpcClient, ToolCallResult, ToolContent, read_frame_bytes, write_frame};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::discovery::{SOCKET_PROBE_TIMEOUT, collect_service_sockets};
+use crate::discovery::{SOCKET_PROBE_TIMEOUT, collect_service_sockets, default_app_search_dirs};
+use crate::status::build_status_report;
+use crate::ui_approvals::{ApprovalKind, ApprovalStore};
+use crate::ui_assets::normalize_theme_preset;
+use crate::ui_guard::UiSurface;
+use crate::ui_http::try_open_in_mux;
 
 const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_HARNESS_DOC_BYTES: usize = 64 * 1024;
@@ -41,6 +46,10 @@ struct McpToolDescriptor {
 
 #[derive(Debug, Clone)]
 enum ToolBackend {
+    BuiltinControl {
+        action: &'static str,
+        tier: PolicyTier,
+    },
     BuiltinConfig(&'static str),
     BuiltinHarness(&'static str),
     ExternalUnix {
@@ -236,6 +245,9 @@ impl McpGateway {
         };
 
         let result = match &tool.backend {
+            ToolBackend::BuiltinControl { action, tier } => {
+                self.exec_builtin_control(action, *tier, &effective, &arguments)
+            }
             ToolBackend::BuiltinConfig(action) => {
                 self.exec_builtin_config(action, &effective, &arguments)
             }
@@ -302,6 +314,16 @@ impl McpGateway {
             }
             policy.effective_tier(svc, profile)
         };
+
+        // 0. Built-in Pillar 5 `control` adapter (safe actions direct; privileged mutations ALWAYS stage Micro-Approval Cards).
+        let control_tier = service_permitted("control");
+        if control_tier.is_enabled() {
+            for t in builtin_control_tools(control_tier) {
+                if passes_profile_lists(&t.wire_name, profile_cfg) {
+                    tools.insert(t.wire_name.clone(), t);
+                }
+            }
+        }
 
         // 1. Built-in strictly read-only `config` adapter (ZERO write tools).
         if service_permitted("config").is_enabled() {
@@ -393,6 +415,218 @@ impl McpGateway {
         }
 
         tools
+    }
+
+    fn exec_builtin_control(
+        &self,
+        action: &str,
+        tier: PolicyTier,
+        effective: &EffectiveConfig,
+        args: &Value,
+    ) -> Result<ToolCallResult, String> {
+        let approvals = ApprovalStore::new(self.opts.runtime_dir.join("approvals"));
+        match action {
+            "list_services" => {
+                let sockets =
+                    collect_service_sockets(&self.opts.config_dir, &self.opts.runtime_dir, &[]);
+                let services: Vec<Value> =
+                    ["control", "mux", "speak", "hardware", "config", "harness"]
+                        .iter()
+                        .map(|svc| {
+                            let eff_tier = effective
+                                .mcp_policy
+                                .effective_tier(svc, self.opts.profile.as_deref());
+                            let socket = sockets.get(*svc).map(|(p, src)| {
+                                json!({
+                                    "path": p,
+                                    "source": src,
+                                    "exists": p.exists(),
+                                })
+                            });
+                            json!({
+                                "service": svc,
+                                "tier": eff_tier.as_str(),
+                                "socket": socket,
+                            })
+                        })
+                        .collect();
+                let text = serde_json::to_string_pretty(&json!({ "services": services }))
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            "get_status" => {
+                let report = build_status_report(
+                    &self.opts.config_dir,
+                    &self.opts.runtime_dir,
+                    &default_app_search_dirs(),
+                )?;
+                let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            "get_config" => {
+                let val = match args.get("key").and_then(Value::as_str) {
+                    Some(key) => get_effective_key(effective, key).map_err(|e| e.to_string())?,
+                    None => serde_json::to_value(effective).map_err(|e| e.to_string())?,
+                };
+                let text = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            "set_theme" => {
+                let raw = args
+                    .get("preset")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string argument 'preset'".to_string())?;
+                let preset = normalize_theme_preset(raw)
+                    .ok_or_else(|| format!("unknown theme preset '{raw}'"))?;
+                if matches!(tier, PolicyTier::Allow) {
+                    set_config_key(
+                        &self.opts.config_dir,
+                        ConfigFile::Owo,
+                        "theme.preset",
+                        preset,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let payload = json!({
+                        "status": "applied",
+                        "preset": preset,
+                    });
+                    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                    Ok(ToolCallResult {
+                        content: vec![ToolContent::text(text)],
+                        is_error: false,
+                    })
+                } else {
+                    let card = approvals.stage(ApprovalKind::ConfigSet {
+                        file: "owo".into(),
+                        key: "theme.preset".into(),
+                        value: preset.into(),
+                    })?;
+                    let payload = json!({
+                        "status": "prompt_user_required",
+                        "approval_id": card.id,
+                        "ui_surface": "approve",
+                        "ui_command": "owo ui approve",
+                        "card": card,
+                    });
+                    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                    Ok(ToolCallResult {
+                        content: vec![ToolContent::text(text)],
+                        is_error: false,
+                    })
+                }
+            }
+            "open_ui" => {
+                let raw_surface = args
+                    .get("surface")
+                    .and_then(Value::as_str)
+                    .unwrap_or("config");
+                let surface = UiSurface::parse(raw_surface).ok_or_else(|| {
+                    format!(
+                        "unknown ui surface '{raw_surface}' (expected one of: config, mux, speak, hardware, harness, install, approve)"
+                    )
+                })?;
+                let dry_run = args
+                    .get("dry_run")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let opened_in_mux = if dry_run {
+                    false
+                } else {
+                    try_open_in_mux(surface, &self.opts.runtime_dir)
+                };
+                let payload = json!({
+                    "surface": surface.as_str(),
+                    "opened_in_mux": opened_in_mux,
+                    "transport": if opened_in_mux { "owo-ui-af-unix" } else { "standalone-cli" },
+                    "ui_command": format!("owo ui {}", surface.as_str()),
+                });
+                let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            "install_component" => {
+                let component = args
+                    .get("component")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string argument 'component'".to_string())?;
+                // NEVER silently auto-install via MCP: always stage Concept C Micro-Approval Card!
+                let card = approvals.stage(ApprovalKind::InstallComponent {
+                    component: component.to_string(),
+                })?;
+                let payload = json!({
+                    "status": "prompt_user_required",
+                    "approval_id": card.id,
+                    "ui_surface": "approve",
+                    "ui_command": "owo ui approve",
+                    "card": card,
+                });
+                let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            "update_mcp_policy" => {
+                let service = args
+                    .get("service")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string argument 'service'".to_string())?;
+                let mode = args
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string argument 'mode'".to_string())?;
+                // NEVER silently mutate mcp-policy.toml via MCP: always stage Micro-Approval Card!
+                let card = approvals.stage(ApprovalKind::UpdateMcpPolicy {
+                    service: service.to_string(),
+                    mode: mode.to_string(),
+                })?;
+                let payload = json!({
+                    "status": "prompt_user_required",
+                    "approval_id": card.id,
+                    "ui_surface": "approve",
+                    "ui_command": "owo ui approve",
+                    "card": card,
+                });
+                let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            "confirm_approval" => {
+                // Fail-closed: agents can inspect approval status via MCP but NEVER self-approve!
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string argument 'id'".to_string())?;
+                let card = approvals.get(id)?;
+                let payload = json!({
+                    "id": card.id,
+                    "status": card.status,
+                    "can_agent_self_approve": false,
+                    "ui_command": "owo ui approve",
+                    "result_message": card.result_message,
+                    "card": card,
+                });
+                let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            other => Err(format!("unknown control action '{other}'")),
+        }
     }
 
     fn exec_builtin_config(
@@ -729,6 +963,195 @@ pub fn is_hard_denied(
         "config" | "harness" => !read_only || destructive,
         _ => destructive,
     }
+}
+
+fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
+    let mut tools = vec![
+        ResolvedTool {
+            wire_name: "owo_control_list_services".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_list_services".into(),
+                description: "List OwO Line services, effective MCP policy tiers, and local 0600 AF_UNIX socket coordinates (read-only).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "list_services",
+                tier,
+            },
+        },
+        ResolvedTool {
+            wire_name: "owo_control_get_status".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_get_status".into(),
+                description: "Return full OwO Control status snapshot across config, apps, and live 0600 sockets (read-only).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "get_status",
+                tier,
+            },
+        },
+        ResolvedTool {
+            wire_name: "owo_control_get_config".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_get_config".into(),
+                description: "Read effective non-secret OwO configuration or a dotted key path (read-only).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string", "description": "Optional dotted key path (e.g. 'theme.preset')." }
+                    },
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "get_config",
+                tier,
+            },
+        },
+        ResolvedTool {
+            wire_name: "owo_control_open_ui".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_open_ui".into(),
+                description: "Open a strict enum owo ui local WebView surface (config|mux|speak|hardware|harness|install|approve) inside OwO Mux or return the standalone CLI command.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "surface": {
+                            "type": "string",
+                            "enum": ["config", "mux", "speak", "hardware", "harness", "install", "approve"]
+                        },
+                        "dry_run": { "type": "boolean" }
+                    },
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "open_ui",
+                tier,
+            },
+        },
+        ResolvedTool {
+            wire_name: "owo_control_confirm_approval".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_confirm_approval".into(),
+                description: "Check status of a staged Concept C Micro-Approval Card (read-only from MCP; human approval occurs in `owo ui approve`).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Staged approval ID (apr_<hex>)." }
+                    },
+                    "required": ["id"],
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "confirm_approval",
+                tier,
+            },
+        },
+    ];
+
+    if matches!(tier, PolicyTier::PromptUser | PolicyTier::Allow) {
+        tools.push(ResolvedTool {
+            wire_name: "owo_control_set_theme".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_set_theme".into(),
+                description: "Set canonical shared theme preset in ~/.config/owo/owo.toml (executes directly under 'allow', stages a Micro-Approval Card under 'prompt-user').".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "preset": {
+                            "type": "string",
+                            "enum": [
+                                "owo_brass",
+                                "midnight",
+                                "nord",
+                                "gruvbox",
+                                "catppuccin",
+                                "tokyo_night",
+                                "monochrome_dark",
+                                "slate_light",
+                                "monochrome_light"
+                            ]
+                        }
+                    },
+                    "required": ["preset"],
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "set_theme",
+                tier,
+            },
+        });
+        tools.push(ResolvedTool {
+            wire_name: "owo_control_install_component".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_install_component".into(),
+                description: "Stage a human-confirmed Concept C Micro-Approval Card to install an OwO component (never silently auto-installs).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "component": {
+                            "type": "string",
+                            "enum": ["owo-mux", "owo-speak", "owo-hardware", "owo-harness", "owo-control", "owo-mcp"]
+                        }
+                    },
+                    "required": ["component"],
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "install_component",
+                tier,
+            },
+        });
+        tools.push(ResolvedTool {
+            wire_name: "owo_control_update_mcp_policy".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_update_mcp_policy".into(),
+                description: "Stage a human-confirmed Concept C Micro-Approval Card to update a service tier in ~/.config/owo/mcp-policy.toml (never silently mutates policy).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "service": {
+                            "type": "string",
+                            "enum": ["control", "mux", "speak", "hardware", "config", "harness"]
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["off", "read-only", "prompt-user", "allow"]
+                        }
+                    },
+                    "required": ["service", "mode"],
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "update_mcp_policy",
+                tier,
+            },
+        });
+    }
+
+    tools
 }
 
 fn builtin_config_tools() -> Vec<ResolvedTool> {

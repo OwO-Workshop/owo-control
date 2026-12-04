@@ -69,7 +69,7 @@ pub fn run_doctor(config_dir: &Path, runtime_dir: &Path) -> DoctorReport {
         ));
     }
 
-    let services = ["mux", "speak", "hardware", "config", "harness"];
+    let services = ["control", "mux", "speak", "hardware", "config", "harness"];
     let service_tiers: Vec<(String, String)> = services
         .iter()
         .map(|s| {

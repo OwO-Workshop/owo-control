@@ -29,7 +29,7 @@ pub fn build_status_report(
     let diagnostics = lkg.diagnostics().map_err(|e| e.to_string())?;
     let discovery = discover_system(config_dir, runtime_dir, app_search_dirs);
 
-    let services = ["mux", "speak", "hardware", "config", "harness"];
+    let services = ["control", "mux", "speak", "hardware", "config", "harness"];
     let mcp_tiers = services
         .iter()
         .map(|svc| {

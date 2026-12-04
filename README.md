@@ -1,6 +1,8 @@
-# OwO Control (`OwO Control.app` / `owo` / `owo-hw-broker` / `owo-fetch`)
+# OwO Control (`owo` / `owo ui` / `owo mcp` / `owo-hw-broker` / `owo-fetch`)
 
-Unified, zero-network, native Apple Silicon (`aarch64-apple-darwin`) configuration hub, local IPC foundation, modular MCP gateway, USB CDC hardware broker, and isolated zero-TCC artifact fetcher for **The OwO Line** ([`OwO-Workshop`](https://github.com/OwO-Workshop)).
+Unified, zero-network, native Apple Silicon (`aarch64-apple-darwin`) configuration hub, on-demand local WebView UI server, local IPC foundation, modular MCP gateway, USB CDC hardware broker, and isolated zero-TCC artifact fetcher for **The OwO Line** ([`OwO-Workshop`](https://github.com/OwO-Workshop)).
+
+> **Unified Local-WebView UI Architecture:** Standalone SwiftUI `OwO Control.app` is retired so `OwO Mux.app` remains the sole full desktop GUI. Every product's config, inspector, modular installer, and trust-boundary Micro-Approval UI is served on demand by **`owo ui [surface]`** styled from compile-time embedded `.owo-spec/ui-kit/` + `.owo-spec/themes/` (9 shared presets, default `owo_brass`, zero external URLs) — over `0600` `AF_UNIX` (`owo-ui://`, 0 TCP ports) inside `OwO Mux`, or over an ephemeral hardened `127.0.0.1:0` loopback server in any standalone browser.
 
 ## Architecture
 
@@ -8,12 +10,11 @@ Unified, zero-network, native Apple Silicon (`aarch64-apple-darwin`) configurati
 |---|---|---|---|
 | [`crates/owo-config`](crates/owo-config) | Zone B1 (Zero-Network) | `MIT OR Apache-2.0` | Shared `~/.config/owo/*.toml` engine: `0700`/`0600` + `O_NOFOLLOW`, `flock` atomic writes, comment-preserving `toml_edit`, Draft 2020-12 validation against `.owo-spec/schemas/v1/*.schema.json`, secret-pattern rejection, Last-Known-Good `EffectiveConfig` profile resolution, and `kqueue` (`QOS_CLASS_UTILITY`) hot reload. |
 | [`crates/owo-ipc`](crates/owo-ipc) | Zone B1 (Zero-Network) | `Apache-2.0` | Local `0700`/`0600` `AF_UNIX` transport with macOS `getpeereid()`, `LOCAL_PEERPID`, and `LOCAL_PEERTOKEN` verification, bounded `1 MiB` NDJSON framing, and Service RPC v1 (`ping`, `health`, `service/describe`, `tools/call`). |
-| [`crates/owo-cli`](crates/owo-cli) | Zone B1 (Zero-Network) | `Apache-2.0` | Native `< 2 MB` `arm64` CLI binary **`owo`** (`owo status`, `owo config`, and standalone zero-network `owo mcp` JSON-RPC 2.0 stdio gateway). |
+| [`crates/owo-cli`](crates/owo-cli) | Zone B1 (Zero-Network; isolated loopback UI fallback) | `Apache-2.0` | Native `< 2 MB` `arm64` CLI binary **`owo`**: `owo status`, `owo config`, on-demand **`owo ui`** local WebView server (`AF_UNIX` + hardened ephemeral `127.0.0.1:0`) with Concept C Micro-Approval Cards, and standalone **`owo mcp`** JSON-RPC 2.0 stdio gateway. |
 | [`crates/owo-hw-broker`](crates/owo-hw-broker) | Zone B1 (Zero-Network) | `Apache-2.0` | Native `arm64` USB CDC hardware broker (**`owo-hw-broker`**): exclusive Port 2 (`VID 0x303A`, excluding CP2102N `VID 0x10C4`) COBS + `CRC-16/CCITT-FALSE` Wire Protocol v1 multiplexer over `0600` `AF_UNIX`, exposing the 6 safe `owo_hardware_*` tools while permanently refusing `factory_wipe`/flashing/Vial writes. |
 | [`crates/owo-fetch`](crates/owo-fetch) | Zone B2 (`network.client` only, zero TCC) + Zone B3 verifier | `Apache-2.0` | Isolated one-shot downloader & offline air-gap verifier (**`owo-fetch`**): allowlisted TLS 1.3 HTTPS host validation, pinned SHA-256 verification, symlink/`..`/absolute-path archive rejection, `codesign`/`xcrun stapler` validation, and `--from-file` air-gap import into owned `0700` staging. |
-| [`app-macos`](app-macos) | Zone B1 (Zero-Network) | `Apache-2.0` | Native SwiftUI + AppKit **`OwO Control.app`** (`dev.constdecimalserrno.owo-control`, `arm64-apple-macos15.0`) styled strictly from `.owo-spec/tokens/tokens.json`, driven by the sibling `owo` CLI with strict compile-time `owocontrol://` URL enum validation. |
 
-## CLI & App Overview
+## CLI Overview
 
 ```bash
 # OS-native component discovery, $OWO_HOME resolution, and live 0600 socket health probes
@@ -28,9 +29,14 @@ owo config profile use focus
 owo config validate
 owo config export-env --format sh
 
+# On-demand Local WebView UI (.owo-spec/ui-kit + .owo-spec/themes, strict 7-surface enum)
+owo ui config                                # tries OwO Mux first; falls back to hardened 127.0.0.1:0 browser
+owo ui approve --browser                     # open Concept C Micro-Approval Cards in standalone browser
+owo ui serve-socket                          # serve over 0600 AF_UNIX (~/Library/Application Support/owo/ui.sock) for OwO Mux WKWebView
+
 # Standalone zero-network MCP JSON-RPC 2.0 stdio gateway & read-only snippets (ADR-0004)
 owo mcp
-owo mcp --service config --service harness
+owo mcp --service control --service config --service harness
 owo mcp print --agent all
 owo mcp doctor
 
@@ -41,18 +47,13 @@ owo-hw-broker --idle-timeout-secs 300
 # Isolated Zone B2 / B3 offline air-gap or allowlisted TLS 1.3 artifact verification
 owo-fetch --from-file release.owo-pkg --sha256sums SHA256SUMS.txt --verify-codesign
 owo-fetch verify-url https://github.com/OwO-Workshop/owo-control/releases/download/v0.1.0/owo.tar.gz
-
-# Native Apple Silicon OwO Control.app (pure swiftc, zero Xcode project sprawl)
-./app-macos/install.sh test
-./app-macos/install.sh build
-./app-macos/install.sh install
 ```
 
 ## Security Guarantees
 
-- **Strict Trust Zone Separation (B1 / B2 / B3):** Zone B1 binaries (`owo`, `owo-hw-broker`, `OwO Control.app`) link zero HTTP/TLS/network crates, declare zero network entitlements, and never make network calls. Zone B2 `owo-fetch` carries only `app-sandbox` + `network.client` (zero TCC permissions) in [`entitlements/owo-fetch.plist`](entitlements/owo-fetch.plist), enforces a strict host/redirect allowlist + pinned SHA-256, and supports 100% air-gap `--from-file` verification.
-- **Fail-closed MCP policy:** `~/.config/owo/mcp-policy.toml` must be a non-symlink `0600` regular file owned by the current user. Missing, malformed, or group/world-accessible policy files immediately fail closed to `off` across all services. `speak` defaults `off`; `config` and `harness` remain strictly `read-only`; `owo-hw-broker` permanently refuses `factory_wipe`, flashing, and Vial EEPROM writes.
-- **No silent agent config edits (`ADR-0004`):** `owo mcp print`, `owo mcp doctor`, and `OwO Control.app` never mutate `~/.claude.json`, `~/.codex`, `~/.gemini`, or Cursor configs.
+- **Strict Trust Zone Separation (B1 / B2 / B3):** Zone B1 binaries (`owo`, `owo-hw-broker`) link zero HTTP/TLS/network crates (`Cargo.lock` audited), open zero UDP sockets, and never initiate outbound TCP connections. Inside `OwO Mux`, `owo ui serve-socket` serves strictly over `0600` `AF_UNIX` (`getpeereid()` verified, 0 TCP ports). Standalone browser fallback is isolated in `crates/owo-cli/src/ui_http.rs` on ephemeral `127.0.0.1:0` with 32-hex CSPRNG `X-OwO-Token`, strict `Host`/`Origin` validation rejecting DNS rebinding, `CSP: default-src 'self'; connect-src 'self'`, `64 KiB` body / `64` JSON depth caps, and idle/close auto-exit. Zone B2 `owo-fetch` carries only `app-sandbox` + `network.client` (zero TCC permissions) in [`entitlements/owo-fetch.plist`](entitlements/owo-fetch.plist).
+- **Fail-closed MCP policy & Pillar 5 Action Parity:** `~/.config/owo/mcp-policy.toml` must be a non-symlink `0600` regular file owned by the current user. Missing, malformed, or group/world-accessible policy files immediately fail closed to `off` across all services. Privileged control mutations (`owo_control_install_component`, `owo_control_update_mcp_policy`) never silently auto-apply — they stage a `prompt-user` Concept C Micro-Approval Card in `owo ui approve`.
+- **No silent agent config edits (`ADR-0004`):** `owo mcp print`, `owo mcp doctor`, and `owo ui` never mutate `~/.claude.json`, `~/.codex`, `~/.gemini`, or Cursor configs.
 - **Apple Silicon native (`aarch64-apple-darwin`):** No Intel slices, no async runtime bloat, `kqueue` directory watching on `QOS_CLASS_UTILITY` Efficiency cores, and native IOKit `IOSerialBSDClient` enumeration.
 
 ## Build & Verify
@@ -69,6 +70,6 @@ cargo install --path crates/owo-hw-broker --locked --force
 
 ## Licensing
 
-- Repository & `owo-ipc` / `owo-cli` / `owo-fetch` / `owo-hw-broker` / `OwO Control.app`: [Apache-2.0](LICENSE)
+- Repository & `owo-ipc` / `owo-cli` / `owo-fetch` / `owo-hw-broker`: [Apache-2.0](LICENSE)
 - `crates/owo-config`: dual-licensed under `MIT OR Apache-2.0`
 - No CLA (Inbound = Outbound) — see [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [TRADEMARK.md](TRADEMARK.md).

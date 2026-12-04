@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://owo-workshop.github.io/owo-spec/schemas/v1/mcp-policy.schema.json",
   "title": "OwO Unified MCP Policy (mcp-policy.toml)",
-  "description": "Fail-closed, human-editable-only policy at ~/.config/owo/mcp-policy.toml (mode 0600) governing standalone `owo mcp` routing across installed OwO services. Malformed, missing, or world/group-writable policy files immediately fail closed to 'off' across all services.",
+  "description": "Fail-closed policy at ~/.config/owo/mcp-policy.toml (mode 0600) governing standalone `owo mcp` and per-product Service RPC v1 MCP surfaces (`owo_<service>_<action>`). Every OwO product enforces 100% Agent-User Action Parity (CHARTER.md Pillar 5): everyday actions run per tier, while privileged or trust-boundary mutations resolve to 'prompt-user' (staging a 1-click human Micro-Approval Card or Touch ID confirmation — never silently auto-applied). Malformed, missing, or world/group-writable policy files immediately fail closed to 'off' across all services.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "default_action"],
@@ -24,12 +24,29 @@
     "immutable_via_mcp": {
       "const": true,
       "default": true,
-      "description": "No MCP tool may ever create, modify, or delete mcp-policy.toml."
+      "description": "No MCP tool may silently mutate mcp-policy.toml; agent-invoked policy proposals must stage a human-confirmed 'prompt-user' Micro-Approval Card (or Touch ID) before any write occurs."
     },
     "services": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "control": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/policyTier",
+              "default": "prompt-user",
+              "description": "OwO Control (`owo_control_*` / `owo_config_*`) modular installs, config diffs, and policy proposals. Privileged writes/installs always require human 'prompt-user' Micro-Approval Card confirmation."
+            },
+            "require_approval_for_writes": {
+              "const": true,
+              "default": true,
+              "description": "Agent-invoked config edits, installs, uninstalls, and policy proposals always stage a 1-click Micro-Approval Card before applying."
+            }
+          }
+        },
         "mux": {
           "type": "object",
           "additionalProperties": false,
@@ -69,7 +86,7 @@
             "require_touch_id": {
               "type": "boolean",
               "default": true,
-              "description": "Require Touch ID or native AppKit modal confirmation before issuing a transcript read lease."
+              "description": "Require Touch ID or a human Micro-Approval Card confirmation before issuing a transcript read lease or vault mutation."
             },
             "max_window_bytes": {
               "type": "integer",
@@ -105,22 +122,22 @@
             "mode": {
               "$ref": "#/$defs/policyTier",
               "default": "allow",
-              "description": "Safe desk-companion control via owo-hw-broker (avatar, foley, ambient RGB, status cards, status)."
+              "description": "Desk-companion control via owo-hw-broker (everyday avatar/foley/RGB/cards/status execute directly; privileged resets, flashes, and Vial EEPROM writes require 'prompt-user' Micro-Approval Cards)."
             },
             "allow_factory_wipe": {
               "const": false,
               "default": false,
-              "description": "Hard denial: system.factory_wipe is never exposed over MCP."
+              "description": "Never silently auto-applied: agent-invoked system.factory_wipe always resolves to 'prompt-user' Micro-Approval Card confirmation."
             },
             "allow_firmware_flash": {
               "const": false,
               "default": false,
-              "description": "Hard denial: espflash / bootloader reset is never exposed over MCP."
+              "description": "Never silently auto-applied: agent-invoked espflash / bootloader reset always resolves to 'prompt-user' Micro-Approval Card confirmation."
             },
             "allow_vial_eeprom_write": {
               "const": false,
               "default": false,
-              "description": "Hard denial: OwO Pad Vial EEPROM keymap writes are never exposed over MCP."
+              "description": "Never silently auto-applied: agent-invoked OwO Pad Vial EEPROM keymap writes always resolve to 'prompt-user' Micro-Approval Card confirmation."
             }
           }
         },
@@ -130,15 +147,14 @@
           "required": ["mode"],
           "properties": {
             "mode": {
-              "type": "string",
-              "enum": ["off", "read-only"],
+              "$ref": "#/$defs/policyTier",
               "default": "read-only",
-              "description": "Strictly read-only inspection of non-secret effective config."
+              "description": "Read-only queries execute directly; agent-invoked writes to ~/.config/owo/*.toml resolve to 'prompt-user' Micro-Approval Cards."
             },
             "allow_writes": {
               "const": false,
               "default": false,
-              "description": "Hard denial: MCP clients cannot mutate ~/.config/owo/*.toml."
+              "description": "Never silently auto-applied: agent-invoked ~/.config/owo/*.toml mutations must stage a human-confirmed 'prompt-user' Micro-Approval Card."
             }
           }
         },
@@ -148,15 +164,14 @@
           "required": ["mode"],
           "properties": {
             "mode": {
-              "type": "string",
-              "enum": ["off", "read-only"],
+              "$ref": "#/$defs/policyTier",
               "default": "read-only",
-              "description": "Strictly read-only access to Trust Zone A pull-only harness rules/skills."
+              "description": "Read-only inspection of Trust Zone A harness rules/skills/monitor state executes directly; privileged mutations/actions resolve to 'prompt-user' Micro-Approval Cards."
             },
             "allow_execution": {
               "const": false,
               "default": false,
-              "description": "Hard denial: Zone B MCP router never executes Zone A scripts automatically."
+              "description": "Never silently auto-applied: Zone B MCP router never executes Zone A scripts without explicit human 'prompt-user' Micro-Approval Card confirmation."
             }
           }
         }
@@ -179,11 +194,12 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
+                "control": { "$ref": "#/$defs/policyTier" },
                 "mux": { "$ref": "#/$defs/policyTier" },
                 "speak": { "$ref": "#/$defs/policyTier" },
                 "hardware": { "$ref": "#/$defs/policyTier" },
-                "config": { "type": "string", "enum": ["off", "read-only"] },
-                "harness": { "type": "string", "enum": ["off", "read-only"] }
+                "config": { "$ref": "#/$defs/policyTier" },
+                "harness": { "$ref": "#/$defs/policyTier" }
               }
             },
             "tool_allowlist": {
@@ -246,7 +262,7 @@
     "policyTier": {
       "type": "string",
       "enum": ["off", "read-only", "prompt-user", "allow"],
-      "description": "Fail-closed capability tier: 'off' (disabled), 'read-only' (safe queries only), 'prompt-user' (interactive Touch ID/AppKit lease), 'allow' (non-destructive service operations within hard denials)."
+      "description": "Fail-closed capability tier: 'off' (disabled), 'read-only' (safe queries only), 'prompt-user' (stages exact diff/action in a 1-click human Micro-Approval Card or Touch ID confirmation), 'allow' (non-destructive service operations execute directly; privileged mutations still escalate to 'prompt-user')."
     }
   }
 }
