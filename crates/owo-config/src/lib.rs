@@ -1,0 +1,39 @@
+//! Shared zero-network declarative configuration engine for **The OwO Line**.
+//!
+//! Dual-licensed under `MIT OR Apache-2.0`.
+
+pub mod edit;
+pub mod effective;
+pub mod error;
+pub mod export;
+pub mod fs_sec;
+pub mod model;
+pub mod paths;
+pub mod schema;
+pub mod secrets;
+pub mod watcher;
+
+pub use edit::{get_effective_key, get_file_key, parse_cli_value, set_config_key};
+pub use effective::{
+    ConfigDiagnostic, ConfigStore, EffectiveConfig, LkgConfigStore, resolve_profile,
+};
+pub use error::ConfigError;
+pub use export::{ExportFormat, build_env_map, format_env_exports, shell_single_quote};
+pub use fs_sec::{
+    DirFlock, FileFingerprint, MAX_CONFIG_FILE_BYTES, current_euid, ensure_secure_dir,
+    open_secure_read, read_secure_string, verify_dir_permissions, write_atomic_secure,
+};
+pub use model::{
+    AgentProfile, HardwareConfig, HarnessConfig, HarnessWorkspaceConfig, HotkeysConfig,
+    McpAuditPolicy, McpHardwareServicePolicy, McpHarnessServicePolicy, McpMuxServicePolicy,
+    McpPolicyConfig, McpProfilePolicy, McpReadOnlyServicePolicy, McpServicesPolicy,
+    McpSpeakServicePolicy, MuxConfig, OwoConfig, PolicyTier, ProfileOverlay, SecurityConfig,
+    SpeakConfig, ThemeConfig,
+};
+pub use paths::{
+    ConfigFile, default_app_support_dir, default_config_dir, expand_config_path, resolve_owo_home,
+    resolve_owo_home_env, validate_no_traversal,
+};
+pub use schema::{parse_and_validate_toml, raw_schema_json, toml_doc_to_json};
+pub use secrets::{detect_secret_in_str, scan_json_for_secrets, scan_raw_text_for_secrets};
+pub use watcher::ConfigWatcher;

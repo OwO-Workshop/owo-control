@@ -1,0 +1,252 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v1/mcp-policy.schema.json",
+  "title": "OwO Unified MCP Policy (mcp-policy.toml)",
+  "description": "Fail-closed, human-editable-only policy at ~/.config/owo/mcp-policy.toml (mode 0600) governing standalone `owo mcp` routing across installed OwO services. Malformed, missing, or world/group-writable policy files immediately fail closed to 'off' across all services.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "default_action"],
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "Policy schema version. Must be 1."
+    },
+    "default_action": {
+      "$ref": "#/$defs/policyTier",
+      "default": "off",
+      "description": "Fallback capability tier for any service not explicitly configured. Must fail closed ('off') by default."
+    },
+    "fail_closed_on_invalid": {
+      "const": true,
+      "default": true,
+      "description": "Any syntax, schema, or file-permission error immediately degrades all MCP services to 'off'."
+    },
+    "immutable_via_mcp": {
+      "const": true,
+      "default": true,
+      "description": "No MCP tool may ever create, modify, or delete mcp-policy.toml."
+    },
+    "services": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mux": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/policyTier",
+              "default": "read-only"
+            },
+            "allow_orchestrate": {
+              "type": "boolean",
+              "default": false,
+              "description": "Fail-closed opt-in for cross-session orchestration tools (create_session, send_keys, read_terminal, dispatch_ticket, quit)."
+            },
+            "deny_pty_descendants": {
+              "type": "boolean",
+              "default": true,
+              "description": "Enforce LOCAL_PEERPID process-tree ancestry check blocking agents running inside an OwO Mux PTY from driving sibling panes."
+            },
+            "verify_peer_token": {
+              "type": "boolean",
+              "default": true,
+              "description": "Require getpeereid() UID match and LOCAL_PEERTOKEN code-signing verification on AF_UNIX IPC."
+            }
+          }
+        },
+        "speak": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/policyTier",
+              "default": "off",
+              "description": "Defaults strictly to 'off'. Recommended opt-in tier is 'prompt-user'."
+            },
+            "require_touch_id": {
+              "type": "boolean",
+              "default": true,
+              "description": "Require Touch ID or native AppKit modal confirmation before issuing a transcript read lease."
+            },
+            "max_window_bytes": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 16384,
+              "default": 16384,
+              "description": "Hard ceiling (16 KiB) on decrypted transcript text returned per MCP read window."
+            },
+            "lease_ttl_secs": {
+              "type": "integer",
+              "minimum": 60,
+              "maximum": 600,
+              "default": 600,
+              "description": "Maximum lifetime (10 minutes) for a PID-scoped RAM-only transcript lease."
+            },
+            "expose_raw_audio": {
+              "const": false,
+              "default": false,
+              "description": "Hard denial: raw PCM or recorded meeting audio is never exposed over MCP."
+            },
+            "expose_vault_keys": {
+              "const": false,
+              "default": false,
+              "description": "Hard denial: Keychain/Secure Enclave material and .owoe keys are never exposed over MCP."
+            }
+          }
+        },
+        "hardware": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/policyTier",
+              "default": "allow",
+              "description": "Safe desk-companion control via owo-hw-broker (avatar, foley, ambient RGB, status cards, status)."
+            },
+            "allow_factory_wipe": {
+              "const": false,
+              "default": false,
+              "description": "Hard denial: system.factory_wipe is never exposed over MCP."
+            },
+            "allow_firmware_flash": {
+              "const": false,
+              "default": false,
+              "description": "Hard denial: espflash / bootloader reset is never exposed over MCP."
+            },
+            "allow_vial_eeprom_write": {
+              "const": false,
+              "default": false,
+              "description": "Hard denial: OwO Pad Vial EEPROM keymap writes are never exposed over MCP."
+            }
+          }
+        },
+        "config": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": ["off", "read-only"],
+              "default": "read-only",
+              "description": "Strictly read-only inspection of non-secret effective config."
+            },
+            "allow_writes": {
+              "const": false,
+              "default": false,
+              "description": "Hard denial: MCP clients cannot mutate ~/.config/owo/*.toml."
+            }
+          }
+        },
+        "harness": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": ["off", "read-only"],
+              "default": "read-only",
+              "description": "Strictly read-only access to Trust Zone A pull-only harness rules/skills."
+            },
+            "allow_execution": {
+              "const": false,
+              "default": false,
+              "description": "Hard denial: Zone B MCP router never executes Zone A scripts automatically."
+            }
+          }
+        }
+      }
+    },
+    "profiles": {
+      "type": "object",
+      "description": "Named MCP client profiles selectable via `owo mcp --profile <name>`.",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9_-]{0,31}$": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "description": {
+              "type": "string",
+              "maxLength": 256
+            },
+            "services": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "mux": { "$ref": "#/$defs/policyTier" },
+                "speak": { "$ref": "#/$defs/policyTier" },
+                "hardware": { "$ref": "#/$defs/policyTier" },
+                "config": { "type": "string", "enum": ["off", "read-only"] },
+                "harness": { "type": "string", "enum": ["off", "read-only"] }
+              }
+            },
+            "tool_allowlist": {
+              "type": "array",
+              "maxItems": 128,
+              "items": {
+                "type": "string",
+                "pattern": "^owo_[a-z0-9]+_[a-z0-9_]+$"
+              },
+              "description": "Optional explicit underscore-delimited MCP wire tool allowlist (owo_<service>_<action>)."
+            },
+            "tool_denylist": {
+              "type": "array",
+              "maxItems": 128,
+              "items": {
+                "type": "string",
+                "pattern": "^owo_[a-z0-9]+_[a-z0-9_]+$"
+              },
+              "description": "Optional explicit wire tool denylist (always wins over allowlist)."
+            }
+          }
+        }
+      }
+    },
+    "audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "log_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "default": "~/Library/Application Support/owo/mcp/audit.jsonl"
+        },
+        "redact_arguments": {
+          "type": "boolean",
+          "default": true,
+          "description": "Log tool name, peer PID/UID, decision, and byte lengths without persisting sensitive argument bodies."
+        },
+        "max_file_bytes": {
+          "type": "integer",
+          "minimum": 65536,
+          "maximum": 52428800,
+          "default": 5242880
+        },
+        "retention_days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 90,
+          "default": 14
+        }
+      }
+    }
+  },
+  "$defs": {
+    "policyTier": {
+      "type": "string",
+      "enum": ["off", "read-only", "prompt-user", "allow"],
+      "description": "Fail-closed capability tier: 'off' (disabled), 'read-only' (safe queries only), 'prompt-user' (interactive Touch ID/AppKit lease), 'allow' (non-destructive service operations within hard denials)."
+    }
+  }
+}

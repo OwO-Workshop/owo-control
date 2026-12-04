@@ -1,0 +1,18 @@
+[package]
+name = "owo-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Shared 0700/0600 AF_UNIX transport, macOS peer auth, and Service RPC v1 for The OwO Line"
+
+[lints]
+workspace = true
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

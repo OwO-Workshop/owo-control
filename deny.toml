@@ -1,0 +1,56 @@
+# cargo-deny configuration for OwO Control (OwO-Workshop/owo-control)
+# Enforces zero-network Zone B1 guarantees (.owo-spec/policies/security.md §1)
+# and OSI-permissive licensing across all workspace crates.
+
+[graph]
+targets = ["aarch64-apple-darwin"]
+all-features = true
+
+[advisories]
+ignore = []
+
+[licenses]
+unused-allowed-license = "allow"
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+# Zero-network enforcement for all Zone B1 crates (owo-config, owo-ipc, owo-cli).
+deny = [
+    { crate = "reqwest", reason = "zero-network Zone B1 policy: HTTP clients are banned" },
+    { crate = "hyper", reason = "zero-network Zone B1 policy: HTTP engines are banned" },
+    { crate = "ureq", reason = "zero-network Zone B1 policy: HTTP clients are banned" },
+    { crate = "curl", reason = "zero-network Zone B1 policy: libcurl bindings are banned" },
+    { crate = "curl-sys", reason = "zero-network Zone B1 policy: libcurl bindings are banned" },
+    { crate = "socket2", reason = "zero-network Zone B1 policy: raw network sockets are banned" },
+    { crate = "tokio", reason = "zero-network Zone B1 policy: async runtime / network stack is banned in lean sync core" },
+    { crate = "tokio-rustls", reason = "zero-network Zone B1 policy: TLS stacks are banned" },
+    { crate = "rustls", reason = "zero-network Zone B1 policy: TLS stacks are banned" },
+    { crate = "native-tls", reason = "zero-network Zone B1 policy: TLS stacks are banned" },
+    { crate = "openssl-sys", reason = "zero-network Zone B1 policy: OpenSSL bindings are banned" },
+    { crate = "h2", reason = "zero-network Zone B1 policy: HTTP/2 stacks are banned" },
+    { crate = "quinn", reason = "zero-network Zone B1 policy: QUIC stacks are banned" },
+    { crate = "tungstenite", reason = "zero-network Zone B1 policy: WebSocket stacks are banned" },
+    { crate = "surf", reason = "zero-network Zone B1 policy: HTTP clients are banned" },
+    { crate = "isahc", reason = "zero-network Zone B1 policy: HTTP clients are banned" },
+    { crate = "attohttpc", reason = "zero-network Zone B1 policy: HTTP clients are banned" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,0 +1,409 @@
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use owo_config::{
+    ConfigError, ConfigFile, ConfigStore, ConfigWatcher, ExportFormat, LkgConfigStore, PolicyTier,
+    build_env_map, ensure_secure_dir, format_env_exports, get_effective_key,
+    parse_and_validate_toml, resolve_owo_home, set_config_key, shell_single_quote,
+    write_atomic_secure,
+};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::var_os("OWO_TEST_TMPDIR")
+            .or_else(|| std::env::var_os("TMPDIR"))
+            .map(PathBuf::from)
+            .ok_or("neither OWO_TEST_TMPDIR nor TMPDIR is set")?;
+        fs::create_dir_all(&base)?;
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("ocfg-{tag}-{}-{id}", std::process::id()));
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        ensure_secure_dir(&dir)?;
+        Ok(Self { path: dir })
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn modular_single_product_has_zero_dead_sections() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("mod")?;
+    let owo_toml = r##"
+schema_version = 1
+active_profile = "focus"
+
+[theme]
+preset = "owo-brass"
+font_size_pt = 14
+
+[profiles.base]
+description = "Base focus"
+[profiles.base.theme]
+accent_hex = "#112233"
+
+[profiles.focus]
+extends = "base"
+mcp_profile = "coding"
+[profiles.focus.theme]
+preset = "midnight"
+"##;
+    write_atomic_secure(&ConfigFile::Owo.path_in(&tmp.path), owo_toml.as_bytes())?;
+
+    let store = ConfigStore::new(&tmp.path);
+    let (eff, _) = store.load_strict(None)?;
+    assert_eq!(eff.active_profile, "focus");
+    assert_eq!(eff.theme.preset, "midnight");
+    assert_eq!(eff.theme.accent_hex, "#112233");
+    assert_eq!(eff.theme.font_size_pt, 14.0);
+    assert_eq!(eff.resolved_mcp_profile.as_deref(), Some("coding"));
+    // Single-product install: absent overlays stay None (zero dead sections).
+    assert!(eff.mux.is_none());
+    assert!(eff.speak.is_none());
+    assert!(eff.hardware.is_none());
+    assert!(eff.harness.is_none());
+    // Missing mcp-policy.toml fails closed to off.
+    assert!(!eff.mcp_policy_valid);
+    assert_eq!(eff.mcp_policy.effective_tier("mux", None), PolicyTier::Off);
+    assert_eq!(
+        eff.mcp_policy.effective_tier("speak", None),
+        PolicyTier::Off
+    );
+    assert_eq!(
+        eff.mcp_policy.effective_tier("config", None),
+        PolicyTier::Off
+    );
+    Ok(())
+}
+
+#[test]
+fn validates_all_six_schemas_and_rejects_violations() -> Result<(), Box<dyn Error>> {
+    // Valid overlays
+    parse_and_validate_toml(
+        ConfigFile::Mux,
+        "schema_version = 1\n[local]\nscrollback_lines = 5000\n",
+    )?;
+    parse_and_validate_toml(
+        ConfigFile::Speak,
+        "schema_version = 1\n[cleanup]\nanti_chatbot_guard = true\n",
+    )?;
+    parse_and_validate_toml(
+        ConfigFile::Hardware,
+        "schema_version = 1\n[helper.macros.f16]\nlabel = \"Ping\"\ntype = \"hello\"\n",
+    )?;
+    parse_and_validate_toml(
+        ConfigFile::Harness,
+        "schema_version = 1\n[workspace]\nbranch_handle = \"owo\"\nauto_execute_in_zone_b = false\n",
+    )?;
+    parse_and_validate_toml(
+        ConfigFile::McpPolicy,
+        "schema_version = 1\ndefault_action = \"off\"\n[services.config]\nmode = \"read-only\"\n",
+    )?;
+
+    // Reject /tmp in ssh_control_dir (not constraint)
+    let bad_ssh = parse_and_validate_toml(
+        ConfigFile::Owo,
+        "schema_version = 1\n[security]\nssh_control_dir = \"/tmp/owo-ssh\"\n",
+    );
+    assert!(matches!(bad_ssh, Err(ConfigError::SchemaViolation { .. })));
+
+    // Reject unknown property (additionalProperties: false)
+    let bad_prop = parse_and_validate_toml(
+        ConfigFile::Owo,
+        "schema_version = 1\nunknown_field = true\n",
+    );
+    assert!(matches!(bad_prop, Err(ConfigError::SchemaViolation { .. })));
+
+    // Reject hardware macro with both `type` and `run` (oneOf violation)
+    let bad_macro = parse_and_validate_toml(
+        ConfigFile::Hardware,
+        "schema_version = 1\n[helper.macros.f16]\ntype = \"hi\"\nrun = [\"echo\"]\n",
+    );
+    assert!(matches!(
+        bad_macro,
+        Err(ConfigError::SchemaViolation { .. })
+    ));
+
+    // Reject mcp-policy config.mode = "allow" (strictly off|read-only)
+    let bad_mcp = parse_and_validate_toml(
+        ConfigFile::McpPolicy,
+        "schema_version = 1\ndefault_action = \"off\"\n[services.config]\nmode = \"allow\"\n",
+    );
+    assert!(matches!(bad_mcp, Err(ConfigError::SchemaViolation { .. })));
+
+    Ok(())
+}
+
+#[test]
+fn rejects_secret_patterns_in_values_and_comments() -> Result<(), Box<dyn Error>> {
+    let ant_secret = concat!("sk-", "ant-", "api03-1234567890abcdef");
+    let gh_secret = concat!("gh", "p_", "1234567890abcdef1234567890");
+    let pem_secret = concat!("-----BEGIN ", "RSA ", "PRIVATE", " KEY-----");
+
+    let t1 = format!(
+        "schema_version = 1\n[agents.claude]\nbinary = \"claude\"\nlabel = \"{ant_secret}\"\n"
+    );
+    let err1 = parse_and_validate_toml(ConfigFile::Owo, &t1);
+    assert!(matches!(err1, Err(ConfigError::SecretDetected { .. })));
+    // Error message must NOT leak the secret value itself.
+    if let Err(e) = err1 {
+        assert!(!e.to_string().contains(ant_secret));
+    }
+
+    let t2 = format!("schema_version = 1\n# accidental token: {gh_secret}\n");
+    assert!(matches!(
+        parse_and_validate_toml(ConfigFile::Owo, &t2),
+        Err(ConfigError::SecretDetected { .. })
+    ));
+
+    let t3 = format!("schema_version = 1\npublic_glossary = [\"{pem_secret}\"]\n");
+    assert!(matches!(
+        parse_and_validate_toml(ConfigFile::Speak, &t3),
+        Err(ConfigError::SecretDetected { .. })
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn enforces_0700_0600_and_rejects_symlinks() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("perm")?;
+    let owo_path = ConfigFile::Owo.path_in(&tmp.path);
+    write_atomic_secure(&owo_path, b"schema_version = 1\n")?;
+
+    // Group/world-readable file (0644) must be rejected.
+    fs::set_permissions(&owo_path, fs::Permissions::from_mode(0o644))?;
+    let store = ConfigStore::new(&tmp.path);
+    let res = store.load_strict(None);
+    assert!(matches!(res, Err(ConfigError::InsecurePermissions { .. })));
+
+    // Fix file permissions, then break directory permissions (0755).
+    fs::set_permissions(&owo_path, fs::Permissions::from_mode(0o600))?;
+    fs::set_permissions(&tmp.path, fs::Permissions::from_mode(0o755))?;
+    let res_dir = store.load_strict(None);
+    assert!(matches!(
+        res_dir,
+        Err(ConfigError::InsecurePermissions { .. })
+    ));
+    fs::set_permissions(&tmp.path, fs::Permissions::from_mode(0o700))?;
+
+    // Symlink config file must be refused via O_NOFOLLOW.
+    let target_file = tmp.path.join("real.toml");
+    write_atomic_secure(&target_file, b"schema_version = 1\n")?;
+    let mux_path = ConfigFile::Mux.path_in(&tmp.path);
+    symlink(&target_file, &mux_path)?;
+    let res_sym = store.load_strict(None);
+    assert!(matches!(res_sym, Err(ConfigError::SymlinkRefused(_))));
+
+    Ok(())
+}
+
+#[test]
+fn atomic_flock_write_preserves_comments_and_formatting() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("edit")?;
+    let initial = "# Top header comment\nschema_version = 1\n\n[theme]\n# Keep this comment!\npreset = \"owo-brass\"\nfont_size_pt = 13\n";
+    let owo_path = ConfigFile::Owo.path_in(&tmp.path);
+    write_atomic_secure(&owo_path, initial.as_bytes())?;
+
+    set_config_key(&tmp.path, ConfigFile::Owo, "theme.preset", "midnight")?;
+    set_config_key(&tmp.path, ConfigFile::Owo, "theme.font_size_pt", "16")?;
+
+    let updated = fs::read_to_string(&owo_path)?;
+    assert!(updated.contains("# Top header comment"));
+    assert!(updated.contains("# Keep this comment!"));
+    assert!(updated.contains("preset = \"midnight\""));
+    assert!(updated.contains("font_size_pt = 16"));
+
+    // Verify 0600 permissions on rewritten file.
+    let mode = fs::symlink_metadata(&owo_path)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // Invalid schema edit must fail BEFORE touching disk.
+    let bad = set_config_key(&tmp.path, ConfigFile::Owo, "theme.preset", "not-a-preset");
+    assert!(matches!(bad, Err(ConfigError::SchemaViolation { .. })));
+    let after_bad = fs::read_to_string(&owo_path)?;
+    assert_eq!(after_bad, updated);
+
+    Ok(())
+}
+
+#[test]
+fn lkg_retains_good_config_on_corrupt_toml_and_fails_closed_on_policy_tamper()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("lkg")?;
+    let owo_path = ConfigFile::Owo.path_in(&tmp.path);
+    let policy_path = ConfigFile::McpPolicy.path_in(&tmp.path);
+
+    write_atomic_secure(
+        &owo_path,
+        b"schema_version = 1\n[theme]\npreset = \"midnight\"\n",
+    )?;
+    write_atomic_secure(
+        &policy_path,
+        b"schema_version = 1\ndefault_action = \"off\"\n[services.config]\nmode = \"read-only\"\n",
+    )?;
+
+    let lkg = LkgConfigStore::new(&tmp.path, None);
+    let snap1 = lkg.current()?;
+    assert_eq!(snap1.theme.preset, "midnight");
+    assert!(snap1.mcp_policy_valid);
+    assert_eq!(
+        snap1.mcp_policy.effective_tier("config", None),
+        PolicyTier::ReadOnly
+    );
+
+    // Corrupt owo.toml -> LKG must be retained + diagnostic recorded.
+    write_atomic_secure(&owo_path, b"schema_version = [[[broken")?;
+    lkg.reload()?;
+    let snap2 = lkg.current()?;
+    assert_eq!(snap2.theme.preset, "midnight");
+    assert!(!lkg.diagnostics()?.is_empty());
+
+    // Tamper mcp-policy.toml permissions to 0644 -> MUST immediately fail closed to off!
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o644))?;
+    lkg.reload()?;
+    let snap3 = lkg.current()?;
+    assert!(!snap3.mcp_policy_valid);
+    assert_eq!(
+        snap3.mcp_policy.effective_tier("config", None),
+        PolicyTier::Off
+    );
+
+    Ok(())
+}
+
+#[test]
+fn kqueue_watcher_reloads_live_on_atomic_update() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("kq")?;
+    let owo_path = ConfigFile::Owo.path_in(&tmp.path);
+    write_atomic_secure(
+        &owo_path,
+        b"schema_version = 1\n[theme]\npreset = \"owo-brass\"\n",
+    )?;
+
+    let lkg = LkgConfigStore::new(&tmp.path, None);
+    assert_eq!(lkg.current()?.theme.preset, "owo-brass");
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_cb = Arc::clone(&hits);
+    let _watcher = ConfigWatcher::start(lkg.clone(), move || {
+        hits_cb.fetch_add(1, Ordering::SeqCst);
+    })?;
+
+    // Trigger an atomic config change.
+    set_config_key(&tmp.path, ConfigFile::Owo, "theme.preset", "high-contrast")?;
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if hits.load(Ordering::SeqCst) > 0 && lkg.current()?.theme.preset == "high-contrast" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(
+        hits.load(Ordering::SeqCst) >= 1,
+        "expected kqueue reload callback"
+    );
+    assert_eq!(lkg.current()?.theme.preset, "high-contrast");
+    Ok(())
+}
+
+#[test]
+fn profile_cycle_detection_fails_closed() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("cyc")?;
+    let cyclic = r#"
+schema_version = 1
+active_profile = "a"
+[profiles.a]
+extends = "b"
+[profiles.b]
+extends = "a"
+"#;
+    write_atomic_secure(&ConfigFile::Owo.path_in(&tmp.path), cyclic.as_bytes())?;
+    let store = ConfigStore::new(&tmp.path);
+    let err = store.load_strict(None);
+    assert!(matches!(err, Err(ConfigError::ProfileCycle(_))));
+    Ok(())
+}
+
+#[test]
+fn export_env_is_shell_safe_and_rejects_control_chars() -> Result<(), Box<dyn Error>> {
+    assert_eq!(
+        shell_single_quote("hello 'world' $(rm -rf /)"),
+        "'hello '\\''world'\\'' $(rm -rf /)'"
+    );
+
+    let mut map = BTreeMap::new();
+    map.insert("OWO_TEST_VAL".into(), "a'b$(whoami)`id`".into());
+    let sh = format_env_exports(&map, ExportFormat::Sh)?;
+    assert_eq!(sh, "export OWO_TEST_VAL='a'\\''b$(whoami)`id`'\n");
+
+    let env_plain = format_env_exports(&map, ExportFormat::Env)?;
+    assert_eq!(env_plain, "OWO_TEST_VAL=a'b$(whoami)`id`\n");
+
+    let mut bad_map = BTreeMap::new();
+    bad_map.insert("OWO_BAD".into(), "line1\nexport PWN=1".into());
+    assert!(format_env_exports(&bad_map, ExportFormat::Sh).is_err());
+    assert!(format_env_exports(&bad_map, ExportFormat::Env).is_err());
+
+    let eff = owo_config::EffectiveConfig::default();
+    let built = build_env_map(&eff);
+    assert_eq!(
+        built.get("OWO_THEME_PRESET").map(String::as_str),
+        Some("owo-brass")
+    );
+    assert_eq!(
+        get_effective_key(&eff, "theme.preset")?,
+        serde_json::json!("owo-brass")
+    );
+    Ok(())
+}
+
+#[test]
+fn resolve_owo_home_follows_four_step_contract() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("home")?;
+    let explicit = tmp.path.join("custom");
+    // Step 1: explicit OWO_HOME wins
+    assert_eq!(
+        resolve_owo_home(Some(explicit.as_os_str()), Some(tmp.path.as_os_str())),
+        Some(explicit)
+    );
+    // Step 4: neither ~/.owo nor ~/context exists -> falls back to ~/.owo
+    assert_eq!(
+        resolve_owo_home(None, Some(tmp.path.as_os_str())),
+        Some(tmp.path.join(".owo"))
+    );
+    // Step 3: ~/context exists, ~/.owo does not -> ~/context
+    fs::create_dir(tmp.path.join("context"))?;
+    assert_eq!(
+        resolve_owo_home(None, Some(tmp.path.as_os_str())),
+        Some(tmp.path.join("context"))
+    );
+    // Step 2: ~/.owo exists -> wins over ~/context
+    fs::create_dir(tmp.path.join(".owo"))?;
+    assert_eq!(
+        resolve_owo_home(None, Some(tmp.path.as_os_str())),
+        Some(tmp.path.join(".owo"))
+    );
+    // Neither set -> None
+    assert_eq!(resolve_owo_home(Some(OsStr::new("")), None), None);
+    Ok(())
+}

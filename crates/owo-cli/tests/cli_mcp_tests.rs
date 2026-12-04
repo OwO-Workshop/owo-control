@@ -1,0 +1,624 @@
+use std::error::Error;
+use std::fs;
+use std::io::{BufRead, BufReader, Cursor, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use owo_cli::config_cmd::run_config_command;
+use owo_cli::mcp::{McpGateway, McpOptions};
+use owo_cli::mcp_doctor::{render_doctor_text, run_doctor};
+use owo_cli::mcp_print::{ALL_AGENTS, render_mcp_print};
+use owo_cli::status::{build_status_report, render_status_text};
+use owo_config::{ConfigFile, ensure_secure_dir, write_atomic_secure};
+use owo_ipc::{
+    HealthResult, HealthStatus, IpcError, PeerCredentials, PingResult, SERVICE_RPC_VERSION,
+    ServiceDescribeResult, ServiceHandler, ServiceToolDef, ToolCallParams, ToolCallResult,
+    ToolContent, UnixIpcListener, serve_rpc_connection,
+};
+use serde_json::{Value, json};
+
+struct ShortEnv {
+    root: PathBuf,
+    config_dir: PathBuf,
+    runtime_dir: PathBuf,
+    apps_dir: PathBuf,
+}
+
+impl ShortEnv {
+    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::var_os("OWO_TEST_TMPDIR")
+            .or_else(|| std::env::var_os("TMPDIR"))
+            .map(PathBuf::from)
+            .ok_or("neither OWO_TEST_TMPDIR nor TMPDIR is set")?;
+        fs::create_dir_all(&base)?;
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        // Short directory name to keep nested Unix socket paths well below macOS 103-byte sun_path cap.
+        let root = base.join(format!("c{tag}{}{id}", std::process::id() % 10000));
+        if root.exists() {
+            fs::remove_dir_all(&root)?;
+        }
+        ensure_secure_dir(&root)?;
+        let config_dir = root.join("cfg");
+        let runtime_dir = root.join("run");
+        let apps_dir = root.join("apps");
+        ensure_secure_dir(&config_dir)?;
+        ensure_secure_dir(&runtime_dir)?;
+        ensure_secure_dir(&apps_dir)?;
+        Ok(Self {
+            root,
+            config_dir,
+            runtime_dir,
+            apps_dir,
+        })
+    }
+}
+
+impl Drop for ShortEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct MockHwService;
+
+impl ServiceHandler for MockHwService {
+    fn ping(&self, _peer: &PeerCredentials) -> Result<PingResult, IpcError> {
+        Ok(PingResult {
+            ok: true,
+            service: "hardware".into(),
+            version: "0.1.0".into(),
+            pid: std::process::id(),
+        })
+    }
+
+    fn health(&self, _peer: &PeerCredentials) -> Result<HealthResult, IpcError> {
+        Ok(HealthResult {
+            status: HealthStatus::Ok,
+            service: "hardware".into(),
+            version: "0.1.0".into(),
+            uptime_secs: 10,
+            details: json!({ "connected": true }),
+        })
+    }
+
+    fn describe(&self, _peer: &PeerCredentials) -> Result<ServiceDescribeResult, IpcError> {
+        Ok(ServiceDescribeResult {
+            service: "hardware".into(),
+            version: "0.1.0".into(),
+            protocol_version: SERVICE_RPC_VERSION,
+            tools: vec![
+                ServiceToolDef {
+                    name: "set_avatar".into(),
+                    description: "Set OwO Terminal avatar mood".into(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": { "mood": { "type": "string" } },
+                        "required": ["mood"]
+                    }),
+                    read_only: false,
+                    destructive: false,
+                },
+                ServiceToolDef {
+                    name: "system_factory_wipe".into(),
+                    description: "Must be hard-denied by MCP gateway".into(),
+                    input_schema: json!({ "type": "object" }),
+                    read_only: false,
+                    destructive: true,
+                },
+                ServiceToolDef {
+                    name: "espflash".into(),
+                    description: "Must be hard-denied by MCP gateway".into(),
+                    input_schema: json!({ "type": "object" }),
+                    read_only: false,
+                    destructive: false,
+                },
+            ],
+        })
+    }
+
+    fn call_tool(
+        &self,
+        _peer: &PeerCredentials,
+        params: ToolCallParams,
+    ) -> Result<ToolCallResult, IpcError> {
+        let mood = params
+            .arguments
+            .get("mood")
+            .and_then(Value::as_str)
+            .unwrap_or("idle");
+        Ok(ToolCallResult {
+            content: vec![ToolContent::text(format!("avatar_set:{mood}"))],
+            is_error: false,
+        })
+    }
+}
+
+struct MockSpeakService;
+
+impl ServiceHandler for MockSpeakService {
+    fn ping(&self, _peer: &PeerCredentials) -> Result<PingResult, IpcError> {
+        Ok(PingResult {
+            ok: true,
+            service: "speak".into(),
+            version: "0.1.0".into(),
+            pid: std::process::id(),
+        })
+    }
+
+    fn health(&self, _peer: &PeerCredentials) -> Result<HealthResult, IpcError> {
+        Ok(HealthResult {
+            status: HealthStatus::Ok,
+            service: "speak".into(),
+            version: "0.1.0".into(),
+            uptime_secs: 5,
+            details: json!({}),
+        })
+    }
+
+    fn describe(&self, _peer: &PeerCredentials) -> Result<ServiceDescribeResult, IpcError> {
+        Ok(ServiceDescribeResult {
+            service: "speak".into(),
+            version: "0.1.0".into(),
+            protocol_version: SERVICE_RPC_VERSION,
+            tools: vec![ServiceToolDef {
+                name: "recent_transcript".into(),
+                description: "Read recent transcript".into(),
+                input_schema: json!({ "type": "object" }),
+                read_only: true,
+                destructive: false,
+            }],
+        })
+    }
+
+    fn call_tool(
+        &self,
+        _peer: &PeerCredentials,
+        _params: ToolCallParams,
+    ) -> Result<ToolCallResult, IpcError> {
+        Ok(ToolCallResult {
+            content: vec![ToolContent::text("transcript")],
+            is_error: false,
+        })
+    }
+}
+
+fn run_mcp_session(gw: &McpGateway, requests: &[Value]) -> Result<Vec<Value>, Box<dyn Error>> {
+    let mut input = Vec::new();
+    for req in requests {
+        let mut line = serde_json::to_vec(req)?;
+        line.push(b'\n');
+        input.extend_from_slice(&line);
+    }
+    let mut output = Vec::new();
+    // Use an in-memory cursor + sink wrapped in a shared buffer via pipe or custom writer.
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let mut g = self
+                .0
+                .lock()
+                .map_err(|_| std::io::Error::other("poisoned"))?;
+            g.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    gw.serve(
+        BufReader::new(Cursor::new(input)),
+        SharedBuf(std::sync::Arc::clone(&shared)),
+    )
+    .map_err(|e| format!("gateway error: {e}"))?;
+
+    let guard = shared.lock().map_err(|_| "buffer lock poisoned")?;
+    output.extend_from_slice(&guard);
+
+    let mut responses = Vec::new();
+    for line in BufReader::new(Cursor::new(output)).lines() {
+        let l = line?;
+        if !l.trim().is_empty() {
+            responses.push(serde_json::from_str(&l)?);
+        }
+    }
+    Ok(responses)
+}
+
+#[test]
+fn mcp_initialize_policy_filtering_hard_denials_and_mock_unix_routing() -> Result<(), Box<dyn Error>>
+{
+    let env = ShortEnv::new("mcp")?;
+    let audit_log = env.runtime_dir.join("audit.jsonl");
+
+    // Start mock `hardware` and `speak` AF_UNIX servers (each handles a few connections).
+    let hw_dir = env.runtime_dir.join("hardware");
+    let speak_dir = env.runtime_dir.join("speak");
+    ensure_secure_dir(&hw_dir)?;
+    ensure_secure_dir(&speak_dir)?;
+    let hw_sock = hw_dir.join("broker.sock");
+    let speak_sock = speak_dir.join("control.sock");
+
+    let hw_listener = UnixIpcListener::bind(&hw_sock)?;
+    let speak_listener = UnixIpcListener::bind(&speak_sock)?;
+
+    // Register hardware explicitly via 0600 services/hardware.json too.
+    let services_dir = env.config_dir.join("services");
+    ensure_secure_dir(&services_dir)?;
+    let desc_json = serde_json::to_vec(&json!({
+        "service": "hardware",
+        "socket_path": hw_sock.to_string_lossy(),
+        "description": "Mock hardware broker"
+    }))?;
+    write_atomic_secure(&services_dir.join("hardware.json"), &desc_json)?;
+
+    let hw_handle = thread::spawn(move || {
+        // Expect 3 connections (tools/list describe, tools/call describe, tools/call exec).
+        for _ in 0..3 {
+            if let Ok((stream, peer)) = hw_listener.accept_verified() {
+                let _ = serve_rpc_connection(stream, &peer, &MockHwService);
+            }
+        }
+    });
+    let _speak_listener_keep = speak_listener;
+
+    // Write valid 0600 mcp-policy.toml: config=read-only, hardware=allow, speak omitted (MUST default off!).
+    let policy_toml = format!(
+        r#"
+schema_version = 1
+default_action = "off"
+
+[services.config]
+mode = "read-only"
+
+[services.hardware]
+mode = "allow"
+
+[audit]
+enabled = true
+log_path = "{}"
+redact_arguments = true
+"#,
+        audit_log.display()
+    );
+    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    write_atomic_secure(&policy_path, policy_toml.as_bytes())?;
+
+    let gw = McpGateway::new(McpOptions {
+        config_dir: env.config_dir.clone(),
+        runtime_dir: env.runtime_dir.clone(),
+        services_filter: Vec::new(),
+        profile: None,
+        watch_kqueue: false,
+    });
+
+    let responses = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "owo_hardware_set_avatar", "arguments": {"mood": "working"}}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "owo_hardware_system_factory_wipe", "arguments": {}}}),
+        ],
+    )?;
+
+    // 4 replies (notifications/initialized produces no reply).
+    assert_eq!(responses.len(), 4);
+
+    // 1. initialize check: listChanged: true
+    assert_eq!(
+        responses[0]["result"]["capabilities"]["tools"]["listChanged"],
+        json!(true)
+    );
+    assert_eq!(
+        responses[0]["result"]["serverInfo"]["name"],
+        json!("owo-mcp")
+    );
+
+    // 2. tools/list check
+    let tools = responses[1]["result"]["tools"]
+        .as_array()
+        .ok_or("tools/list did not return array")?;
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"owo_config_get"));
+    assert!(names.contains(&"owo_config_validate"));
+    assert!(names.contains(&"owo_hardware_set_avatar"));
+    // Zero write tools in owo_config_*
+    assert!(!names.iter().any(|n| n.starts_with("owo_config_")
+        && (n.contains("set") || n.contains("write") || n.contains("delete"))));
+    // Speak defaults strictly off (zero owo_speak_* tools even though socket exists!)
+    assert!(!names.iter().any(|n| n.starts_with("owo_speak_")));
+    // Hard-denied hardware tools stripped!
+    assert!(!names.contains(&"owo_hardware_system_factory_wipe"));
+    assert!(!names.contains(&"owo_hardware_espflash"));
+
+    // 3. tools/call routed over verified 0600 AF_UNIX socket
+    assert_eq!(responses[2]["result"]["isError"], json!(false));
+    assert_eq!(
+        responses[2]["result"]["content"][0]["text"],
+        json!("avatar_set:working")
+    );
+
+    // 4. Hard-denied tool call rejected with JSON-RPC error
+    assert!(responses[3]["error"].is_object());
+
+    // Verify redacted audit log written with 0600 permissions & no raw argument values leaked.
+    let audit_body = fs::read_to_string(&audit_log)?;
+    assert!(audit_body.contains("owo_hardware_set_avatar"));
+    assert!(!audit_body.contains("working")); // redact_arguments = true!
+    let audit_mode = fs::symlink_metadata(&audit_log)?.permissions().mode() & 0o777;
+    assert_eq!(audit_mode, 0o600);
+
+    let _ = hw_handle.join();
+    Ok(())
+}
+
+#[test]
+fn mcp_tampered_0644_policy_fails_closed_and_service_filter_intersects()
+-> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("tam")?;
+    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let policy_toml = r#"
+schema_version = 1
+default_action = "off"
+
+[services.config]
+mode = "read-only"
+
+[services.harness]
+mode = "read-only"
+
+[audit]
+enabled = false
+"#;
+    write_atomic_secure(&policy_path, policy_toml.as_bytes())?;
+
+    // --service config narrows tool set strictly to config (harness excluded, speak still off).
+    let gw_narrow = McpGateway::new(McpOptions {
+        config_dir: env.config_dir.clone(),
+        runtime_dir: env.runtime_dir.clone(),
+        services_filter: vec!["config".into(), "speak".into()],
+        profile: None,
+        watch_kqueue: false,
+    });
+    let res1 = run_mcp_session(
+        &gw_narrow,
+        &[json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})],
+    )?;
+    let names1: Vec<&str> = res1[0]["result"]["tools"]
+        .as_array()
+        .ok_or("expected tools array")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names1.contains(&"owo_config_get"));
+    assert!(!names1.iter().any(|n| n.starts_with("owo_harness_")));
+    assert!(!names1.iter().any(|n| n.starts_with("owo_speak_")));
+
+    // Tamper mcp-policy.toml mode to 0644 -> MUST immediately fail closed to empty tool list!
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o644))?;
+    let res2 = run_mcp_session(
+        &gw_narrow,
+        &[
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "owo_config_get", "arguments": {"key": "theme.preset"}}}),
+        ],
+    )?;
+    let names2 = res2[0]["result"]["tools"]
+        .as_array()
+        .ok_or("expected tools array")?;
+    assert!(
+        names2.is_empty(),
+        "tampered 0644 policy must fail closed to off"
+    );
+    assert!(res2[1]["error"].is_object());
+
+    Ok(())
+}
+
+#[test]
+fn mcp_print_covers_all_six_harnesses_readonly() -> Result<(), Box<dyn Error>> {
+    for agent in ALL_AGENTS {
+        let out = render_mcp_print(agent, &["config".into()], Some("coding"))
+            .map_err(|e| format!("print failed for {agent}: {e}"))?;
+        assert!(out.contains("owo"));
+        assert!(out.contains("coding"));
+    }
+
+    let all_out =
+        render_mcp_print("all", &[], None).map_err(|e| format!("print all failed: {e}"))?;
+    for expected in [
+        "Claude Code",
+        "Codex CLI",
+        "Antigravity",
+        "OpenCode",
+        "Goose",
+        "Cursor",
+    ] {
+        assert!(
+            all_out.contains(expected),
+            "missing harness snippet for {expected}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn status_doctor_and_config_cli_commands_work_end_to_end() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("cli")?;
+
+    // Config set/get/validate/export-env
+    run_config_command(
+        &env.config_dir,
+        &["set".into(), "theme.preset".into(), "midnight".into()],
+    )?;
+    let got = run_config_command(&env.config_dir, &["get".into(), "theme.preset".into()])?;
+    assert_eq!(got.trim(), "midnight");
+
+    let val_out = run_config_command(&env.config_dir, &["validate".into()])?;
+    assert!(val_out.contains("OK:"));
+
+    let env_out = run_config_command(
+        &env.config_dir,
+        &["export-env".into(), "--format".into(), "sh".into()],
+    )?;
+    assert!(env_out.contains("export OWO_THEME_PRESET='midnight'"));
+
+    // Create a mock OwO Control.app bundle with Info.plist OwOComponent dict.
+    let contents = env.apps_dir.join("OwO Control.app").join("Contents");
+    fs::create_dir_all(&contents)?;
+    let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>dev.constdecimalserrno.owo-control</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>OwOComponent</key>
+  <dict>
+    <key>product_id</key>
+    <string>control</string>
+    <key>schema_version</key>
+    <integer>1</integer>
+  </dict>
+</dict>
+</plist>
+"#;
+    fs::write(contents.join("Info.plist"), plist)?;
+
+    // Start a live mock speak socket for status probe check.
+    let speak_dir = env.runtime_dir.join("speak");
+    ensure_secure_dir(&speak_dir)?;
+    let speak_sock = speak_dir.join("control.sock");
+    let listener = UnixIpcListener::bind(&speak_sock)?;
+    let srv = thread::spawn(move || {
+        if let Ok((stream, peer)) = listener.accept_verified() {
+            let _ = serve_rpc_connection(stream, &peer, &MockSpeakService);
+        }
+    });
+
+    let status = build_status_report(
+        &env.config_dir,
+        &env.runtime_dir,
+        std::slice::from_ref(&env.apps_dir),
+    )
+    .map_err(|e| format!("status failed: {e}"))?;
+    let status_txt = render_status_text(&status);
+    assert!(status_txt.contains("OwO Control.app"));
+    assert!(status_txt.contains("product=control"));
+    assert!(
+        status
+            .discovery
+            .sockets
+            .iter()
+            .any(|s| s.service == "speak" && s.reachable)
+    );
+
+    let _ = srv.join();
+
+    // Doctor reports fail-closed cleanly when mcp-policy.toml is absent.
+    let doctor = run_doctor(&env.config_dir, &env.runtime_dir);
+    assert!(!doctor.policy_valid);
+    let doctor_txt = render_doctor_text(&doctor);
+    assert!(doctor_txt.contains("fail-closed"));
+    assert!(doctor_txt.contains("ADR-0004"));
+
+    // Add valid 0600 mcp-policy.toml -> doctor turns healthy.
+    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    write_atomic_secure(
+        &policy_path,
+        b"schema_version = 1\ndefault_action = \"off\"\n[services.config]\nmode = \"read-only\"\n",
+    )?;
+    let doctor_ok = run_doctor(&env.config_dir, &env.runtime_dir);
+    assert!(doctor_ok.healthy);
+    assert!(doctor_ok.policy_valid);
+
+    Ok(())
+}
+
+#[test]
+fn mcp_kqueue_emits_tools_list_changed_notification() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("kq")?;
+    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    write_atomic_secure(
+        &policy_path,
+        b"schema_version = 1\ndefault_action = \"off\"\n[audit]\nenabled = false\n",
+    )?;
+
+    // Use a real OS pipe so the gateway blocks on stdin while we mutate mcp-policy.toml.
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element array for `pipe()`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err("pipe() failed".into());
+    }
+    use std::os::fd::FromRawFd;
+    // SAFETY: both descriptors are freshly created by `pipe()`.
+    let read_file = unsafe { fs::File::from_raw_fd(fds[0]) };
+    let mut write_file = unsafe { fs::File::from_raw_fd(fds[1]) };
+
+    let out_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    struct CaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let mut g = self
+                .0
+                .lock()
+                .map_err(|_| std::io::Error::other("poisoned"))?;
+            g.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let gw = McpGateway::new(McpOptions {
+        config_dir: env.config_dir.clone(),
+        runtime_dir: env.runtime_dir.clone(),
+        services_filter: Vec::new(),
+        profile: None,
+        watch_kqueue: true,
+    });
+    let capture = std::sync::Arc::clone(&out_buf);
+    let gw_thread =
+        thread::spawn(move || gw.serve(BufReader::new(read_file), CaptureWriter(capture)));
+
+    // Give kqueue watcher a moment to register, then update mcp-policy.toml atomically.
+    thread::sleep(Duration::from_millis(50));
+    write_atomic_secure(
+        &policy_path,
+        b"schema_version = 1\ndefault_action = \"off\"\n[services.config]\nmode = \"read-only\"\n[audit]\nenabled = false\n",
+    )?;
+
+    // Wait up to 2s for notification to appear.
+    let mut saw_note = false;
+    for _ in 0..200 {
+        let txt = {
+            let g = out_buf.lock().map_err(|_| "lock poisoned")?;
+            String::from_utf8_lossy(&g).into_owned()
+        };
+        if txt.contains("notifications/tools/list_changed") {
+            saw_note = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Close write end to cleanly terminate gateway loop.
+    let _ = write_file.flush();
+    drop(write_file);
+    let _ = gw_thread.join();
+
+    assert!(
+        saw_note,
+        "expected kqueue-driven notifications/tools/list_changed"
+    );
+    Ok(())
+}

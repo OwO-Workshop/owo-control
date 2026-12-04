@@ -1,0 +1,336 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v1/mux.schema.json",
+  "title": "OwO Mux Overlay Configuration (mux.toml)",
+  "description": "Optional per-product configuration at ~/.config/owo/mux.toml (mode 0600) governing the OwO Mux Agent Cockpit, remote SSH hosts, sticky session folders, tickets, opt-in sibling feeds, and opt-in terminal bridge.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version"],
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "Configuration schema version. Must be 1."
+    },
+    "local": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "default_shell": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "default": "/bin/zsh",
+          "description": "Default local login shell executable."
+        },
+        "default_agent": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "default": "claude",
+          "description": "Default agent profile ID from owo.toml [agents.*]."
+        },
+        "default_cwd": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "Default working directory for new local sessions."
+        },
+        "scrollback_lines": {
+          "type": "integer",
+          "minimum": 500,
+          "maximum": 200000,
+          "default": 10000,
+          "description": "Per-pane terminal scrollback history cap."
+        },
+        "sticky_sessions": {
+          "type": "boolean",
+          "default": true,
+          "description": "Persist session layout, folders, titles, cwds, and restart recipes across OwO Mux restarts."
+        },
+        "restore_on_launch": {
+          "type": "boolean",
+          "default": true,
+          "description": "Restore sticky sessions and collapsed folder state on launch."
+        },
+        "auto_respawn_local_pty": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically respawn persisted local sessions on launch instead of restoring in stopped/one-click-restart state."
+        },
+        "folders": {
+          "type": "array",
+          "maxItems": 64,
+          "description": "Declarative collapsible sidebar session folders persisted with sticky sessions.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "name"],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,47}$"
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "collapsed": {
+                "type": "boolean",
+                "default": false
+              },
+              "color_token": {
+                "type": "string",
+                "enum": ["brass", "starlight", "idle", "thinking", "working", "happy", "alert", "sleeping"],
+                "default": "brass"
+              }
+            }
+          }
+        }
+      }
+    },
+    "hosts": {
+      "type": "object",
+      "description": "Remote SSH hosts managed over OpenSSH ControlMaster and tmux -CC.",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hostname"],
+          "properties": {
+            "hostname": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$",
+              "description": "Validated SSH host alias or IP/DNS target (no leading '-', whitespace, or control chars)."
+            },
+            "user": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._-]{1,64}$"
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535,
+              "default": 22
+            },
+            "identity_file": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "control_persist_secs": {
+              "type": "integer",
+              "minimum": 30,
+              "maximum": 86400,
+              "default": 600
+            },
+            "tmux_binary": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "default": "tmux"
+            },
+            "macos_aqua_bootstrap": {
+              "type": "boolean",
+              "default": false,
+              "description": "Use macos-aqua-tmux-bootstrap.sh LaunchAgent for Keychain OAuth on remote macOS hosts."
+            },
+            "default_cwd": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          }
+        }
+      }
+    },
+    "ui": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "icon_pack": {
+          "type": "string",
+          "enum": ["owo_standard", "agent"],
+          "default": "owo_standard"
+        },
+        "default_buddy_species": {
+          "type": "string",
+          "enum": ["pincer", "owo_bot", "neko", "clack", "pip", "hex", "spark", "wisp"],
+          "default": "pincer"
+        },
+        "sidebar_width_px": {
+          "type": "integer",
+          "minimum": 180,
+          "maximum": 480,
+          "default": 260
+        },
+        "right_drawer_width_px": {
+          "type": "integer",
+          "minimum": 240,
+          "maximum": 640,
+          "default": 340
+        },
+        "show_right_drawer": {
+          "type": "boolean",
+          "default": true
+        },
+        "hide_uninstalled_addons": {
+          "type": "boolean",
+          "default": false,
+          "description": "Hide uninstalled sibling add-on entries inside the quiet '+' Add-ons popover."
+        },
+        "enable_context_menu": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable right-click context menu on sidebar sessions and folders (restart, rename, move folder, duplicate, close)."
+        },
+        "fps_cap": {
+          "type": "integer",
+          "enum": [60, 120],
+          "default": 120
+        },
+        "show_usage_pill": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "tickets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["gh"],
+          "default": "gh"
+        },
+        "refresh_interval_secs": {
+          "type": "integer",
+          "minimum": 15,
+          "maximum": 3600,
+          "default": 120
+        },
+        "worktree_root_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "default": "../{repo}-wt/issue-{number}"
+        },
+        "branch_prefix": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9/_-]{0,31}$",
+          "default": "owo/"
+        },
+        "run_repo_setup_hook": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run per-repo .owo-mux/setup.sh after creating a worktree when explicitly trusted."
+        }
+      }
+    },
+    "repos": {
+      "type": "object",
+      "description": "Per-repository workspace metadata keyed by short slug or owner/repo.",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[A-Za-z0-9._/-]{1,128}$": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path"],
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "default_agent": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+            },
+            "folder": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,47}$"
+            },
+            "branch_prefix": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9/_-]{0,31}$"
+            },
+            "setup_hook": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        }
+      }
+    },
+    "bridges": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Opt-in read-only sibling integrations.",
+      "properties": {
+        "harness_usage_pill": {
+          "type": "boolean",
+          "default": false,
+          "description": "Passively read $OWO_HOME/cache/usage.txt on QOS_CLASS_UTILITY."
+        },
+        "speak_transcripts_tab": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable opt-in read-only OwO Speak Transcripts tab over getpeereid()-authenticated AF_UNIX IPC."
+        },
+        "speak_socket_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "default": "~/Library/Application Support/owo/speak/control.sock"
+        },
+        "usage_tsv_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "default": "${OWO_HOME}/cache/usage.txt"
+        }
+      }
+    },
+    "terminal_bridge": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Opt-in OwO Terminal desk status bridge (disabled by default; zero threads or IOKit calls when off).",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "broker_socket_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "default": "~/Library/Application Support/owo/hardware/broker.sock"
+        },
+        "sync_avatar": {
+          "type": "boolean",
+          "default": true
+        },
+        "sync_rgb": {
+          "type": "boolean",
+          "default": true
+        },
+        "sync_foley": {
+          "type": "boolean",
+          "default": false
+        },
+        "idle_sleep_secs": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 86400,
+          "default": 900
+        }
+      }
+    }
+  }
+}

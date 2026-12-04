@@ -1,0 +1,405 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use owo_config::{
+    expand_config_path, open_secure_read, read_secure_string, resolve_owo_home_env,
+    validate_no_traversal,
+};
+use owo_ipc::{HealthResult, PingResult, RpcClient, verify_socket_file};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Timeout for local `AF_UNIX` liveness/health probes.
+pub const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Metadata extracted from a macOS `.app` bundle's `Contents/Info.plist` `OwOComponent` dict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredApp {
+    pub name: String,
+    pub path: PathBuf,
+    pub bundle_id: Option<String>,
+    pub version: Option<String>,
+    pub product_id: Option<String>,
+    pub schema_version: Option<u64>,
+    pub socket_path: Option<PathBuf>,
+    pub capabilities: Vec<String>,
+    pub code_signed: bool,
+}
+
+/// Optional service descriptor file stored at `~/.config/owo/services/<name>.json` (`0600`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceDescriptor {
+    pub service: String,
+    pub socket_path: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Live probe result for a local `0600` `AF_UNIX` service socket.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SocketProbe {
+    pub service: String,
+    pub socket_path: PathBuf,
+    pub source: String,
+    pub exists: bool,
+    pub permissions_ok: bool,
+    pub reachable: bool,
+    pub peer_uid: Option<u32>,
+    pub peer_pid: Option<i32>,
+    pub ping: Option<PingResult>,
+    pub health: Option<HealthResult>,
+    pub error: Option<String>,
+}
+
+/// Full OS-native discovery snapshot (zero `installed.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiscoverySnapshot {
+    pub owo_home: Option<PathBuf>,
+    pub owo_home_exists: bool,
+    pub apps: Vec<DiscoveredApp>,
+    pub sockets: Vec<SocketProbe>,
+}
+
+/// Returns default macOS application search directories (`/Applications`, `~/Applications`).
+#[must_use]
+pub fn default_app_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![PathBuf::from("/Applications")];
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        dirs.push(PathBuf::from(home).join("Applications"));
+    }
+    dirs
+}
+
+/// Discovers installed `OwO *.app` bundles in `search_dirs` by inspecting `Contents/Info.plist`
+/// (`OwOComponent` dict) and verifying signatures read-only via `codesign --verify`.
+#[must_use]
+pub fn discover_app_bundles(search_dirs: &[PathBuf]) -> Vec<DiscoveredApp> {
+    let mut found = Vec::new();
+    for dir in search_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name_os) = path.file_name() else {
+                continue;
+            };
+            let name = name_os.to_string_lossy();
+            if !(name.starts_with("OwO ") && name.ends_with(".app")) {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && (meta.file_type().is_symlink() || !meta.is_dir())
+            {
+                continue;
+            }
+            if let Some(app) = inspect_app_bundle(&path) {
+                found.push(app);
+            }
+        }
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found
+}
+
+/// Reads an `.app` bundle's `Contents/Info.plist` safely via `plutil -convert json -o -`.
+#[must_use]
+pub fn inspect_app_bundle(app_path: &Path) -> Option<DiscoveredApp> {
+    let plist_path = app_path.join("Contents").join("Info.plist");
+    if !plist_path.is_file() {
+        return None;
+    }
+
+    let name = app_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let plist_json = read_plist_as_json(&plist_path);
+    let bundle_id = plist_json
+        .as_ref()
+        .and_then(|v| v.get("CFBundleIdentifier"))
+        .and_then(Value::as_str)
+        .map(String::from);
+    let version = plist_json
+        .as_ref()
+        .and_then(|v| v.get("CFBundleShortVersionString"))
+        .and_then(Value::as_str)
+        .map(String::from);
+
+    let component = plist_json.as_ref().and_then(|v| v.get("OwOComponent"));
+    let product_id = component
+        .and_then(|c| c.get("product_id").or_else(|| c.get("ProductId")))
+        .and_then(Value::as_str)
+        .map(String::from);
+    let schema_version = component
+        .and_then(|c| c.get("schema_version").or_else(|| c.get("SchemaVersion")))
+        .and_then(Value::as_u64);
+    let socket_path = component
+        .and_then(|c| c.get("socket_path").or_else(|| c.get("SocketPath")))
+        .and_then(Value::as_str)
+        .and_then(|raw| expand_config_path(raw).ok());
+    let capabilities = component
+        .and_then(|c| c.get("capabilities").or_else(|| c.get("Capabilities")))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let code_signed = verify_app_signature(app_path);
+
+    Some(DiscoveredApp {
+        name,
+        path: app_path.to_path_buf(),
+        bundle_id,
+        version,
+        product_id,
+        schema_version,
+        socket_path,
+        capabilities,
+        code_signed,
+    })
+}
+
+fn read_plist_as_json(plist_path: &Path) -> Option<Value> {
+    let output = Command::new("/usr/bin/plutil")
+        .arg("-convert")
+        .arg("json")
+        .arg("-o")
+        .arg("-")
+        .arg("--")
+        .arg(plist_path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+fn verify_app_signature(app_path: &Path) -> bool {
+    Command::new("/usr/bin/codesign")
+        .arg("--verify")
+        .arg("--deep")
+        .arg("--strict")
+        .arg("--")
+        .arg(app_path)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Loads validated `0600` non-symlink service descriptor JSON files from `<config_dir>/services/*.json`.
+#[must_use]
+pub fn load_service_descriptors(config_dir: &Path) -> Vec<(String, PathBuf)> {
+    let services_dir = config_dir.join("services");
+    let Ok(meta) = fs::symlink_metadata(&services_dir) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Vec::new();
+    }
+    if owo_config::verify_dir_permissions(&services_dir).is_err() {
+        return Vec::new();
+    }
+
+    let Ok(entries) = fs::read_dir(&services_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if open_secure_read(&path).is_err() {
+            continue;
+        }
+        let Ok((raw, _fp)) = read_secure_string(&path) else {
+            continue;
+        };
+        let Ok(desc) = serde_json::from_str::<ServiceDescriptor>(&raw) else {
+            continue;
+        };
+        if !is_valid_service_name(&desc.service) {
+            continue;
+        }
+        if let Ok(expanded) = expand_config_path(&desc.socket_path)
+            && validate_no_traversal(&expanded).is_ok()
+        {
+            out.push((desc.service, expanded));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Validates a canonical OwO service identifier (`^[a-z0-9][a-z0-9_-]{0,31}$`).
+#[must_use]
+pub fn is_valid_service_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Collects candidate service sockets from canonical Zone 2 paths, `services/*.json` descriptors,
+/// and discovered signed `OwOComponent` app bundles.
+#[must_use]
+pub fn collect_service_sockets(
+    config_dir: &Path,
+    runtime_dir: &Path,
+    apps: &[DiscoveredApp],
+) -> BTreeMap<String, (PathBuf, String)> {
+    let mut map: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
+
+    // Canonical Zone 2 socket locations.
+    map.insert(
+        "mux".into(),
+        (
+            runtime_dir.join("mux").join("control.sock"),
+            "canonical".into(),
+        ),
+    );
+    map.insert(
+        "speak".into(),
+        (
+            runtime_dir.join("speak").join("control.sock"),
+            "canonical".into(),
+        ),
+    );
+    map.insert(
+        "hardware".into(),
+        (
+            runtime_dir.join("hardware").join("broker.sock"),
+            "canonical".into(),
+        ),
+    );
+
+    // Signed app bundle `OwOComponent` socket declarations.
+    for app in apps {
+        if let (Some(pid), Some(sock)) = (&app.product_id, &app.socket_path)
+            && is_valid_service_name(pid)
+        {
+            map.insert(pid.clone(), (sock.clone(), format!("app:{}", app.name)));
+        }
+    }
+
+    // Explicit `0600` service descriptors under `<config_dir>/services/*.json` override defaults.
+    for (svc, sock) in load_service_descriptors(config_dir) {
+        map.insert(svc, (sock, "service-descriptor".into()));
+    }
+
+    map
+}
+
+/// Performs a live `lstat` + `getpeereid()` + `ping`/`health` probe on one `0600` socket.
+#[must_use]
+pub fn probe_socket(service: &str, socket_path: &Path, source: &str) -> SocketProbe {
+    let exists = fs::symlink_metadata(socket_path).is_ok();
+    if !exists {
+        return SocketProbe {
+            service: service.to_string(),
+            socket_path: socket_path.to_path_buf(),
+            source: source.to_string(),
+            exists: false,
+            permissions_ok: false,
+            reachable: false,
+            peer_uid: None,
+            peer_pid: None,
+            ping: None,
+            health: None,
+            error: None,
+        };
+    }
+
+    if let Err(err) = verify_socket_file(socket_path) {
+        return SocketProbe {
+            service: service.to_string(),
+            socket_path: socket_path.to_path_buf(),
+            source: source.to_string(),
+            exists: true,
+            permissions_ok: false,
+            reachable: false,
+            peer_uid: None,
+            peer_pid: None,
+            ping: None,
+            health: None,
+            error: Some(err.to_string()),
+        };
+    }
+
+    match RpcClient::connect(socket_path, SOCKET_PROBE_TIMEOUT) {
+        Ok(mut client) => {
+            let peer_uid = Some(client.peer().uid);
+            let peer_pid = client.peer().pid;
+            let ping = client.ping().ok();
+            let health = client.health().ok();
+            let reachable = ping.as_ref().is_some_and(|p| p.ok) || health.is_some();
+            SocketProbe {
+                service: service.to_string(),
+                socket_path: socket_path.to_path_buf(),
+                source: source.to_string(),
+                exists: true,
+                permissions_ok: true,
+                reachable,
+                peer_uid,
+                peer_pid,
+                ping,
+                health,
+                error: None,
+            }
+        }
+        Err(err) => SocketProbe {
+            service: service.to_string(),
+            socket_path: socket_path.to_path_buf(),
+            source: source.to_string(),
+            exists: true,
+            permissions_ok: true,
+            reachable: false,
+            peer_uid: None,
+            peer_pid: None,
+            ping: None,
+            health: None,
+            error: Some(err.to_string()),
+        },
+    }
+}
+
+/// Runs full OS-native discovery across apps, `$OWO_HOME`, and live `0600` sockets.
+#[must_use]
+pub fn discover_system(
+    config_dir: &Path,
+    runtime_dir: &Path,
+    app_search_dirs: &[PathBuf],
+) -> DiscoverySnapshot {
+    let owo_home = resolve_owo_home_env();
+    let owo_home_exists = owo_home.as_ref().is_some_and(|p| p.is_dir());
+    let apps = discover_app_bundles(app_search_dirs);
+    let socket_map = collect_service_sockets(config_dir, runtime_dir, &apps);
+    let sockets = socket_map
+        .into_iter()
+        .map(|(svc, (path, source))| probe_socket(&svc, &path, &source))
+        .collect();
+
+    DiscoverySnapshot {
+        owo_home,
+        owo_home_exists,
+        apps,
+        sockets,
+    }
+}

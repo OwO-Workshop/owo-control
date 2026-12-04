@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/owo-config",
+    "crates/owo-ipc",
+    "crates/owo-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/OwO-Workshop/owo-control"
+homepage = "https://github.com/OwO-Workshop/owo-control"
+authors = ["constdecimalserrno"]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[workspace.dependencies]
+blake3 = "1.8"
+libc = "0.2"
+regex-lite = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+toml_edit = { version = "0.22", features = ["serde"] }
+owo-config = { version = "0.1.0", path = "crates/owo-config" }
+owo-ipc = { version = "0.1.0", path = "crates/owo-ipc" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

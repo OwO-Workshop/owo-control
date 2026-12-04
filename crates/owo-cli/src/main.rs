@@ -1,0 +1,170 @@
+use std::io::{self, BufReader};
+use std::process::ExitCode;
+
+use owo_cli::config_cmd::run_config_command;
+use owo_cli::discovery::default_app_search_dirs;
+use owo_cli::mcp::{McpGateway, McpOptions};
+use owo_cli::mcp_doctor::{render_doctor_text, run_doctor};
+use owo_cli::mcp_print::render_mcp_print;
+use owo_cli::status::{build_status_report, render_status_text};
+use owo_config::{default_app_support_dir, default_config_dir};
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("owo: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn usage() -> &'static str {
+    "owo — Unified local-only control CLI & modular MCP gateway for The OwO Line\n\n\
+Usage:\n\
+  owo status [--json]\n\
+  owo config <get|set|profile|validate|export-env> [args...]\n\
+  owo mcp [--service <svc>...] [--profile <name>]\n\
+  owo mcp print [--agent <claude|codex|agy|opencode|goose|cursor|all>] [--service <svc>...] [--profile <name>]\n\
+  owo mcp doctor [--json]\n\
+  owo --version | --help\n"
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(cmd) = args.first().map(String::as_str) else {
+        print!("{}", usage());
+        return Ok(());
+    };
+    let rest = &args[1..];
+
+    match cmd {
+        "-h" | "--help" | "help" => {
+            print!("{}", usage());
+            Ok(())
+        }
+        "-V" | "--version" => {
+            println!("owo {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "status" => {
+            let as_json = rest.iter().any(|a| a == "--json");
+            let config_dir = default_config_dir().map_err(|e| e.to_string())?;
+            let runtime_dir = default_app_support_dir().map_err(|e| e.to_string())?;
+            let report =
+                build_status_report(&config_dir, &runtime_dir, &default_app_search_dirs())?;
+            if as_json {
+                let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                print!("{}", render_status_text(&report));
+            }
+            Ok(())
+        }
+        "config" => {
+            let config_dir = default_config_dir().map_err(|e| e.to_string())?;
+            let out = run_config_command(&config_dir, rest)?;
+            print!("{out}");
+            Ok(())
+        }
+        "mcp" => run_mcp_subcommand(rest),
+        other => Err(format!("unknown command '{other}'\n\n{}", usage())),
+    }
+}
+
+fn run_mcp_subcommand(args: &[String]) -> Result<(), String> {
+    if let Some(first) = args.first().map(String::as_str) {
+        match first {
+            "print" => return run_mcp_print(&args[1..]),
+            "doctor" => return run_mcp_doctor(&args[1..]),
+            "-h" | "--help" | "help" => {
+                print!("{}", usage());
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
+    let mut services = Vec::new();
+    let mut profile: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--service" => {
+                i += 1;
+                let val = args.get(i).ok_or("--service requires a service name")?;
+                for part in val.split(',').filter(|s| !s.is_empty()) {
+                    services.push(part.to_string());
+                }
+            }
+            "--profile" => {
+                i += 1;
+                profile = Some(args.get(i).ok_or("--profile requires a name")?.clone());
+            }
+            other => return Err(format!("unknown mcp flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    let config_dir = default_config_dir().map_err(|e| e.to_string())?;
+    let runtime_dir = default_app_support_dir().map_err(|e| e.to_string())?;
+    let gateway = McpGateway::new(McpOptions {
+        config_dir,
+        runtime_dir,
+        services_filter: services,
+        profile,
+        watch_kqueue: true,
+    });
+
+    let stdin = BufReader::new(io::stdin());
+    let stdout = io::stdout();
+    gateway.serve(stdin, stdout)
+}
+
+fn run_mcp_print(args: &[String]) -> Result<(), String> {
+    let mut agent = "all".to_string();
+    let mut services = Vec::new();
+    let mut profile: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--agent" => {
+                i += 1;
+                agent = args.get(i).ok_or("--agent requires a name")?.clone();
+            }
+            "--service" => {
+                i += 1;
+                let val = args.get(i).ok_or("--service requires a service name")?;
+                for part in val.split(',').filter(|s| !s.is_empty()) {
+                    services.push(part.to_string());
+                }
+            }
+            "--profile" => {
+                i += 1;
+                profile = Some(args.get(i).ok_or("--profile requires a name")?.clone());
+            }
+            other => return Err(format!("unknown mcp print flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    let text = render_mcp_print(&agent, &services, profile.as_deref())?;
+    print!("{text}");
+    Ok(())
+}
+
+fn run_mcp_doctor(args: &[String]) -> Result<(), String> {
+    let as_json = args.iter().any(|a| a == "--json");
+    let config_dir = default_config_dir().map_err(|e| e.to_string())?;
+    let runtime_dir = default_app_support_dir().map_err(|e| e.to_string())?;
+    let report = run_doctor(&config_dir, &runtime_dir);
+    if as_json {
+        let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        println!("{text}");
+    } else {
+        print!("{}", render_doctor_text(&report));
+    }
+    Ok(())
+}

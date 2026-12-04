@@ -1,0 +1,24 @@
+[package]
+name = "owo-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Unified zero-network Apple Silicon CLI and standalone MCP gateway for The OwO Line"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "owo"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true
+owo-config.workspace = true
+owo-ipc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

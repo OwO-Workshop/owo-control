@@ -1,0 +1,259 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use owo_config::{
+    ConfigFile, ConfigStore, PolicyTier, resolve_owo_home_env, verify_dir_permissions,
+};
+use serde::Serialize;
+
+use crate::discovery::{SocketProbe, collect_service_sockets, probe_socket};
+
+/// Read-only status of a single known third-party agent config file (ADR-0004: never modified).
+#[derive(Debug, Serialize)]
+pub struct AgentConfigCheck {
+    pub agent: String,
+    pub path: PathBuf,
+    pub exists: bool,
+    pub mentions_owo: bool,
+}
+
+/// Complete read-only `owo mcp doctor` report.
+#[derive(Debug, Serialize)]
+pub struct DoctorReport {
+    pub healthy: bool,
+    pub config_dir: PathBuf,
+    pub config_dir_ok: bool,
+    pub policy_path: PathBuf,
+    pub policy_valid: bool,
+    pub policy_error: Option<String>,
+    pub service_tiers: Vec<(String, String)>,
+    pub owo_home: Option<PathBuf>,
+    pub owo_home_exists: bool,
+    pub sockets: Vec<SocketProbe>,
+    pub agent_configs: Vec<AgentConfigCheck>,
+    pub recommendations: Vec<String>,
+}
+
+/// Runs strictly read-only MCP security and policy checks (`ADR-0004` compliant).
+#[must_use]
+pub fn run_doctor(config_dir: &Path, runtime_dir: &Path) -> DoctorReport {
+    let mut recommendations = Vec::new();
+
+    let config_dir_ok = if config_dir.exists() {
+        match verify_dir_permissions(config_dir) {
+            Ok(()) => true,
+            Err(e) => {
+                recommendations.push(format!(
+                    "Fix config dir permissions (chmod 700 {}): {e}",
+                    config_dir.display()
+                ));
+                false
+            }
+        }
+    } else {
+        recommendations.push(format!(
+            "Create Zone 1 config dir with mode 0700: mkdir -m 700 -p {}",
+            config_dir.display()
+        ));
+        false
+    };
+
+    let policy_path = ConfigFile::McpPolicy.path_in(config_dir);
+    let store = ConfigStore::new(config_dir);
+    let (policy, policy_valid, diag) = store.load_mcp_policy_fail_closed();
+    let policy_error = diag.map(|d| d.message);
+    if !policy_valid {
+        recommendations.push(format!(
+            "Create a valid 0600 {} (mode 0600) to enable desired MCP services; failing closed to 'off' until valid.",
+            policy_path.display()
+        ));
+    }
+
+    let services = ["mux", "speak", "hardware", "config", "harness"];
+    let service_tiers: Vec<(String, String)> = services
+        .iter()
+        .map(|s| {
+            let tier = if policy_valid {
+                policy.effective_tier(s, None)
+            } else {
+                PolicyTier::Off
+            };
+            ((*s).to_string(), tier.as_str().to_string())
+        })
+        .collect();
+
+    let owo_home = resolve_owo_home_env();
+    let owo_home_exists = owo_home.as_ref().is_some_and(|p| p.is_dir());
+
+    let sock_map = collect_service_sockets(config_dir, runtime_dir, &[]);
+    let sockets: Vec<SocketProbe> = sock_map
+        .into_iter()
+        .map(|(svc, (path, src))| probe_socket(&svc, &path, &src))
+        .collect();
+    for s in &sockets {
+        if s.exists && !s.permissions_ok {
+            recommendations.push(format!(
+                "Socket {} has insecure permissions: {}",
+                s.socket_path.display(),
+                s.error.as_deref().unwrap_or("must be 0600 non-symlink")
+            ));
+        }
+    }
+
+    let agent_configs = inspect_agent_configs_readonly();
+    let healthy =
+        config_dir_ok && policy_valid && sockets.iter().all(|s| !s.exists || s.permissions_ok);
+
+    DoctorReport {
+        healthy,
+        config_dir: config_dir.to_path_buf(),
+        config_dir_ok,
+        policy_path,
+        policy_valid,
+        policy_error,
+        service_tiers,
+        owo_home,
+        owo_home_exists,
+        sockets,
+        agent_configs,
+        recommendations,
+    }
+}
+
+fn inspect_agent_configs_readonly() -> Vec<AgentConfigCheck> {
+    let Some(home) = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+    else {
+        return Vec::new();
+    };
+
+    let candidates: [(&str, PathBuf); 6] = [
+        ("claude", home.join(".claude.json")),
+        ("codex", home.join(".codex").join("config.toml")),
+        (
+            "agy",
+            home.join(".gemini")
+                .join("antigravity")
+                .join("mcp_config.json"),
+        ),
+        (
+            "opencode",
+            home.join(".config").join("opencode").join("opencode.json"),
+        ),
+        (
+            "goose",
+            home.join(".config").join("goose").join("config.yaml"),
+        ),
+        ("cursor", home.join(".cursor").join("mcp.json")),
+    ];
+
+    candidates
+        .into_iter()
+        .map(|(agent, path)| {
+            let exists = path.is_file();
+            let mentions_owo = if exists {
+                fs::read_to_string(&path)
+                    .map(|body| {
+                        body.contains("\"owo\"")
+                            || body.contains("mcp_servers.owo")
+                            || body.contains("owo mcp")
+                    })
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            AgentConfigCheck {
+                agent: agent.to_string(),
+                path,
+                exists,
+                mentions_owo,
+            }
+        })
+        .collect()
+}
+
+/// Formats `DoctorReport` for human reading.
+#[must_use]
+pub fn render_doctor_text(report: &DoctorReport) -> String {
+    let mut out = String::new();
+    out.push_str("OwO MCP Doctor (read-only; ADR-0004 compliant)\n");
+    out.push_str(&format!(
+        "  Overall      : {}\n",
+        if report.healthy {
+            "HEALTHY"
+        } else {
+            "ATTENTION REQUIRED (fail-closed)"
+        }
+    ));
+    out.push_str(&format!(
+        "  Config dir   : {} ({})\n",
+        report.config_dir.display(),
+        if report.config_dir_ok {
+            "0700 ok"
+        } else {
+            "check needed"
+        }
+    ));
+    out.push_str(&format!(
+        "  MCP policy   : {} ({})\n",
+        report.policy_path.display(),
+        if report.policy_valid {
+            "valid 0600"
+        } else {
+            "fail-closed -> off"
+        }
+    ));
+    if let Some(ref err) = report.policy_error {
+        out.push_str(&format!("    reason     : {err}\n"));
+    }
+
+    out.push_str("\nEffective Service Policy Tiers:\n");
+    for (svc, tier) in &report.service_tiers {
+        out.push_str(&format!("  - {:<10} : {tier}\n", svc));
+    }
+
+    out.push_str("\nLocal Sockets:\n");
+    for s in &report.sockets {
+        let state = if s.reachable {
+            "live"
+        } else if s.exists && !s.permissions_ok {
+            "INSECURE"
+        } else if s.exists {
+            "offline/stale"
+        } else {
+            "absent"
+        };
+        out.push_str(&format!(
+            "  - {:<10} : {:<14} {}\n",
+            s.service,
+            state,
+            s.socket_path.display()
+        ));
+    }
+
+    out.push_str("\nAgent Configs (read-only check; run `owo mcp print` for snippets):\n");
+    for a in &report.agent_configs {
+        let state = if !a.exists {
+            "not present"
+        } else if a.mentions_owo {
+            "present (owo referenced)"
+        } else {
+            "present (no owo entry)"
+        };
+        out.push_str(&format!(
+            "  - {:<10} : {:<24} {}\n",
+            a.agent,
+            state,
+            a.path.display()
+        ));
+    }
+
+    if !report.recommendations.is_empty() {
+        out.push_str("\nRecommendations:\n");
+        for r in &report.recommendations {
+            out.push_str(&format!("  * {r}\n"));
+        }
+    }
+    out
+}

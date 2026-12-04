@@ -1,0 +1,846 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use owo_config::{
+    ConfigFile, ConfigStore, ConfigWatcher, EffectiveConfig, LkgConfigStore, PolicyTier,
+    ensure_secure_dir, expand_config_path, get_effective_key, resolve_owo_home_env,
+    validate_no_traversal,
+};
+use owo_ipc::{RpcClient, ToolCallResult, ToolContent, read_frame_bytes, write_frame};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::discovery::{SOCKET_PROBE_TIMEOUT, collect_service_sockets};
+
+const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const MAX_HARNESS_DOC_BYTES: usize = 64 * 1024;
+const EXTERNAL_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Options configuring an `owo mcp` gateway instance.
+#[derive(Debug, Clone)]
+pub struct McpOptions {
+    pub config_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub services_filter: Vec<String>,
+    pub profile: Option<String>,
+    pub watch_kqueue: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct McpToolDescriptor {
+    name: String,
+    description: String,
+    #[serde(rename = "inputSchema")]
+    input_schema: Value,
+}
+
+#[derive(Debug, Clone)]
+enum ToolBackend {
+    BuiltinConfig(&'static str),
+    BuiltinHarness(&'static str),
+    ExternalUnix {
+        socket_path: PathBuf,
+        remote_action: String,
+        max_window_bytes: Option<usize>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedTool {
+    wire_name: String,
+    service: String,
+    descriptor: McpToolDescriptor,
+    backend: ToolBackend,
+}
+
+#[derive(Debug, Deserialize)]
+struct IncomingJsonRpc {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+/// Standalone, zero-network MCP JSON-RPC 2.0 gateway.
+pub struct McpGateway {
+    opts: McpOptions,
+    lkg: LkgConfigStore,
+    filter_set: HashSet<String>,
+}
+
+impl McpGateway {
+    /// Creates a new gateway backed by an `LkgConfigStore`.
+    #[must_use]
+    pub fn new(opts: McpOptions) -> Self {
+        let lkg = LkgConfigStore::new(&opts.config_dir, None);
+        let filter_set = opts.services_filter.iter().cloned().collect();
+        Self {
+            opts,
+            lkg,
+            filter_set,
+        }
+    }
+
+    /// Returns a handle to the live `LkgConfigStore`.
+    #[must_use]
+    pub fn lkg(&self) -> LkgConfigStore {
+        self.lkg.clone()
+    }
+
+    /// Runs the JSON-RPC 2.0 NDJSON loop over `reader` and `writer`, optionally starting the
+    /// `kqueue` watcher on `QOS_CLASS_UTILITY` to emit `notifications/tools/list_changed`.
+    pub fn serve<R, W>(&self, mut reader: R, writer: W) -> Result<(), String>
+    where
+        R: BufRead,
+        W: Write + Send + 'static,
+    {
+        let shared_writer = Arc::new(Mutex::new(writer));
+
+        let _watcher = if self.opts.watch_kqueue && self.opts.config_dir.exists() {
+            let writer_cb = Arc::clone(&shared_writer);
+            ConfigWatcher::start(self.lkg.clone(), move || {
+                let note = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/tools/list_changed"
+                });
+                if let Ok(mut guard) = writer_cb.lock() {
+                    let _ = write_frame(&mut *guard, &note);
+                }
+            })
+            .ok()
+        } else {
+            None
+        };
+
+        loop {
+            let raw = match read_frame_bytes(&mut reader) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => break,
+                Err(err) => {
+                    let resp = jsonrpc_error(Value::Null, -32700, &err.to_string());
+                    send_json(&shared_writer, &resp)?;
+                    continue;
+                }
+            };
+
+            if raw.iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
+
+            let req: IncomingJsonRpc = match serde_json::from_slice(&raw) {
+                Ok(r) => r,
+                Err(err) => {
+                    let resp = jsonrpc_error(Value::Null, -32700, &format!("parse error: {err}"));
+                    send_json(&shared_writer, &resp)?;
+                    continue;
+                }
+            };
+
+            if let Some(reply) = self.handle_request(req) {
+                send_json(&shared_writer, &reply)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn handle_request(&self, req: IncomingJsonRpc) -> Option<Value> {
+        let Some(id) = req.id else {
+            // JSON-RPC notification (e.g. notifications/initialized): no response.
+            return None;
+        };
+
+        let response = match req.method.as_str() {
+            "initialize" => {
+                let proto = req
+                    .params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or(DEFAULT_MCP_PROTOCOL_VERSION);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": proto,
+                        "capabilities": {
+                            "tools": {
+                                "listChanged": true
+                            }
+                        },
+                        "serverInfo": {
+                            "name": "owo-mcp",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }
+                })
+            }
+            "ping" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
+            }),
+            "tools/list" => {
+                let _ = self.lkg.reload();
+                let tools: Vec<McpToolDescriptor> = self
+                    .resolve_allowed_tools()
+                    .into_values()
+                    .map(|t| t.descriptor)
+                    .collect();
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": tools
+                    }
+                })
+            }
+            "tools/call" => {
+                let _ = self.lkg.reload();
+                self.handle_tools_call(id, &req.params)
+            }
+            other => jsonrpc_error(id, -32601, &format!("method not found: {other}")),
+        };
+
+        Some(response)
+    }
+
+    fn handle_tools_call(&self, id: Value, params: &Value) -> Value {
+        let Some(name) = params.get("name").and_then(Value::as_str) else {
+            return jsonrpc_error(id, -32602, "tools/call requires string 'name'");
+        };
+        let arguments = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let arg_bytes = serde_json::to_vec(&arguments).map(|b| b.len()).unwrap_or(0);
+
+        let effective = self
+            .lkg
+            .current()
+            .unwrap_or_else(|_| Arc::new(EffectiveConfig::default()));
+        let allowed = self.resolve_allowed_tools();
+        let Some(tool) = allowed.get(name) else {
+            self.write_audit(&effective, name, "unknown", "denied", arg_bytes);
+            return jsonrpc_error(
+                id,
+                -32003,
+                &format!("tool '{name}' is not permitted by active mcp-policy.toml"),
+            );
+        };
+
+        let result = match &tool.backend {
+            ToolBackend::BuiltinConfig(action) => {
+                self.exec_builtin_config(action, &effective, &arguments)
+            }
+            ToolBackend::BuiltinHarness(action) => self.exec_builtin_harness(action, &arguments),
+            ToolBackend::ExternalUnix {
+                socket_path,
+                remote_action,
+                max_window_bytes,
+                ..
+            } => self.exec_external_unix(socket_path, remote_action, &arguments, *max_window_bytes),
+        };
+
+        match result {
+            Ok(call_res) => {
+                self.write_audit(&effective, name, &tool.service, "allow", arg_bytes);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": call_res
+                })
+            }
+            Err(err_msg) => {
+                self.write_audit(&effective, name, &tool.service, "error", arg_bytes);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": ToolCallResult {
+                        content: vec![ToolContent::text(err_msg)],
+                        is_error: true,
+                    }
+                })
+            }
+        }
+    }
+
+    /// Dynamically discovers and filters all currently permitted tools.
+    ///
+    /// Fail-closed invariants:
+    /// - Missing, malformed, symlinked, or insecure-mode `mcp-policy.toml` => zero tools.
+    /// - `--service` filter only intersects (narrows), never widens beyond policy.
+    /// - `speak` defaults strictly to `off`.
+    /// - `config` and `harness` expose strictly read-only tools (zero writes, zero execution).
+    /// - Non-overridable hard denials strip destructive hardware/speak/mux actions.
+    fn resolve_allowed_tools(&self) -> BTreeMap<String, ResolvedTool> {
+        let mut tools = BTreeMap::new();
+        let Ok(effective) = self.lkg.current() else {
+            return tools;
+        };
+        if !effective.mcp_policy_valid {
+            return tools;
+        }
+
+        let policy = &effective.mcp_policy;
+        let profile = self.opts.profile.as_deref();
+        let profile_cfg = profile.and_then(|p| policy.profiles.get(p));
+        if profile.is_some() && profile_cfg.is_none() {
+            // Unknown profile fails closed to empty tool set.
+            return tools;
+        }
+
+        let service_permitted = |svc: &str| -> PolicyTier {
+            if !self.filter_set.is_empty() && !self.filter_set.contains(svc) {
+                return PolicyTier::Off;
+            }
+            policy.effective_tier(svc, profile)
+        };
+
+        // 1. Built-in strictly read-only `config` adapter (ZERO write tools).
+        if service_permitted("config").is_enabled() {
+            for t in builtin_config_tools() {
+                if passes_profile_lists(&t.wire_name, profile_cfg) {
+                    tools.insert(t.wire_name.clone(), t);
+                }
+            }
+        }
+
+        // 2. Built-in strictly read-only `harness` adapter (ZERO script execution).
+        if service_permitted("harness").is_enabled() {
+            for t in builtin_harness_tools() {
+                if passes_profile_lists(&t.wire_name, profile_cfg) {
+                    tools.insert(t.wire_name.clone(), t);
+                }
+            }
+        }
+
+        // 3. Dynamically discovered AF_UNIX services (`services/*.json` + canonical sockets).
+        let discovered =
+            collect_service_sockets(&self.opts.config_dir, &self.opts.runtime_dir, &[]);
+        for (svc, (sock_path, _source)) in discovered {
+            let tier = service_permitted(&svc);
+            if !tier.is_enabled() {
+                continue;
+            }
+            let Ok(mut client) = RpcClient::connect(&sock_path, SOCKET_PROBE_TIMEOUT) else {
+                continue;
+            };
+            let Ok(desc) = client.describe() else {
+                continue;
+            };
+
+            let mux_allow_orch = policy
+                .services
+                .mux
+                .as_ref()
+                .is_some_and(|m| m.allow_orchestrate);
+            let speak_cap = if svc == "speak" {
+                Some(
+                    policy
+                        .services
+                        .speak
+                        .as_ref()
+                        .map_or(16384, |s| s.max_window_bytes.min(16384)),
+                )
+            } else {
+                None
+            };
+
+            for raw_tool in desc.tools {
+                let Some((wire_name, action)) = normalize_wire_tool_name(&svc, &raw_tool.name)
+                else {
+                    continue;
+                };
+                if is_hard_denied(
+                    &svc,
+                    &action,
+                    raw_tool.read_only,
+                    raw_tool.destructive,
+                    tier,
+                    mux_allow_orch,
+                ) {
+                    continue;
+                }
+                if !passes_profile_lists(&wire_name, profile_cfg) {
+                    continue;
+                }
+
+                tools.insert(
+                    wire_name.clone(),
+                    ResolvedTool {
+                        wire_name: wire_name.clone(),
+                        service: svc.clone(),
+                        descriptor: McpToolDescriptor {
+                            name: wire_name,
+                            description: raw_tool.description,
+                            input_schema: raw_tool.input_schema,
+                        },
+                        backend: ToolBackend::ExternalUnix {
+                            socket_path: sock_path.clone(),
+                            remote_action: raw_tool.name,
+                            max_window_bytes: speak_cap,
+                        },
+                    },
+                );
+            }
+        }
+
+        tools
+    }
+
+    fn exec_builtin_config(
+        &self,
+        action: &str,
+        effective: &EffectiveConfig,
+        args: &Value,
+    ) -> Result<ToolCallResult, String> {
+        match action {
+            "get" => {
+                let key = args
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string argument 'key'".to_string())?;
+                let val = get_effective_key(effective, key).map_err(|e| e.to_string())?;
+                let text = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            "list_profiles" => {
+                let payload = json!({
+                    "active_profile": effective.active_profile,
+                    "profiles": effective.owo.profiles.keys().collect::<Vec<_>>(),
+                });
+                let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            "validate" => {
+                let store = ConfigStore::new(&self.opts.config_dir);
+                let mut valid_files = Vec::new();
+                let mut errors = Vec::new();
+                for f in ConfigFile::ALL {
+                    match store.load_file_json(f) {
+                        Ok(Some(_)) => valid_files.push(f.filename().to_string()),
+                        Ok(None) => {}
+                        Err(e) => {
+                            errors.push(json!({"file": f.filename(), "error": e.to_string()}))
+                        }
+                    }
+                }
+                let payload = json!({
+                    "ok": errors.is_empty(),
+                    "validated": valid_files,
+                    "errors": errors,
+                });
+                let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            "status" => {
+                let payload = json!({
+                    "active_profile": effective.active_profile,
+                    "loaded_files": effective.loaded_files,
+                    "mcp_policy_valid": effective.mcp_policy_valid,
+                    "theme_preset": effective.theme.preset,
+                });
+                let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            other => Err(format!("unknown read-only config action '{other}'")),
+        }
+    }
+
+    fn exec_builtin_harness(&self, action: &str, args: &Value) -> Result<ToolCallResult, String> {
+        let owo_home = resolve_owo_home_env()
+            .ok_or_else(|| "cannot resolve $OWO_HOME (HOME and OWO_HOME unset)".to_string())?;
+
+        match action {
+            "info" => {
+                let payload = json!({
+                    "owo_home": owo_home,
+                    "exists": owo_home.is_dir(),
+                    "has_harness": owo_home.join("harness").is_dir(),
+                    "has_extensions": owo_home.join("extensions").is_dir(),
+                    "has_audits": owo_home.join("audits").is_dir(),
+                });
+                let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            "list_skills" => {
+                let mut skills = Vec::new();
+                for rel in ["harness/skills", "extensions/skills"] {
+                    let dir = owo_home.join(rel);
+                    if let Ok(entries) = fs::read_dir(&dir) {
+                        for entry in entries.flatten() {
+                            if let Some(name) = entry.file_name().to_str() {
+                                skills.push(format!("{rel}/{name}"));
+                            }
+                        }
+                    }
+                }
+                skills.sort();
+                let text = serde_json::to_string_pretty(&json!({ "skills": skills }))
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            "read_doc" => {
+                let rel = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string argument 'path'".to_string())?;
+                if rel.starts_with('/') || rel.starts_with('~') {
+                    return Err("path must be relative to $OWO_HOME".into());
+                }
+                let rel_path = Path::new(rel);
+                validate_no_traversal(rel_path).map_err(|e| e.to_string())?;
+
+                let canonical_root = fs::canonicalize(&owo_home)
+                    .map_err(|e| format!("$OWO_HOME unavailable: {e}"))?;
+                let candidate = canonical_root.join(rel_path);
+                let meta = fs::symlink_metadata(&candidate).map_err(|e| e.to_string())?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err("refusing symlink or non-regular file inside $OWO_HOME".into());
+                }
+                let canonical_file = fs::canonicalize(&candidate).map_err(|e| e.to_string())?;
+                if !canonical_file.starts_with(&canonical_root) {
+                    return Err("path escapes $OWO_HOME root".into());
+                }
+                if meta.len() > MAX_HARNESS_DOC_BYTES as u64 {
+                    return Err(format!(
+                        "document exceeds {MAX_HARNESS_DOC_BYTES}-byte read cap"
+                    ));
+                }
+                let body = fs::read_to_string(&canonical_file).map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(body)],
+                    is_error: false,
+                })
+            }
+            other => Err(format!("unknown read-only harness action '{other}'")),
+        }
+    }
+
+    fn exec_external_unix(
+        &self,
+        socket_path: &Path,
+        remote_action: &str,
+        arguments: &Value,
+        max_window_bytes: Option<usize>,
+    ) -> Result<ToolCallResult, String> {
+        let mut client =
+            RpcClient::connect(socket_path, EXTERNAL_CALL_TIMEOUT).map_err(|e| e.to_string())?;
+        let mut res = client
+            .call_tool(remote_action, arguments.clone())
+            .map_err(|e| e.to_string())?;
+
+        if let Some(cap) = max_window_bytes {
+            let mut remaining = cap;
+            for item in &mut res.content {
+                if item.text.len() > remaining {
+                    let mut end = remaining;
+                    while end > 0 && !item.text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    item.text.truncate(end);
+                    remaining = 0;
+                } else {
+                    remaining -= item.text.len();
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    fn write_audit(
+        &self,
+        effective: &EffectiveConfig,
+        tool: &str,
+        service: &str,
+        decision: &str,
+        arg_bytes: usize,
+    ) {
+        if !effective.mcp_policy.audit.enabled {
+            return;
+        }
+        let Ok(path) = expand_config_path(&effective.mcp_policy.audit.log_path) else {
+            return;
+        };
+        if let Some(parent) = path.parent()
+            && ensure_secure_dir(parent).is_err()
+        {
+            return;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            return;
+        }
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let entry = json!({
+            "ts": ts,
+            "pid": std::process::id(),
+            "service": service,
+            "tool": tool,
+            "decision": decision,
+            "arg_bytes": arg_bytes,
+            "redacted": effective.mcp_policy.audit.redact_arguments,
+        });
+        let Ok(mut line) = serde_json::to_vec(&entry) else {
+            return;
+        };
+        line.push(b'\n');
+
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+        {
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+            let _ = f.write_all(&line);
+        }
+    }
+}
+
+fn send_json<W: Write>(writer: &Arc<Mutex<W>>, val: &Value) -> Result<(), String> {
+    let mut guard = writer
+        .lock()
+        .map_err(|_| "MCP stdout writer lock poisoned".to_string())?;
+    write_frame(&mut *guard, val).map_err(|e| e.to_string())
+}
+
+fn jsonrpc_error(id: Value, code: i32, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    })
+}
+
+fn passes_profile_lists(wire_name: &str, profile: Option<&owo_config::McpProfilePolicy>) -> bool {
+    let Some(prof) = profile else {
+        return true;
+    };
+    // Denylist always wins over allowlist.
+    if prof.tool_denylist.iter().any(|d| d == wire_name) {
+        return false;
+    }
+    if let Some(ref allow) = prof.tool_allowlist {
+        return allow.iter().any(|a| a == wire_name);
+    }
+    true
+}
+
+/// Normalizes a service action into strict underscore wire naming `owo_<service>_<action>`.
+/// Rejects dots, uppercase, spaces, or any character outside `[a-z0-9_]`.
+#[must_use]
+pub fn normalize_wire_tool_name(service: &str, raw_name: &str) -> Option<(String, String)> {
+    let prefix = format!("owo_{service}_");
+    let action = raw_name.strip_prefix(&prefix).unwrap_or(raw_name);
+    if action.is_empty()
+        || !action
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return None;
+    }
+    let wire = format!("{prefix}{action}");
+    if wire.len() > 64 {
+        return None;
+    }
+    Some((wire, action.to_string()))
+}
+
+/// Non-overridable per-service hard denials matching `mcp-policy.schema.json`.
+#[must_use]
+pub fn is_hard_denied(
+    service: &str,
+    action: &str,
+    read_only: bool,
+    destructive: bool,
+    tier: PolicyTier,
+    mux_allow_orchestrate: bool,
+) -> bool {
+    if !tier.is_enabled() {
+        return true;
+    }
+    if matches!(tier, PolicyTier::ReadOnly) && !read_only {
+        return true;
+    }
+
+    match service {
+        "hardware" => {
+            destructive
+                || action.contains("factory_wipe")
+                || action.contains("espflash")
+                || action.contains("firmware_flash")
+                || action.contains("bootloader")
+                || action.contains("vial_eeprom")
+        }
+        "speak" => {
+            destructive
+                || action.contains("raw_audio")
+                || action.contains("vault_key")
+                || action.contains("export_vault")
+                || action.contains("decrypt_key")
+        }
+        "mux" => {
+            let is_orch = matches!(
+                action,
+                "create_session"
+                    | "send_keys"
+                    | "read_terminal"
+                    | "dispatch_ticket"
+                    | "quit"
+                    | "orchestrate"
+            );
+            is_orch && !mux_allow_orchestrate
+        }
+        "config" | "harness" => !read_only || destructive,
+        _ => destructive,
+    }
+}
+
+fn builtin_config_tools() -> Vec<ResolvedTool> {
+    vec![
+        ResolvedTool {
+            wire_name: "owo_config_get".into(),
+            service: "config".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_config_get".into(),
+                description: "Read a non-secret effective OwO configuration value by dotted key (read-only).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string", "description": "Dotted key path such as 'theme.preset' or 'active_profile'." }
+                    },
+                    "required": ["key"],
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinConfig("get"),
+        },
+        ResolvedTool {
+            wire_name: "owo_config_list_profiles".into(),
+            service: "config".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_config_list_profiles".into(),
+                description: "List active and named configuration profiles in owo.toml (read-only).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinConfig("list_profiles"),
+        },
+        ResolvedTool {
+            wire_name: "owo_config_validate".into(),
+            service: "config".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_config_validate".into(),
+                description: "Validate Zone 1 ~/.config/owo/*.toml files against schemas/v1/*.schema.json (read-only).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinConfig("validate"),
+        },
+        ResolvedTool {
+            wire_name: "owo_config_status".into(),
+            service: "config".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_config_status".into(),
+                description: "Inspect loaded config files, active profile, and MCP policy validity (read-only).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinConfig("status"),
+        },
+    ]
+}
+
+fn builtin_harness_tools() -> Vec<ResolvedTool> {
+    vec![
+        ResolvedTool {
+            wire_name: "owo_harness_info".into(),
+            service: "harness".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_harness_info".into(),
+                description: "Inspect resolved $OWO_HOME Trust Zone A directory coordinates (read-only).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinHarness("info"),
+        },
+        ResolvedTool {
+            wire_name: "owo_harness_list_skills".into(),
+            service: "harness".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_harness_list_skills".into(),
+                description: "List available read-only skill entries under $OWO_HOME (zero execution).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinHarness("list_skills"),
+        },
+        ResolvedTool {
+            wire_name: "owo_harness_read_doc".into(),
+            service: "harness".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_harness_read_doc".into(),
+                description: "Read a relative documentation file inside $OWO_HOME (strict path containment, read-only).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative path inside $OWO_HOME (no '..' or symlinks)." }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinHarness("read_doc"),
+        },
+    ]
+}
