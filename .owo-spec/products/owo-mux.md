@@ -12,7 +12,7 @@ A native macOS Apple Silicon (`aarch64-apple-darwin`) Rust/GPUI desktop multiple
 > **Hard Architectural Guardrail (Anti-Everything-App):** `OwO Mux` is **strictly the Agent Cockpit**. It multiplexes coding agents, pulls tickets, displays artifacts, and can opt into read-only sibling feeds (such as `OwO Speak` *Transcripts*). It **NEVER** absorbs the installer, voice/ASR engines, hardware firmware flashing, or global MCP routing - those live strictly outside `OwO Mux.app` in [`OwO Control` and standalone `owo mcp`](owo-control.md).
 
 ### OwO Buddy
-An original, clean-room Apache-2.0 pixel-art companion kit (`IconPackId::OwOStandard`, 8 blocky Pincer-family critters on a `16x16` logical grid upscaled `4x` nearest-neighbor to `64x64` Retina) rendered inline in OwO Mux sidebar rows to communicate live session status (`Typing`, `Waving`, `Snoozing`, `Alarmed`) at a glance. Users can switch freely between `OwOStandard` (`OwO`) and `Agent (Auto)` live CLI icons.
+An original, clean-room Apache-2.0 pixel-art companion kit (`IconPackId::OwOStandard`, 16 blocky Pincer-family critters — Wave 1 #1–#8 + Wave 2 #9–#16 — on a `16x16` logical grid upscaled `4x` nearest-neighbor to `64x64` Retina) rendered inline in OwO Mux sidebar rows to communicate live session status (`Typing`, `Waving`, `Snoozing`, `Alarmed`) at a glance. Users can switch freely between `OwOStandard` (`OwO`) and `Agent (Auto)` live CLI icons. Downstream packages read `.owo-spec/assets/owo-buddies/` directly via `scripts/sync-spec.sh` with zero duplicated assets.
 
 ### Who It Is For
 - Apple Silicon Mac developers running 4-15+ parallel coding agent sessions locally and on remote SSH devboxes who want native Metal speed, zero prompt injection, iTerm2-grade CLI OAuth fidelity, and instant visual triage of which session needs attention.
@@ -33,13 +33,13 @@ An original, clean-room Apache-2.0 pixel-art companion kit (`IconPackId::OwOStan
 | **GitHub Repo** | `OwO-Workshop/owo-mux` | `OwO-Workshop/owo-mux` (runtime) + `OwO-Workshop/owo-spec` (`assets/owo-buddies/` master kit) |
 | **Replaces** | `code-buddy` (retired cleanly per `TRADEMARK.md`) | Private Fitness Frenzy pack (`FitnessFrenzy`, deleted) + `CodeBuddyStandard` |
 | **Rust Crates** | `crates/owo-mux-core` (`owo_mux_core`), `crates/owo-mux-app` (`owo_mux_app`) | `icon_packs.rs`, `buddies.rs`, `buddy_sprites.rs`, `standard_pack.rs` |
-| **CLI / Binary** | `owo-mux` (`owo-mux ctl`, `owo-mux mcp`, `owo-mux health`) | Embedded in `owo-mux-app/assets/owo-buddies/` |
+| **CLI / Binary** | `owo-mux` (`owo-mux ctl`, `owo-mux mcp`, `owo-mux health`) | Embedded directly from `.owo-spec/assets/owo-buddies/` (zero duplicated assets) |
 | **macOS App & Bundle ID** | `OwO Mux.app` · `dev.constdecimalserrno.owo-mux` | Rendered inside `OwO Mux.app` |
 | **User Config** | `~/.config/owo/owo.toml` (shared hub) + optional `~/.config/owo/mux.toml` (`schemas/v1/mux.schema.json`; 1-release fallback to `~/.config/code-buddy/config.toml`) | Configured via `mux.toml` / OwO Control / `set_buddy_species` |
 | **Control Socket & State** | `~/Library/Application Support/owo/mux/{control.sock,sessions.json}` (1-release fallback to `owo-mux/`; SSH `ControlPath` strictly in `$DARWIN_USER_TEMP_DIR/owo-ssh/`) | Persisted per session in `sessions.json` |
 | **Repo Worktree Hook** | `.owo-mux/setup.sh` (1-release fallback to `.code-buddy/setup.sh`) | - |
 | **Terminal Identity & Env** | `TERM_PROGRAM="OwOMux"`, `OWO_MUX_*` env vars, `owo/<n>-<slug>` branch prefix | `IconPackId::OwOStandard` (`"owo_standard"`) + `IconPackId::Agent` (`"agent"`) |
-| **Distribution** | Developer-ID-signed, Apple-notarized, stapled `arm64` `.dmg` + `SHA256SUMS.txt` + Homebrew cask | Bundled in `OwO Mux.app` + editable Figma master (`fileKey: bzS5pV0RQojAI8gV93vyxj`) |
+| **Distribution** | Developer-ID-signed, Apple-notarized, stapled `arm64` `.dmg` + `SHA256SUMS.txt` + Homebrew cask | Bundled from `.owo-spec/assets/owo-buddies/` + editable Figma master (`fileKey: bzS5pV0RQojAI8gV93vyxj`, Wave 1 `12-3` & Wave 2 `22-2`) |
 | **License** | Apache-2.0 (`templates/LICENSE-APACHE-2.0`) | Apache-2.0 (clean-room generator `generate_owo_buddies.py`) |
 
 ---
@@ -66,10 +66,13 @@ Clean hexagonal separation between a pure-Rust, GUI-free core crate and the nati
 
 ### Part 2: OwO Buddy
 
-Clean-room 2-color pixel companion specification locked in `BRAND-KIT.md` §5.5 and `assets/owo-buddies/`:
+Clean-room 2-color pixel companion specification locked in `BRAND-KIT.md` §5.5 and `assets/owo-buddies/` (mirrored directly into `.owo-spec/assets/owo-buddies/` for downstream consumers with zero duplication):
 - **Strict 2-color invariant (test-enforced):** Every frame uses strictly **2 opaque colors** - 1 flat signature token from `tokens/tokens.json` + Pure White (`#FFFFFF`) for eyes, `w` mouth, and floating pose text (`!`, `?`, `z`). Zero outlines, zero gradients, zero chroma-key hacks.
-- **Chunky `16x16` logical grid @4x (`64x64` Retina):** Master atlas `owo-buddies-sheet.png` (`512x2048`), 8 per-character strips (`512x256`), crisp white `markers.png`, 8 SVG vector masters (`viewBox="0 0 16 16"`, `shape-rendering="crispEdges"`), JSON manifest (`owo-buddies.json`), and deterministic Apache-2.0 generator (`generate_owo_buddies.py`).
-- **8-Character Pincer-Family Roster:** `pincer` (`#FF6A5C`, flagship crab), `owo_bot` (`#8DB4FF`), `neko` (`#7C5CFF`), `clack` (`#C8A86B`), `pip` (`#56D364`), `hex` (`#39C5CF`), `spark` (`#E3B341`), `wisp` (`#949494`).
+- **Chunky `16x16` logical grid @4x (`64x64` Retina):** Master atlas `owo-buddies-sheet.png` (`512x4096`, 512 frames), 16 per-character hub strips (`512x256`), crisp 2-color `markers.png`, 16 SVG vector masters (`viewBox="0 0 16 16"`, `shape-rendering="crispEdges"`), JSON manifest (`owo-buddies.json`, `schemaVersion: 2.1.0`), and deterministic Apache-2.0 generator (`generate_owo_buddies.py`).
+- **16-Character Pincer-Family Roster:**
+  - **Wave 1 (#1–#8):** `pincer` (`#FF6A5C`, flagship crab), `owo_bot` (`#8DB4FF`), `neko` (`#7C5CFF`), `clack` (`#C8A86B`), `pip` (`#56D364`), `hex` (`#39C5CF`), `spark` (`#E3B341`), `wisp` (`#949494`).
+  - **Wave 2 (#9–#16):** `hoot` (`#C8A86B`), `squid` (`#39C5CF`), `sprout` (`#56D364`), `byte` (`#FF6A5C`), `moth` (`#7C5CFF`), `bolt` (`#E3B341`), `shell` (`#8DB4FF`), `cloud` (`#949494`).
+- **Live Figma Character Kit (`bzS5pV0RQojAI8gV93vyxj`):** [Wave 1 (`12-3`)](https://www.figma.com/design/bzS5pV0RQojAI8gV93vyxj/The-OwO-Line-%E2%80%94-Mux-Character-Kit?node-id=12-3) · [Wave 2 (`22-2`)](https://www.figma.com/design/bzS5pV0RQojAI8gV93vyxj/The-OwO-Line-%E2%80%94-Mux-Character-Kit?node-id=22-2).
 - **4-Pose x 8-Frame Animation Contract:**
   - `Typing` (`Running`): `125 ms` (8 fps), 1 px wiggle, blink on frame 6.
   - `Waving` (`NeedsAttention`): `125 ms` (8 fps), 1-2 px hop, `^ w ^`, white `!`.
@@ -83,7 +86,7 @@ Clean-room 2-color pixel companion specification locked in `BRAND-KIT.md` §5.5 
 OwO Mux is engineered directly for `aarch64-apple-darwin` (`M1`-`M4+`) per [`policies/apple-silicon-performance.md`](../policies/apple-silicon-performance.md):
 
 - **Metal / GPUI & Precompiled Shaders:** Renders directly on Metal at 120 Hz ProMotion (`< 8.3 ms` frame budget, `< 4 ms` CPU prep) and drops to event-driven `0 Hz` idle when quiet. Release builds compile with `-C target-cpu=apple-m1` and precompile/embed GPUI's `.metallib` shaders (`--no-default-features` when Xcode's Metal Toolchain is present).
-- **Zero-Copy Unified Memory:** Glyph atlases, `OwO Buddy` sprite sheets (`512x2048`), and terminal cell snapshots stay in shared CPU/GPU memory (`MTLResourceStorageModeShared`) with pre-allocated scratch buffers.
+- **Zero-Copy Unified Memory:** Glyph atlases, `OwO Buddy` sprite sheets (`512x4096`), and terminal cell snapshots stay in shared CPU/GPU memory (`MTLResourceStorageModeShared`) with pre-allocated scratch buffers.
 - **P-Core vs E-Core Scheduling (`macos_qos.rs`):** Direct `pthread_set_qos_class_self_np` / `qos_class_self` FFI with RAII `ScopedThreadQos` (`!Send + !Sync`) dynamically routes active interactive PTY/VT readers to Performance cores (`QOS_CLASS_USER_INITIATED`) and background sessions, `control.sock` listeners, stderr drains, power probes, and ticket refreshes to Efficiency cores (`QOS_CLASS_UTILITY`).
 - **Zero-Subprocess IOKit Power Management (`macos_power.rs`):** Acquires and releases `kIOPMAssertPreventUserIdleSystemSleep` directly via `IOPMAssertionCreateWithDescription` / `IOPMAssertionRelease` (RAII `Drop` cleanup, `kIOReturnNotFound` resilience) and probes AC/battery + external displays via `IOPSCopyPowerSourcesInfo` + `CGGetOnlineDisplayList` on `QOS_CLASS_UTILITY` threads - zero `caffeinate` or `pmset` subprocesses.
 - **Benchmark-Gated `aarch64` NEON SIMD (`crates/owo-mux-core/src/simd.rs`):** Zero-dependency 64 B/iter (`4x uint8x16_t`) ARM64 NEON byte scanners (`find_byte`, `find_any_of_2`, `find_lt_u8`) accelerating VT escape/control-byte scanning, backed by in-tree scalar reference implementations, complete `// SAFETY:` proofs, exhaustive alignment/length tests (`0..=128` alignments, `0..=160` lengths), and a 2,000-case deterministic xorshift64 parity fuzz suite.
@@ -109,7 +112,7 @@ Per [`policies/security.md`](../policies/security.md) and `ADR-0004` / `ADR-0005
 
 ## 6. Interfaces & Integration Points
 
-- **With OwO Spec:** Syncs `.owo-spec/` via `scripts/sync-spec.sh`, validates config against `schemas/v1/{owo,mux}.schema.json`, consumes `tokens/tokens.json` (`OwO Brass` theme), and copies clean-room `assets/owo-buddies/` from `owo-spec`.
+- **With OwO Spec:** Syncs `.owo-spec/` via `scripts/sync-spec.sh`, validates config against `schemas/v1/{owo,mux}.schema.json`, consumes `tokens/tokens.json` (`OwO Brass` theme), and reads clean-room `.owo-spec/assets/owo-buddies/` directly with zero duplicated assets.
 - **With OwO Control & Standalone `owo mcp`:** Shares `owo-config-core` (`< 5 ms` `kqueue` hot reload), hands off `Cmd+,` and quiet `+` Add-ons installs to `OwO Control.app`, and serves `owo_mux_*` tools to standalone `owo mcp` over `getpeereid()`/`LOCAL_PEERPID`-verified `control.sock`.
 - **With OwO Harness & OwO Monitor (Option C Bridge):**
   - Exposes `owo-mux ctl sessions create`, `owo-mux ctl artifact open --path <p> --title <t>`, and `owo-mux ctl keep-alive status` over `control.sock`.

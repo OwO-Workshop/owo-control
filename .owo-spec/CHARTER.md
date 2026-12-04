@@ -74,8 +74,8 @@ We build every repository in The OwO Line using [`OwO-Workshop/owo-harness`](htt
 
 ## 4. Propagation & Drift Contract
 
-1. **Single source of truth:** Canonical charter, policies, [product catalog & design docs](products/README.md), JSON Schemas (`schemas/v1/`), design tokens, and governance templates live exclusively in `OwO-Workshop/owo-spec`. Never edit synced copies under `<repo>/.owo-spec/` by hand.
-2. **Synced payload:** `scripts/sync-spec.sh` mirrors `CHARTER.md`, `policies/`, `products/`, `schemas/`, `tokens/`, `templates/`, and a `SPEC_VERSION` commit pin into `<target-repo>/.owo-spec/`.
+1. **Single source of truth:** Canonical charter, policies, [product catalog & design docs](products/README.md), JSON Schemas (`schemas/v1/`), design tokens, runtime OwO Buddy branding assets (`assets/owo-buddies/`), and governance templates live exclusively in `OwO-Workshop/owo-spec`. Never edit synced copies under `<repo>/.owo-spec/` by hand.
+2. **Synced payload:** `scripts/sync-spec.sh` mirrors `CHARTER.md`, `policies/`, `products/`, `schemas/`, `tokens/`, `templates/`, runtime `assets/owo-buddies/` (`owo-buddies-sheet.png`, `markers.png`, `owo-buddies.json`, `svg/*.svg`), and a `SPEC_VERSION` commit pin into `<target-repo>/.owo-spec/`.
 3. **Automated propagation:** Changes to synced paths on `OwO-Workshop/owo-spec` `main` trigger `.github/workflows/propagate-spec.yml`, which opens clean sync PRs across downstream repositories.
 4. **CI drift enforcement:** Every product repository calls the reusable workflow `OwO-Workshop/.github/.github/workflows/check-owo-spec.yml@main` on pull requests and `main` pushes. Any hand-edit or stale pin fails CI with an exact unified diff.
 5. **Local verification:** Contributors and agents can check or refresh a local checkout at any time:
