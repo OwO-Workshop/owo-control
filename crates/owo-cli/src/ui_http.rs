@@ -16,12 +16,12 @@ use std::time::{Duration, Instant};
 use owo_ipc::{IpcError, UnixIpcListener, verify_socket_file};
 use serde_json::json;
 
-use crate::ui_api::UiAppState;
+use crate::ui_api::{ApiReply, UiAppState, mux_call_is_orchestrate};
 use crate::ui_approvals::generate_csprng_hex;
 use crate::ui_assets::{embedded_asset, render_index_html};
 use crate::ui_guard::{
-    Denial, MAX_HEADER_BYTES, Method, Request, Route, STRICT_CSP, TransportMode, UiSurface,
-    is_valid_header_name, route, validate_loopback_addr,
+    ApiEndpoint, Denial, MAX_HEADER_BYTES, Method, Request, Route, STRICT_CSP, TransportMode,
+    UiSurface, is_valid_header_name, route, validate_loopback_addr,
 };
 
 const CONNECTION_TOTAL_DEADLINE: Duration = Duration::from_secs(5);
@@ -105,7 +105,7 @@ impl UiLoopbackServer {
                     let _ = stream.set_read_timeout(Some(CONNECTION_READ_SLICE));
                     let _ = stream.set_write_timeout(Some(CONNECTION_TOTAL_DEADLINE));
                     if matches!(
-                        handle_http_stream(&mut stream, mode, &self.state, deadline),
+                        handle_http_stream(&mut stream, mode, &self.state, deadline, true),
                         Ok(true)
                     ) {
                         return Ok(());
@@ -162,16 +162,26 @@ impl UiUnixServer {
 
         loop {
             match self.listener.accept_verified() {
-                Ok((mut stream, _peer)) => {
+                Ok((mut stream, peer)) => {
                     // shortcut: enforces getpeereid() same-UID via owo-ipc; add SecCodeCopyGuestWithAttributes
                     // designated-requirement check on peer.audit_token once Developer ID distribution ships.
+                    // Only the Mux that spawned this server may make orchestrate-tier Mux calls; any other
+                    // same-UID process (an agent in a Mux PTY) would otherwise pass Mux's gate as us.
+                    let peer_is_parent =
+                        peer.pid == Some(std::os::unix::process::parent_id().cast_signed());
                     last_activity = Instant::now();
                     let _ = stream.set_nonblocking(false);
                     let deadline = Instant::now() + CONNECTION_TOTAL_DEADLINE;
                     let _ = stream.set_read_timeout(Some(CONNECTION_READ_SLICE));
                     let _ = stream.set_write_timeout(Some(CONNECTION_TOTAL_DEADLINE));
                     if matches!(
-                        handle_http_stream(&mut stream, mode, &self.state, deadline),
+                        handle_http_stream(
+                            &mut stream,
+                            mode,
+                            &self.state,
+                            deadline,
+                            peer_is_parent
+                        ),
                         Ok(true)
                     ) {
                         return Ok(());
@@ -404,6 +414,7 @@ fn handle_http_stream<S: Read + Write>(
     mode: TransportMode<'_>,
     state: &UiAppState,
     deadline: Instant,
+    peer_is_parent: bool,
 ) -> Result<bool, String> {
     let (header_bytes, leftover) = match read_header_block(stream, deadline) {
         Ok(pair) => pair,
@@ -549,7 +560,16 @@ fn handle_http_stream<S: Read + Write>(
                     return Ok(false);
                 }
             };
-            let reply = state.dispatch_api(endpoint, &body);
+            let reply = match endpoint {
+                ApiEndpoint::MuxTool(tool)
+                    if !peer_is_parent && mux_call_is_orchestrate(tool, &body) =>
+                {
+                    ApiReply::forbidden(format!(
+                        "{tool}: only the OwO Mux that started this server may change hosts, add-ons or agent permissions"
+                    ))
+                }
+                _ => state.dispatch_api(endpoint, &body),
+            };
             let bytes = serde_json::to_vec(&reply.body).map_err(|e| e.to_string())?;
             write_http_response(
                 stream,

@@ -24,7 +24,7 @@ pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src '
 pub const MUX_TOOL_PREFIX: &str = "/api/svc/mux/";
 
 /// OwO Mux control tools the `mux` surface may call; Mux re-validates every argument.
-pub const MUX_SETTINGS_TOOLS: [&str; 13] = [
+pub const MUX_SETTINGS_TOOLS: [&str; 12] = [
     "get_settings",
     "get_state",
     "update_settings",
@@ -32,7 +32,6 @@ pub const MUX_SETTINGS_TOOLS: [&str; 13] = [
     "import_ghostty_config",
     "list_palettes",
     "list_ambients",
-    "list_buddy_sprites",
     "send_toast",
     "get_keep_alive_status",
     "add_remote_host",

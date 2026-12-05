@@ -1,0 +1,5 @@
+{
+  "description": "OwO Hardware Broker (USB CDC VID 0x303A Port 2)",
+  "service": "hardware",
+  "socket_path": "target/s/b-mux-22758-0/hw/control.sock"
+}

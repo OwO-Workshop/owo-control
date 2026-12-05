@@ -621,6 +621,16 @@ const APP_JS: &str = r#"
     await rereadMux(rereadKeys || ['settings']);
   }
 
+  // Number('') is 0 and Number('x') is NaN (sent as null), so refuse both here.
+  function muxNumber(v, label, apply) {
+    const n = Number(v);
+    if (v.trim() === '' || !Number.isFinite(n)) {
+      window.OwOUI.toast(`${label}: enter a number`, 'error');
+      return undefined;
+    }
+    return apply(n);
+  }
+
   function muxSet(patch, label) {
     return muxRun('update_settings', patch, `Saved ${label}`, ['settings']);
   }
@@ -778,7 +788,7 @@ const APP_JS: &str = r#"
       return muxCheckbox(value, set);
     }
     if (typeof value === 'number') {
-      return muxInput('number', value, (v) => set(v.trim() === '' ? null : Number(v)));
+      return muxInput('number', value, (v) => (v.trim() === '' ? set(null) : muxNumber(v, key, set)));
     }
     if (value && typeof value === 'object') {
       const area = el('textarea', 'owo-textarea owo-mono');
@@ -800,7 +810,7 @@ const APP_JS: &str = r#"
     const { card, body } = makeCard('Terminal', `${s.terminal_font_size_px} px`, 'read-only');
     const grid = el('div', 'owo-form-grid');
     grid.appendChild(muxField('Font size (px, 9-28)', muxInput('number', s.terminal_font_size_px,
-      (v) => muxSet({ 'terminal_font_size_px': Number(v) }, 'font size'))));
+      (v) => muxNumber(v, 'font size', (n) => muxSet({ 'terminal_font_size_px': n }, 'font size')))));
     for (const [key, value] of Object.entries(term)) {
       if (key !== 'font_size_px') {
         grid.appendChild(muxField(key.replace(/_/g, ' '), muxTerminalControl(key, value)));
@@ -890,7 +900,7 @@ const APP_JS: &str = r#"
       grid.appendChild(muxToggle(label, n[key], (v) => muxSet({ [key]: v }, label)));
     }
     grid.appendChild(muxField('Auto-dismiss after (s, 2-60)', muxInput('number', n.auto_dismiss_secs,
-      (v) => muxSet({ 'auto_dismiss_secs': Number(v) }, 'auto-dismiss seconds'))));
+      (v) => muxNumber(v, 'auto-dismiss seconds', (n) => muxSet({ 'auto_dismiss_secs': n }, 'auto-dismiss seconds')))));
     for (const [key, kind, label] of MUX_TOAST_COLORS) {
       grid.appendChild(muxColor(label, n[key], effective[kind],
         (v) => muxSet({ [key]: v }, label),

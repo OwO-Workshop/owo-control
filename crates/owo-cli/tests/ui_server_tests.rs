@@ -707,6 +707,70 @@ fn mux_tool_forwards_ctl_call_and_propagates_mux_errors() -> Result<(), Box<dyn 
 }
 
 #[test]
+fn unix_server_refuses_orchestrate_mux_calls_from_peers_other_than_its_parent()
+-> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("og")?;
+    let mux_sock = env.root.join("mux").join("c.sock");
+    point_mux_toml_at(&env, &mux_sock)?;
+    // The fake answers only the one call that is allowed through.
+    let fake = spawn_fake_mux(&mux_sock, vec![Ok(json!({ "updated": true }))])?;
+    let sock_path = env.runtime_dir.join("ui.sock");
+    let server = UiUnixServer::bind(&sock_path, env.ui_state(), Duration::from_secs(10))?;
+    let handle = thread::spawn(move || server.serve());
+    let post = |path: &str, body: &str| {
+        send_unix_request(
+            &sock_path,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: owo-ui\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+
+    // This test process is not the server's parent, like an agent in a Mux PTY.
+    for (path, body) in [
+        (
+            "/api/svc/mux/add_remote_host",
+            r#"{"id":"x","ssh_alias":"x"}"#,
+        ),
+        (
+            "/api/svc/mux/remove_remote_host",
+            r#"{"id":"x","confirm":true}"#,
+        ),
+        (
+            "/api/svc/mux/manage_addon",
+            r#"{"addon":"speak","action":"install"}"#,
+        ),
+        (
+            "/api/svc/mux/update_settings",
+            r#"{"dangerously_skip_permissions":true}"#,
+        ),
+    ] {
+        let reply = post(path, body)?;
+        assert_eq!(reply.status, 403, "{path}");
+        assert!(
+            reply.json()?["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("only the OwO Mux that started this server")),
+            "{path}"
+        );
+    }
+    let customize = post("/api/svc/mux/update_settings", r#"{"debug_mode":true}"#)?;
+    assert_eq!(customize.status, 200);
+
+    let bye = post("/api/bye", "{}")?;
+    assert_eq!(bye.status, 200);
+    handle.join().map_err(|_| "unix server panicked")??;
+    let seen = fake.join().map_err(|_| "fake mux panicked")??;
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0]["params"]["arguments"],
+        json!({ "debug_mode": true })
+    );
+    Ok(())
+}
+
+#[test]
 fn mux_tool_reports_missing_mux_socket_as_503() -> Result<(), Box<dyn Error>> {
     let env = ShortEnv::new("md")?;
     let sock = env.runtime_dir.join("gone.sock");

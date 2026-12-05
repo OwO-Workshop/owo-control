@@ -49,6 +49,12 @@ impl ApiReply {
         }
     }
 
+    /// 403 with a message for the page.
+    #[must_use]
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self::err(403, msg)
+    }
+
     fn err(status: u16, msg: impl Into<String>) -> Self {
         Self {
             status,
@@ -312,4 +318,15 @@ fn mux_control_socket(config_dir: &Path) -> Result<PathBuf, String> {
 fn mux_not_running(err: &IpcError) -> bool {
     matches!(err, IpcError::Io { source, .. }
         if matches!(source.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused))
+}
+
+/// True for Mux calls Mux gates as orchestrate tier: hosts, add-ons, and agent permission bypass.
+#[must_use]
+pub fn mux_call_is_orchestrate(tool: &str, body: &[u8]) -> bool {
+    matches!(
+        tool,
+        "add_remote_host" | "remove_remote_host" | "manage_addon"
+    ) || (tool == "update_settings"
+        && serde_json::from_slice::<Value>(body)
+            .map_or(true, |v| v.get("dangerously_skip_permissions").is_some()))
 }
