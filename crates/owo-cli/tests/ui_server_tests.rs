@@ -1,9 +1,9 @@
 use std::error::Error;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -12,12 +12,12 @@ use owo_cli::ui_api::UiAppState;
 use owo_cli::ui_approvals::{ApprovalDecision, ApprovalKind, ApprovalStatus, ApprovalStore};
 use owo_cli::ui_assets::{embedded_asset, render_index_html};
 use owo_cli::ui_guard::{
-    Denial, MAX_BODY_BYTES, Method, Request, STRICT_CSP, TransportMode, UiSurface,
-    check_json_depth, route, tokens_match, validate_loopback_addr,
+    ApiEndpoint, Denial, MAX_BODY_BYTES, MUX_SETTINGS_TOOLS, Method, Request, Route, STRICT_CSP,
+    TransportMode, UiSurface, check_json_depth, route, tokens_match, validate_loopback_addr,
 };
 use owo_cli::ui_http::{UiLoopbackServer, UiUnixServer};
 use owo_config::{ConfigFile, ensure_secure_dir, write_atomic_secure};
-use owo_ipc::connect_verified;
+use owo_ipc::{UnixIpcListener, connect_verified};
 use serde_json::{Value, json};
 
 struct ShortEnv {
@@ -601,5 +601,321 @@ fn loopback_server_auto_exits_on_idle_timeout_and_rejects_deep_json_and_duplicat
     // Server exits cleanly on idle timeout without /api/bye.
     let join_res = handle.join().map_err(|_| "idle server panicked")?;
     join_res.map_err(|e| format!("idle server error: {e}"))?;
+    Ok(())
+}
+
+type FakeMuxHandle = thread::JoinHandle<Result<Vec<Value>, String>>;
+
+/// Fake OwO Mux `control.sock`: answers one newline JSON-RPC request per reply in `replies`
+/// (`Ok(result)` or `Err((code, message))`) and returns every request it received.
+fn spawn_fake_mux(
+    sock: &Path,
+    replies: Vec<Result<Value, (i64, &'static str)>>,
+) -> Result<FakeMuxHandle, Box<dyn Error>> {
+    let listener = UnixIpcListener::bind(sock)?;
+    Ok(thread::spawn(move || {
+        let mut seen = Vec::new();
+        for reply in replies {
+            let (stream, _peer) = listener.accept_verified().map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut line)
+                .map_err(|e| e.to_string())?;
+            let req: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+            let out = match reply {
+                Ok(result) => json!({ "jsonrpc": "2.0", "id": req["id"], "result": result }),
+                Err((code, message)) => json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": { "code": code, "message": message },
+                }),
+            };
+            (&stream)
+                .write_all(format!("{out}\n").as_bytes())
+                .map_err(|e| e.to_string())?;
+            seen.push(req);
+        }
+        Ok(seen)
+    }))
+}
+
+fn point_mux_toml_at(env: &ShortEnv, sock: &Path) -> Result<(), Box<dyn Error>> {
+    write_atomic_secure(
+        &ConfigFile::Mux.path_in(&env.config_dir),
+        format!("[mcp]\nsocket_path = \"{}\"\n", sock.display()).as_bytes(),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn mux_tool_forwards_ctl_call_and_propagates_mux_errors() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("mx")?;
+    let sock = env.root.join("mux").join("c.sock");
+    point_mux_toml_at(&env, &sock)?;
+    let fake = spawn_fake_mux(
+        &sock,
+        vec![
+            Ok(json!({ "updated": true })),
+            Ok(json!({ "theme_preset": "nord" })),
+            Err((-32602, "unknown theme preset `bogus`")),
+        ],
+    )?;
+    let state = env.ui_state();
+
+    let ok = state.dispatch_api(
+        ApiEndpoint::MuxTool("update_settings"),
+        br#"{"theme_preset":"nord"}"#,
+    );
+    assert_eq!(ok.status, 200, "{}", ok.body);
+    assert_eq!(ok.body, json!({ "updated": true }));
+
+    let empty = state.dispatch_api(ApiEndpoint::MuxTool("get_settings"), b"");
+    assert_eq!(empty.status, 200, "{}", empty.body);
+    assert_eq!(empty.body["theme_preset"], "nord");
+
+    let mux_err = state.dispatch_api(
+        ApiEndpoint::MuxTool("update_settings"),
+        br#"{"theme_preset":"bogus"}"#,
+    );
+    assert_eq!(mux_err.status, 502);
+    assert_eq!(
+        mux_err.body["error"],
+        "update_settings: unknown theme preset `bogus`"
+    );
+
+    let not_object = state.dispatch_api(ApiEndpoint::MuxTool("update_settings"), b"[1]");
+    assert_eq!(not_object.status, 400);
+    assert!(
+        not_object.body["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("must be a JSON object"))
+    );
+
+    let seen = fake.join().map_err(|_| "fake mux panicked")??;
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0]["jsonrpc"], "2.0");
+    assert_eq!(seen[0]["method"], "ctl/call");
+    assert_eq!(
+        seen[0]["params"],
+        json!({ "name": "update_settings", "arguments": { "theme_preset": "nord" } })
+    );
+    assert_eq!(
+        seen[1]["params"],
+        json!({ "name": "get_settings", "arguments": {} })
+    );
+    Ok(())
+}
+
+#[test]
+fn unix_server_refuses_orchestrate_mux_calls_from_peers_other_than_its_parent()
+-> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("og")?;
+    let mux_sock = env.root.join("mux").join("c.sock");
+    point_mux_toml_at(&env, &mux_sock)?;
+    // The fake answers only the one call that is allowed through.
+    let fake = spawn_fake_mux(&mux_sock, vec![Ok(json!({ "updated": true }))])?;
+    let sock_path = env.runtime_dir.join("ui.sock");
+    let server = UiUnixServer::bind(&sock_path, env.ui_state(), Duration::from_secs(10))?;
+    let handle = thread::spawn(move || server.serve());
+    let post = |path: &str, body: &str| {
+        send_unix_request(
+            &sock_path,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: owo-ui\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+
+    // This test process is not the server's parent, like an agent in a Mux PTY.
+    for (path, body) in [
+        (
+            "/api/svc/mux/add_remote_host",
+            r#"{"id":"x","ssh_alias":"x"}"#,
+        ),
+        (
+            "/api/svc/mux/remove_remote_host",
+            r#"{"id":"x","confirm":true}"#,
+        ),
+        (
+            "/api/svc/mux/manage_addon",
+            r#"{"addon":"speak","action":"install"}"#,
+        ),
+        (
+            "/api/svc/mux/update_settings",
+            r#"{"dangerously_skip_permissions":true}"#,
+        ),
+    ] {
+        let reply = post(path, body)?;
+        assert_eq!(reply.status, 403, "{path}");
+        assert!(
+            reply.json()?["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("only the OwO Mux that started this server")),
+            "{path}"
+        );
+    }
+    let customize = post("/api/svc/mux/update_settings", r#"{"debug_mode":true}"#)?;
+    assert_eq!(customize.status, 200);
+
+    let bye = post("/api/bye", "{}")?;
+    assert_eq!(bye.status, 200);
+    handle.join().map_err(|_| "unix server panicked")??;
+    let seen = fake.join().map_err(|_| "fake mux panicked")??;
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0]["params"]["arguments"],
+        json!({ "debug_mode": true })
+    );
+    Ok(())
+}
+
+#[test]
+fn mux_tool_reports_missing_mux_socket_as_503() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("md")?;
+    let sock = env.runtime_dir.join("gone.sock");
+    point_mux_toml_at(&env, &sock)?;
+    let reply = env
+        .ui_state()
+        .dispatch_api(ApiEndpoint::MuxTool("get_settings"), b"{}");
+    assert_eq!(reply.status, 503, "{}", reply.body);
+    let msg = reply.body["error"].as_str().ok_or("missing error")?;
+    assert!(msg.starts_with("OwO Mux is not running ("), "{msg}");
+    assert!(msg.contains("gone.sock"), "{msg}");
+    Ok(())
+}
+
+#[test]
+fn guard_routes_only_allowlisted_mux_tools() {
+    let tok = "0123456789abcdef0123456789abcdef";
+    let mode = TransportMode::Loopback {
+        port: 4321,
+        token: tok,
+    };
+    let post = Request {
+        method: Method::Post,
+        target: "/api/svc/mux/update_settings",
+        host_header: Some("127.0.0.1:4321"),
+        origin_header: Some("http://127.0.0.1:4321"),
+        token_header: Some(tok),
+        content_length_header: Some("2"),
+        has_transfer_encoding: false,
+    };
+    assert_eq!(
+        route(&post, mode),
+        Ok(Route::Api {
+            endpoint: ApiEndpoint::MuxTool("update_settings"),
+            body_length: 2,
+        })
+    );
+    for tool in MUX_SETTINGS_TOOLS {
+        let target = format!("/api/svc/mux/{tool}");
+        let req = Request {
+            target: &target,
+            ..post
+        };
+        assert!(route(&req, mode).is_ok(), "expected {tool} to route");
+    }
+    for bad in [
+        "/api/svc/mux/quit",
+        "/api/svc/mux/send_keys",
+        "/api/svc/mux/",
+        "/api/svc/mux/get_settings/x",
+        "/api/svc/mux/../config",
+        "/api/svc/speak/get_settings",
+    ] {
+        let req = Request {
+            target: bad,
+            ..post
+        };
+        assert_eq!(route(&req, mode), Err(Denial::NotFound), "{bad}");
+    }
+    let get = Request {
+        method: Method::Get,
+        content_length_header: None,
+        ..post
+    };
+    assert_eq!(route(&get, mode), Err(Denial::NotFound));
+    let no_tok = Request {
+        token_header: None,
+        ..post
+    };
+    assert_eq!(route(&no_tok, mode), Err(Denial::Forbidden));
+    let over = (MAX_BODY_BYTES + 1).to_string();
+    let too_big = Request {
+        content_length_header: Some(&over),
+        ..post
+    };
+    assert_eq!(route(&too_big, mode), Err(Denial::PayloadTooLarge));
+    let unix_evil_origin = Request {
+        origin_header: Some("http://evil.example"),
+        ..post
+    };
+    assert_eq!(
+        route(&unix_evil_origin, TransportMode::UnixSocket),
+        Err(Denial::Forbidden)
+    );
+}
+
+#[test]
+fn mux_surface_js_edits_every_issue_listed_setting() -> Result<(), Box<dyn Error>> {
+    let asset = embedded_asset("app.js").ok_or("missing app.js")?;
+    let js = std::str::from_utf8(asset.bytes)?;
+    // owo-control#18: every setting the GPUI Settings window had must stay editable.
+    let required = [
+        "icon_pack",
+        "apply_to_all",
+        "local_buddy_pack",
+        "theme_preset",
+        "attention_color",
+        "show_inline_buddies",
+        "default_sidebar_mode",
+        "ambient_visible",
+        "ambient_preset",
+        "terminal",
+        "terminal_font_size_px",
+        "reset_terminal_defaults",
+        "speak_tab_mode",
+        "control_tile_hidden",
+        "status_bar",
+        "visible",
+        "show_context_window",
+        "show_5h_quota",
+        "show_7d_quota",
+        "show_pace",
+        "show_subagents",
+        "show_system_summary",
+        "dangerously_skip_permissions",
+        "confirm_close_session",
+        "keep_alive_enabled",
+        "debug_mode",
+        "toast_enabled",
+        "bell_enabled",
+        "auto_dismiss",
+        "auto_dismiss_secs",
+        "notify_on_attention",
+        "notify_on_error",
+        "notify_on_info",
+        "toast_info_color",
+        "toast_attention_color",
+        "toast_error_color",
+        "toast_success_color",
+        "update_settings",
+        "import_ghostty_config",
+        "send_toast",
+        "get_keep_alive_status",
+        "manage_addon",
+        "add_remote_host",
+        "remove_remote_host",
+    ];
+    let missing: Vec<&str> = required
+        .iter()
+        .copied()
+        .filter(|key| !js.contains(&format!("'{key}'")))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "mux surface JS lost settings: {missing:?}"
+    );
     Ok(())
 }

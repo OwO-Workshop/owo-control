@@ -20,6 +20,25 @@ const MAX_STATIC_PATH_LENGTH: usize = 160;
 /// Strict Content-Security-Policy emitted on every `owo ui` response (`.owo-spec/ui-kit/README.md`).
 pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
+/// Route prefix forwarding one OwO Mux settings tool to Mux's `control.sock` as `ctl/call`.
+pub const MUX_TOOL_PREFIX: &str = "/api/svc/mux/";
+
+/// OwO Mux control tools the `mux` surface may call; Mux re-validates every argument.
+pub const MUX_SETTINGS_TOOLS: [&str; 12] = [
+    "get_settings",
+    "get_state",
+    "update_settings",
+    "list_terminal_themes",
+    "import_ghostty_config",
+    "list_palettes",
+    "list_ambients",
+    "send_toast",
+    "get_keep_alive_status",
+    "add_remote_host",
+    "remove_remote_host",
+    "manage_addon",
+];
+
 /// Strict compile-time enum of supported `owo ui` surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiSurface {
@@ -141,6 +160,8 @@ pub enum ApiEndpoint {
     ApproveStage,
     ApproveConfirm,
     Bye,
+    /// One allowlisted OwO Mux control tool from [`MUX_SETTINGS_TOOLS`].
+    MuxTool(&'static str),
 }
 
 /// Validated route returned by [`route`].
@@ -253,6 +274,7 @@ pub fn route(req: &Request<'_>, mode: TransportMode<'_>) -> Result<Route, Denial
             (Method::Post, "/api/approve/stage") => (ApiEndpoint::ApproveStage, true),
             (Method::Post, "/api/approve/confirm") => (ApiEndpoint::ApproveConfirm, true),
             (Method::Post, "/api/bye") => (ApiEndpoint::Bye, true),
+            (Method::Post, _) if path.starts_with(MUX_TOOL_PREFIX) => (mux_tool(path)?, true),
             (Method::Get | Method::Post, _) => return Err(Denial::NotFound),
             (Method::Other, _) => return Err(Denial::MethodNotAllowed),
         };
@@ -282,6 +304,15 @@ pub fn route(req: &Request<'_>, mode: TransportMode<'_>) -> Result<Route, Denial
         Method::Post => Err(Denial::NotFound),
         Method::Other => Err(Denial::MethodNotAllowed),
     }
+}
+
+fn mux_tool(path: &str) -> Result<ApiEndpoint, Denial> {
+    let name = path.get(MUX_TOOL_PREFIX.len()..).unwrap_or_default();
+    MUX_SETTINGS_TOOLS
+        .iter()
+        .find(|tool| **tool == name)
+        .map(|tool| ApiEndpoint::MuxTool(tool))
+        .ok_or(Denial::NotFound)
 }
 
 /// Validates Host (anti-DNS-rebinding) and Origin headers according to active transport.
