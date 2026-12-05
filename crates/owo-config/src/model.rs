@@ -327,21 +327,13 @@ pub fn validate_mux_app_preset(id: &str, preset: &MuxAppPreset) -> Result<(), Co
                 message: "argument exceeds maxLength 4096".into(),
             });
         }
-        if has_control_byte(arg) {
+        if arg.contains('\0') {
             return Err(ConfigError::SchemaViolation {
                 file: "mux.toml".into(),
                 json_path: arg_path,
-                message: "argument contains NUL or control characters".into(),
+                message: "argument contains a NUL byte".into(),
             });
         }
-        if contains_shell_arg_metachar(arg) {
-            return Err(ConfigError::SchemaViolation {
-                file: "mux.toml".into(),
-                json_path: arg_path,
-                message: "argument contains disallowed shell metacharacters (argv-only)".into(),
-            });
-        }
-        validate_no_traversal(Path::new(arg))?;
         check_no_secret(arg, &arg_path)?;
     }
 
@@ -445,13 +437,6 @@ fn is_disallowed_target_char(c: char) -> bool {
     )
 }
 
-fn contains_shell_arg_metachar(arg: &str) -> bool {
-    arg.contains("$(")
-        || arg
-            .bytes()
-            .any(|b| matches!(b, b';' | b'|' | b'&' | b'`' | b'>' | b'<'))
-}
-
 fn validate_mux_app_command(cmd: &str, json_path: &str) -> Result<(), ConfigError> {
     let count = cmd.chars().count();
     if !(2..=1024).contains(&count) {
@@ -486,7 +471,10 @@ fn validate_mux_app_command(cmd: &str, json_path: &str) -> Result<(), ConfigErro
             message: "command path must name an executable or .app bundle".into(),
         });
     }
-    let is_app_bundle = rest.len() > 4 && rest[rest.len() - 4..].eq_ignore_ascii_case(".app");
+    let is_app_bundle = rest.len() > 4
+        && rest
+            .get(rest.len() - 4..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".app"));
     if rest
         .chars()
         .any(|c| is_disallowed_cmd_char(c) || (!is_app_bundle && c == ' '))
@@ -554,57 +542,37 @@ fn reject_shell_command_invocation(
         });
     }
 
+    // Fail closed on env: any -S/--split-string, or any shell followed later by -c/--command,
+    // anywhere in argv (covers value-taking flags like -P/-u, flag clusters, and nested env).
     if base == "env" {
-        let mut idx = 0;
-        while idx < args.len() {
-            let a = &args[idx];
-            if a == "--" {
-                idx += 1;
-                break;
-            }
-            if a == "-S"
-                || a == "--split-string"
+        let split_string = args.iter().any(|a| {
+            a == "--split-string"
                 || a.starts_with("--split-string=")
                 || (a.starts_with('-')
                     && !a.starts_with("--")
                     && a[1..].bytes().all(|b| b.is_ascii_alphabetic())
                     && a[1..].contains('S'))
-            {
-                return Err(ConfigError::SchemaViolation {
-                    file: "mux.toml".into(),
-                    json_path: json_path.into(),
-                    message: "env -S/--split-string is disallowed in [mux.apps.*]".into(),
-                });
-            }
-            if a == "-u" || a == "--unset" || a == "-C" || a == "--chdir" {
-                idx += 2;
-                continue;
-            }
-            if a.starts_with('-') || a.contains('=') {
-                idx += 1;
-                continue;
-            }
-            break;
+        });
+        if split_string {
+            return Err(ConfigError::SchemaViolation {
+                file: "mux.toml".into(),
+                json_path: json_path.into(),
+                message: "env -S/--split-string is disallowed in [mux.apps.*]".into(),
+            });
         }
-        if let Some(target) = args.get(idx) {
-            let target_base = target
-                .rsplit('/')
-                .next()
-                .unwrap_or(target)
-                .to_ascii_lowercase();
-            let remaining = &args[idx + 1..];
-            if target_base == "env" {
-                return reject_shell_command_invocation(target, remaining, json_path);
-            }
-            if is_shell_binary(&target_base) && remaining.iter().any(|a| is_shell_exec_flag(a)) {
-                return Err(ConfigError::SchemaViolation {
-                    file: "mux.toml".into(),
-                    json_path: json_path.into(),
-                    message: format!(
-                        "env-wrapped shell invocation ({target_base} -c/--command) is disallowed in [mux.apps.*]"
-                    ),
-                });
-            }
+        let wrapped_shell = args.iter().enumerate().find_map(|(idx, a)| {
+            let target_base = a.rsplit('/').next().unwrap_or(a).to_ascii_lowercase();
+            (is_shell_binary(&target_base) && args[idx + 1..].iter().any(|r| is_shell_exec_flag(r)))
+                .then_some(target_base)
+        });
+        if let Some(target_base) = wrapped_shell {
+            return Err(ConfigError::SchemaViolation {
+                file: "mux.toml".into(),
+                json_path: json_path.into(),
+                message: format!(
+                    "env-wrapped shell invocation ({target_base} -c/--command) is disallowed in [mux.apps.*]"
+                ),
+            });
         }
     }
 

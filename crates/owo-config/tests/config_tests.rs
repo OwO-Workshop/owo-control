@@ -556,6 +556,8 @@ fn mux_apps_rejects_shell_invocations_metacharacters_traversal_and_invalid_ids()
         ("/usr/bin/env", vec!["-i", "FOO=1", "bash", "-c", "id"]),
         ("/usr/bin/env", vec!["env", "zsh", "-c", "id"]),
         ("/usr/bin/env", vec!["-S", "sh -c id"]),
+        ("/usr/bin/env", vec!["-P", "/bin", "sh", "-c", "id"]),
+        ("/usr/bin/env", vec!["-iu", "FOO", "/bin/sh", "-c", "id"]),
     ] {
         let preset = MuxAppPreset {
             title: "Shell Attempt".into(),
@@ -595,24 +597,37 @@ fn mux_apps_rejects_shell_invocations_metacharacters_traversal_and_invalid_ids()
         );
     }
 
-    // 3. Shell metacharacters and .. traversal in args
-    for bad_arg in [
+    // 3. Args are argv-only (never shell-interpreted): schema-legal args must load.
+    for ok_arg in [
         "foo;bar",
-        "a|b",
-        "a&&b",
-        "`id`",
-        "$(whoami)",
+        "--url=https://example.invalid/?a=1&b=2",
         "out>file",
-        "in<file",
-        "../secret",
-        "/etc/../passwd",
+        "../relative",
+        "a\\tb",
     ] {
         let toml = format!(
-            "schema_version = 1\n[mux.apps.bad]\ntitle = \"Bad\"\ncommand = \"/usr/local/bin/tool\"\nargs = [\"{bad_arg}\"]\n"
+            "schema_version = 1\n[mux.apps.ok]\ntitle = \"Ok\"\ncommand = \"/usr/local/bin/tool\"\nargs = [\"{ok_arg}\"]\n"
         );
         assert!(
-            parse_and_validate_toml(ConfigFile::Mux, &toml).is_err(),
-            "expected arg rejection for {bad_arg}"
+            parse_and_validate_toml(ConfigFile::Mux, &toml).is_ok(),
+            "expected argv arg acceptance for {ok_arg}"
+        );
+    }
+
+    // 3b. Multibyte command paths are validated without panicking.
+    for cmd in ["/€ab", "/€€", "/ab€€"] {
+        let preset = MuxAppPreset {
+            title: "Unicode".into(),
+            command: cmd.into(),
+            args: Vec::new(),
+            bundle_id: None,
+            app_name: None,
+            folder: None,
+            dock: true,
+        };
+        assert!(
+            validate_mux_app_preset("unicode", &preset).is_ok(),
+            "expected multibyte command acceptance for {cmd}"
         );
     }
 

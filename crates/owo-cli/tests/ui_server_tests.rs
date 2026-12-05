@@ -606,6 +606,17 @@ fn approval_store_persists_0600_and_deny_fails_closed() -> Result<(), Box<dyn Er
     );
     let reloaded = store.get(&exp_card.id)?;
     assert_eq!(reloaded.status, ApprovalStatus::Expired);
+
+    // [mux.apps.*] edits must go through the danger-gated SetMuxApp/RemoveMuxApp cards
+    assert!(
+        store
+            .stage(ApprovalKind::ConfigSet {
+                file: "mux".into(),
+                key: "mux.apps.editor.command".into(),
+                value: "/bin/sh".into(),
+            })
+            .is_err()
+    );
     Ok(())
 }
 
