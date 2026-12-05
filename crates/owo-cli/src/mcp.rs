@@ -1229,7 +1229,7 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
                         "args": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Optional explicit argv array (no shell metacharacters)."
+                            "description": "Optional explicit argv array passed without shell interpretation (no NUL bytes)."
                         },
                         "bundle_id": { "type": "string", "description": "Optional macOS bundle identifier." },
                         "app_name": { "type": "string", "description": "Optional desktop application display name." },
