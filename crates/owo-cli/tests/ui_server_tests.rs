@@ -603,3 +603,169 @@ fn loopback_server_auto_exits_on_idle_timeout_and_rejects_deep_json_and_duplicat
     join_res.map_err(|e| format!("idle server error: {e}"))?;
     Ok(())
 }
+
+#[test]
+fn mux_apps_api_crud_round_trip_over_loopback_and_unix_with_strict_csp()
+-> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("ma")?;
+
+    // 1. Verify embedded UI assets for `owo ui mux` have External App Sessions, zero inline style=, zero external URLs.
+    let mux_html = render_index_html(UiSurface::Mux, "owo_brass");
+    assert!(mux_html.contains("data-owo-surface=\"mux\""));
+    assert!(!mux_html.contains("style="));
+    assert!(!mux_html.contains("http://"));
+    assert!(!mux_html.contains("https://"));
+
+    let app_js = embedded_asset("app.js").ok_or("missing embedded app.js")?;
+    let app_js_str = std::str::from_utf8(app_js.bytes)?;
+    assert!(app_js_str.contains("External App Sessions"));
+    assert!(app_js_str.contains("/api/mux/apps"));
+    assert!(app_js_str.contains("/api/mux/apps/set"));
+    assert!(app_js_str.contains("/api/mux/apps/remove"));
+    assert!(!app_js_str.contains("style="));
+    assert!(!app_js_str.contains(".style."));
+    assert!(!app_js_str.contains("http://"));
+    assert!(!app_js_str.contains("https://"));
+
+    // 2. Loopback token-guarded CRUD round-trip
+    let server = UiLoopbackServer::bind_ephemeral(env.ui_state(), Duration::from_secs(10))?;
+    let port = server.port();
+    let token = server.token().to_string();
+    let handle = thread::spawn(move || server.serve());
+
+    // Missing token on GET /api/mux/apps -> 403
+    let r_unauth = send_tcp_request(
+        port,
+        &format!(
+            "GET /api/mux/apps HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )?;
+    assert_eq!(r_unauth.status, 403);
+    assert_eq!(r_unauth.header("content-security-policy"), Some(STRICT_CSP));
+
+    // Initial GET /api/mux/apps -> empty object
+    let r_empty = send_tcp_request(
+        port,
+        &format!(
+            "GET /api/mux/apps HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\nConnection: close\r\n\r\n"
+        ),
+    )?;
+    assert_eq!(r_empty.status, 200);
+    assert_eq!(r_empty.header("content-security-policy"), Some(STRICT_CSP));
+    assert_eq!(r_empty.json()?["apps"], json!({}));
+
+    // Shell -c attempt rejected with 400 before touching disk
+    let bad_body = serde_json::to_string(&json!({
+        "id": "bad-shell",
+        "title": "Bad",
+        "command": "/bin/sh",
+        "args": ["-c", "id"]
+    }))?;
+    let r_bad = send_tcp_request(
+        port,
+        &format!(
+            "POST /api/mux/apps/set HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_body}",
+            bad_body.len()
+        ),
+    )?;
+    assert_eq!(r_bad.status, 400);
+    assert!(!ConfigFile::Mux.path_in(&env.config_dir).exists());
+
+    // Valid POST /api/mux/apps/set writes 0600 mux.toml
+    let set_body = serde_json::to_string(&json!({
+        "id": "editor",
+        "title": "Code Editor",
+        "command": "/Applications/Example Editor.app",
+        "args": ["--new-window"],
+        "bundle_id": "com.example.editor",
+        "app_name": "Example Editor",
+        "folder": "Tools",
+        "dock": true
+    }))?;
+    let r_set = send_tcp_request(
+        port,
+        &format!(
+            "POST /api/mux/apps/set HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{set_body}",
+            set_body.len()
+        ),
+    )?;
+    assert_eq!(r_set.status, 200);
+    let mux_path = ConfigFile::Mux.path_in(&env.config_dir);
+    assert_eq!(
+        fs::symlink_metadata(&mux_path)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    // GET /api/mux/apps reflects newly added preset
+    let r_list = send_tcp_request(
+        port,
+        &format!(
+            "GET /api/mux/apps HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\nConnection: close\r\n\r\n"
+        ),
+    )?;
+    assert_eq!(r_list.status, 200);
+    let listed = r_list.json()?;
+    assert_eq!(listed["apps"]["editor"]["title"], json!("Code Editor"));
+    assert_eq!(
+        listed["apps"]["editor"]["command"],
+        json!("/Applications/Example Editor.app")
+    );
+
+    let r_bye = send_tcp_request(
+        port,
+        &format!(
+            "POST /api/bye HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ),
+    )?;
+    assert_eq!(r_bye.status, 200);
+    handle
+        .join()
+        .map_err(|_| "loopback server panicked")?
+        .map_err(|e| format!("loopback server error: {e}"))?;
+
+    // 3. AF_UNIX 0600 transport CRUD + remove round-trip
+    let sock_path = env.runtime_dir.join("ui-mux.sock");
+    let ux_server = UiUnixServer::bind(&sock_path, env.ui_state(), Duration::from_secs(10))?;
+    let ux_sock = sock_path.clone();
+    let ux_handle = thread::spawn(move || ux_server.serve());
+
+    let r_ux_html = send_unix_request(
+        &ux_sock,
+        "GET /mux HTTP/1.1\r\nHost: owo-ui\r\nConnection: close\r\n\r\n",
+    )?;
+    assert_eq!(r_ux_html.status, 200);
+    assert_eq!(
+        r_ux_html.header("content-security-policy"),
+        Some(STRICT_CSP)
+    );
+    assert!(std::str::from_utf8(&r_ux_html.body)?.contains("data-owo-surface=\"mux\""));
+
+    let rm_body = serde_json::to_string(&json!({ "id": "editor" }))?;
+    let r_ux_rm = send_unix_request(
+        &ux_sock,
+        &format!(
+            "POST /api/mux/apps/remove HTTP/1.1\r\nHost: owo-ui\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rm_body}",
+            rm_body.len()
+        ),
+    )?;
+    assert_eq!(r_ux_rm.status, 200);
+    assert_eq!(r_ux_rm.json()?["removed"], json!(true));
+
+    let r_ux_after = send_unix_request(
+        &ux_sock,
+        "GET /api/mux/apps HTTP/1.1\r\nHost: owo-ui\r\nConnection: close\r\n\r\n",
+    )?;
+    assert_eq!(r_ux_after.status, 200);
+    assert_eq!(r_ux_after.json()?["apps"], json!({}));
+
+    let r_ux_bye = send_unix_request(
+        &ux_sock,
+        "POST /api/bye HTTP/1.1\r\nHost: owo-ui\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )?;
+    assert_eq!(r_ux_bye.status, 200);
+    ux_handle
+        .join()
+        .map_err(|_| "unix server panicked")?
+        .map_err(|e| format!("unix server error: {e}"))?;
+    Ok(())
+}

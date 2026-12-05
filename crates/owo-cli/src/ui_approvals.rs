@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use owo_config::{
-    ConfigFile, ensure_secure_dir, read_secure_string, set_config_key, write_atomic_secure,
+    ConfigFile, MuxAppPreset, ensure_secure_dir, read_secure_string, remove_mux_app,
+    set_config_key, upsert_mux_app, validate_mux_app_id, validate_mux_app_preset,
+    write_atomic_secure,
 };
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +61,13 @@ pub enum ApprovalKind {
         file: String,
         key: String,
         value: String,
+    },
+    SetMuxApp {
+        id: String,
+        preset: MuxAppPreset,
+    },
+    RemoveMuxApp {
+        id: String,
     },
 }
 
@@ -445,6 +454,55 @@ fn validate_and_describe(kind: ApprovalKind) -> Result<CardDescriptor, String> {
                 },
             ))
         }
+        ApprovalKind::SetMuxApp { id, preset } => {
+            validate_mux_app_preset(&id, &preset).map_err(|e| e.to_string())?;
+            let mut argv = Vec::with_capacity(1 + preset.args.len());
+            argv.push(preset.command.clone());
+            argv.extend(preset.args.iter().cloned());
+
+            let mut diff_lines = vec![
+                "@@ ~/.config/owo/mux.toml @@".to_string(),
+                format!("+ [mux.apps.{id}]"),
+                format!("+ title = {:?}", preset.title),
+                format!("+ command = {:?}", preset.command),
+                format!("+ args = {:?}", preset.args),
+            ];
+            if let Some(ref bundle_id) = preset.bundle_id {
+                diff_lines.push(format!("+ bundle_id = {:?}", bundle_id));
+            }
+            if let Some(ref app_name) = preset.app_name {
+                diff_lines.push(format!("+ app_name = {:?}", app_name));
+            }
+            if let Some(ref folder) = preset.folder {
+                diff_lines.push(format!("+ folder = {:?}", folder));
+            }
+            diff_lines.push(format!("+ dock = {}", preset.dock));
+
+            Ok((
+                format!("Set Mux App '{id}'"),
+                "mux.toml".into(),
+                "Human confirmation required before registering an executable [mux.apps.*] launcher in ~/.config/owo/mux.toml (0600).".into(),
+                format!("~/.config/owo/mux.toml · [mux.apps.{id}] · argv={argv:?}"),
+                diff_lines,
+                true,
+                ApprovalKind::SetMuxApp { id, preset },
+            ))
+        }
+        ApprovalKind::RemoveMuxApp { id } => {
+            validate_mux_app_id(&id).map_err(|e| e.to_string())?;
+            Ok((
+                format!("Remove Mux App '{id}'"),
+                "mux.toml".into(),
+                "Human confirmation required before removing a [mux.apps.*] launcher from ~/.config/owo/mux.toml (0600).".into(),
+                format!("~/.config/owo/mux.toml · remove [mux.apps.{id}]"),
+                vec![
+                    "@@ ~/.config/owo/mux.toml @@".into(),
+                    format!("- [mux.apps.{id}]"),
+                ],
+                true,
+                ApprovalKind::RemoveMuxApp { id },
+            ))
+        }
     }
 }
 
@@ -479,6 +537,21 @@ fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<Str
             }
             set_config_key(config_dir, cfg_file, key, value).map_err(|e| e.to_string())?;
             Ok(format!("updated {}: {key} = {value}", cfg_file.filename()))
+        }
+        ApprovalKind::SetMuxApp { id, preset } => {
+            validate_mux_app_preset(id, preset).map_err(|e| e.to_string())?;
+            upsert_mux_app(config_dir, id, preset).map_err(|e| e.to_string())?;
+            Ok(format!(
+                "updated ~/.config/owo/mux.toml: [mux.apps.{id}] ({})",
+                preset.command
+            ))
+        }
+        ApprovalKind::RemoveMuxApp { id } => {
+            validate_mux_app_id(id).map_err(|e| e.to_string())?;
+            remove_mux_app(config_dir, id).map_err(|e| e.to_string())?;
+            Ok(format!(
+                "removed [mux.apps.{id}] from ~/.config/owo/mux.toml"
+            ))
         }
     }
 }

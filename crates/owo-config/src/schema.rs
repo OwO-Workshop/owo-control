@@ -6,6 +6,7 @@ use serde_json::{Map, Number, Value};
 use toml_edit::{DocumentMut, Item, TableLike, Value as TomlValue};
 
 use crate::error::ConfigError;
+use crate::model::{MuxApps, validate_mux_app_preset};
 use crate::paths::ConfigFile;
 use crate::secrets::{scan_json_for_secrets, scan_raw_text_for_secrets};
 
@@ -86,6 +87,19 @@ pub fn parse_and_validate_toml(
 
     let schema = parsed_schema(file)?;
     validate_against_schema(fname, schema, schema, &json_val, "$", false)?;
+
+    if file == ConfigFile::Mux
+        && let Some(mux_ns) = json_val.get("mux")
+    {
+        let parsed: MuxApps =
+            serde_json::from_value(mux_ns.clone()).map_err(|err| ConfigError::Decode {
+                file: fname.to_string(),
+                message: err.to_string(),
+            })?;
+        for (id, preset) in &parsed.apps {
+            validate_mux_app_preset(id, preset)?;
+        }
+    }
 
     Ok((doc, json_val))
 }
@@ -238,6 +252,25 @@ fn validate_against_schema(
         Value::Array(arr) => validate_array(file, root, obj, arr, path)?,
         Value::Object(map) => validate_object(file, root, obj, map, path, inherit_no_additional)?,
         Value::Null | Value::Bool(_) => {}
+    }
+
+    if let Some(Value::Array(branches)) = obj.get("anyOf") {
+        let matched = branches.iter().any(|branch| {
+            validate_against_schema(file, root, branch, instance, path, false).is_ok()
+        });
+        if !matched {
+            return Err(ConfigError::SchemaViolation {
+                file: file.to_string(),
+                json_path: path.to_string(),
+                message: "value did not match any 'anyOf' branch".into(),
+            });
+        }
+    }
+
+    if let Some(Value::Array(branches)) = obj.get("allOf") {
+        for branch in branches {
+            validate_against_schema(file, root, branch, instance, path, false)?;
+        }
     }
 
     if let Some(Value::Array(branches)) = obj.get("oneOf") {
