@@ -148,7 +148,7 @@ const APP_JS: &str = r#"
 
   const SURFACES = [
     { id: 'config', label: 'Config', subtitle: 'Shared hub configuration (~/.config/owo/owo.toml)' },
-    { id: 'mux', label: 'OwO Mux', subtitle: 'Agent cockpit overlay, socket status & policy' },
+    { id: 'mux', label: 'OwO Mux', subtitle: 'Live OwO Mux settings over its 0600 control socket' },
     { id: 'speak', label: 'OwO Speak', subtitle: 'Dictation overlay, Touch ID policy & vault status' },
     { id: 'hardware', label: 'Hardware', subtitle: 'USB CDC broker, OwO Terminal & OwO Pad controls' },
     { id: 'harness', label: 'Harness', subtitle: 'Zone A workspace ($OWO_HOME) & read-only skills' },
@@ -179,8 +179,10 @@ const APP_JS: &str = r#"
     const hash = typeof window !== 'undefined' ? window.location.hash : '';
     let token = null;
     if (hash && hash.startsWith('#t=')) {
-      const candidate = hash.slice(3).trim();
-      if (/^[0-9a-f]{32,128}$/i.test(candidate)) {
+      // `#t=<token>/<tab>` hands off the token and keeps the deep link as `#/<tab>`.
+      const parts = /^([0-9a-f]{32,128})(\/[a-z]+)?$/i.exec(hash.slice(3).trim());
+      if (parts) {
+        const candidate = parts[1];
         token = candidate;
         try {
           window.sessionStorage.setItem(STORAGE_KEY, candidate);
@@ -188,7 +190,7 @@ const APP_JS: &str = r#"
           // Ignore restricted storage contexts.
         }
         try {
-          window.history.replaceState(null, '', window.location.pathname);
+          window.history.replaceState(null, '', window.location.pathname + (parts[2] ? `#${parts[2]}` : ''));
         } catch (_err) {
           // Ignore restricted history APIs.
         }
@@ -313,6 +315,7 @@ const APP_JS: &str = r#"
     state.config = configRes;
     state.doctor = doctorRes;
     state.approvals = approveRes && Array.isArray(approveRes.approvals) ? approveRes.approvals : [];
+    mux.loaded = false;
 
     const transportEl = document.getElementById('owo-transport-pill');
     if (transportEl) {
@@ -513,6 +516,523 @@ const APP_JS: &str = r#"
     }
   }
 
+  const MUX_TABS = [
+    { id: 'appearance', label: 'Appearance' },
+    { id: 'terminal', label: 'Terminal' },
+    { id: 'workspace', label: 'Workspace' },
+    { id: 'alerts', label: 'Alerts' },
+    { id: 'hosts', label: 'Hosts' },
+  ];
+
+  const MUX_READS = {
+    settings: 'get_settings',
+    state: 'get_state',
+    palettes: 'list_palettes',
+    ambients: 'list_ambients',
+    themes: 'list_terminal_themes',
+    keepAlive: 'get_keep_alive_status',
+  };
+
+  const MUX_ICON_PACKS = [
+    { id: 'owo_standard', label: 'OwO Standard' },
+    { id: 'agent', label: 'Agent (matches each Session)' },
+  ];
+
+  const MUX_ADDONS = ['speak', 'control', 'hardware', 'harness'];
+
+  const MUX_STATUS_BAR = [
+    ['visible', 'Show status bar'],
+    ['show_context_window', 'Context window'],
+    ['show_5h_quota', '5h quota'],
+    ['show_7d_quota', '7d quota'],
+    ['show_pace', 'Pace'],
+    ['show_subagents', 'Subagents'],
+    ['show_system_summary', 'System summary'],
+  ];
+
+  const MUX_NOTIFY_TOGGLES = [
+    ['toast_enabled', 'Show toasts'],
+    ['bell_enabled', 'macOS Bell'],
+    ['auto_dismiss', 'Auto-dismiss toasts'],
+    ['notify_on_attention', 'Notify on needs-attention'],
+    ['notify_on_error', 'Notify on error'],
+    ['notify_on_info', 'Notify on info'],
+  ];
+
+  const MUX_TOAST_COLORS = [
+    ['toast_info_color', 'info', 'Info toast color'],
+    ['toast_attention_color', 'attention', 'Attention toast color'],
+    ['toast_error_color', 'error', 'Error toast color'],
+    ['toast_success_color', 'success', 'Success toast color'],
+  ];
+
+  // Terminal fields whose JSON type alone does not say which values Mux accepts.
+  const MUX_TERMINAL_CHOICES = {
+    cursor_style: ['block', 'bar', 'underline', 'block_hollow'],
+    clipboard_write_policy: ['allow', 'deny'],
+    cursor_blink: [null, true, false],
+  };
+
+  const mux = { loaded: false, loading: false, data: {}, errors: {} };
+
+  function muxTab() {
+    const m = /^#\/([a-z]+)$/.exec(window.location.hash || '');
+    return m && MUX_TABS.some((t) => t.id === m[1]) ? m[1] : 'appearance';
+  }
+
+  function muxCall(tool, args) {
+    return window.OwOUI.call(`/api/svc/mux/${tool}`, args || {});
+  }
+
+  async function loadMux() {
+    const keys = Object.keys(MUX_READS);
+    const results = await Promise.allSettled(keys.map((k) => muxCall(MUX_READS[k])));
+    mux.data = {};
+    mux.errors = {};
+    keys.forEach((k, i) => {
+      if (results[i].status === 'fulfilled') {
+        mux.data[k] = results[i].value;
+      } else {
+        mux.errors[k] = results[i].reason;
+      }
+    });
+    mux.loaded = true;
+  }
+
+  async function rereadMux(keys) {
+    for (const k of keys) {
+      try {
+        mux.data[k] = await muxCall(MUX_READS[k]);
+        delete mux.errors[k];
+      } catch (err) {
+        mux.errors[k] = err;
+      }
+    }
+    renderMain();
+  }
+
+  async function muxRun(tool, args, okMessage, rereadKeys) {
+    try {
+      await muxCall(tool, args);
+      window.OwOUI.toast(okMessage, 'ok');
+    } catch (err) {
+      window.OwOUI.toast(err.message, 'error');
+    }
+    await rereadMux(rereadKeys || ['settings']);
+  }
+
+  function muxSet(patch, label) {
+    return muxRun('update_settings', patch, `Saved ${label}`, ['settings']);
+  }
+
+  function muxField(label, control) {
+    const wrap = el('label', 'owo-field');
+    wrap.appendChild(el('span', 'owo-label', label));
+    wrap.appendChild(control);
+    return wrap;
+  }
+
+  function muxCheckbox(checked, onChange) {
+    const input = el('input');
+    input.type = 'checkbox';
+    input.checked = Boolean(checked);
+    input.addEventListener('change', () => onChange(input.checked));
+    return input;
+  }
+
+  function muxToggle(label, checked, onChange) {
+    const wrap = el('label', 'owo-row');
+    wrap.appendChild(muxCheckbox(checked, onChange));
+    wrap.appendChild(el('span', '', label));
+    return wrap;
+  }
+
+  // Options carry JSON-encoded values so null and boolean choices survive the <select> round trip.
+  function muxSelect(options, value, onChange) {
+    const sel = el('select', 'owo-select');
+    const current = JSON.stringify(value === undefined ? null : value);
+    let matched = false;
+    for (const o of options) {
+      const opt = el('option', '', o.label);
+      opt.value = JSON.stringify(o.id);
+      if (opt.value === current) {
+        opt.selected = true;
+        matched = true;
+      }
+      sel.appendChild(opt);
+    }
+    if (!matched) {
+      const opt = el('option', '', `${value} (current)`);
+      opt.value = current;
+      opt.selected = true;
+      sel.insertBefore(opt, sel.firstChild);
+    }
+    sel.addEventListener('change', () => onChange(JSON.parse(sel.value)));
+    return sel;
+  }
+
+  function muxInput(type, value, onCommit) {
+    const input = el('input', 'owo-input');
+    input.type = type;
+    input.value = value === null || value === undefined ? '' : String(value);
+    input.addEventListener('change', () => onCommit(input.value));
+    return input;
+  }
+
+  function muxButton(label, cls, onClick) {
+    const btn = el('button', cls, label);
+    btn.type = 'button';
+    btn.addEventListener('click', onClick);
+    return btn;
+  }
+
+  function muxColor(label, value, fallback, onSet, onReset) {
+    const row = el('div', 'owo-row');
+    row.appendChild(muxInput('color', value || fallback || '#000000', onSet));
+    row.appendChild(el('span', 'owo-mono owo-muted', value || `default ${fallback || ''}`));
+    row.appendChild(muxButton('Reset', 'owo-btn owo-btn-ghost', onReset));
+    return muxField(label, row);
+  }
+
+  function muxErrorNote(container, key) {
+    const err = mux.errors[key];
+    if (err) {
+      container.appendChild(el('div', 'owo-empty', `${MUX_READS[key]} failed: ${err.message}`));
+    }
+  }
+
+  function muxCatalog(list, currentCustomId) {
+    const builtIn = list && Array.isArray(list.built_in) ? list.built_in : [];
+    const custom = list && Array.isArray(list.custom) ? list.custom : [];
+    const known = custom.some((p) => p.id === currentCustomId);
+    return builtIn
+      .map((p) => ({ id: p.id, label: p.label || p.id }))
+      .concat(custom.map((p) => ({ id: `custom:${p.id}`, label: `${p.label || p.id} (custom)` })))
+      .concat(currentCustomId && !known ? [{ id: `custom:${currentCustomId}`, label: `${currentCustomId} (custom)` }] : []);
+  }
+
+  function renderMuxAppearance(container, s) {
+    const buddy = makeCard('Buddy Icon Pack', s.icon_pack, 'read-only');
+    const grid = el('div', 'owo-form-grid');
+    grid.appendChild(muxField('Icon pack', muxSelect(MUX_ICON_PACKS, s.icon_pack, (v) => muxSet({ 'icon_pack': v }, 'icon pack'))));
+    grid.appendChild(muxField('Unlocked local pack id', muxInput('text', s.active_local_pack_id, (v) => {
+      if (v.trim()) {
+        muxSet({ 'local_buddy_pack': v.trim() }, 'local Buddy pack');
+      }
+    })));
+    buddy.body.appendChild(grid);
+    buddy.body.appendChild(muxButton(`Reset per-Session Buddy overrides (${s.session_override_count || 0})`, 'owo-btn', () => {
+      if (window.confirm('Apply the workspace Buddy to every Session and clear per-Session overrides?')) {
+        muxSet({ 'apply_to_all': true }, 'Buddy for all Sessions');
+      }
+    }));
+    container.appendChild(buddy.card);
+
+    const theme = makeCard('Theme', s.theme_preset, 'read-only');
+    const tgrid = el('div', 'owo-form-grid');
+    const themeValue = s.custom_palette_id ? `custom:${s.custom_palette_id}` : s.theme_preset;
+    tgrid.appendChild(muxField('Theme preset or saved palette', muxSelect(
+      muxCatalog(mux.data.palettes, s.custom_palette_id), themeValue,
+      (v) => muxSet({ 'theme_preset': v }, 'theme')
+    )));
+    tgrid.appendChild(muxColor('Needs-Attention color', s.attention_color, s.effective_attention_color,
+      (v) => muxSet({ 'attention_color': v }, 'attention color'),
+      () => muxSet({ 'attention_color': null }, 'attention color (default)')));
+    theme.body.appendChild(tgrid);
+    muxErrorNote(theme.body, 'palettes');
+    container.appendChild(theme.card);
+
+    const iface = makeCard('Interface');
+    const igrid = el('div', 'owo-form-grid');
+    igrid.appendChild(muxToggle('Inline Sidebar Buddies', s.show_inline_buddies, (v) => muxSet({ 'show_inline_buddies': v }, 'inline Buddies')));
+    igrid.appendChild(muxField('Default sidebar mode', muxSelect(
+      [{ id: 'expanded', label: 'Expanded' }, { id: 'condensed', label: 'Condensed' }],
+      s.default_sidebar_mode, (v) => muxSet({ 'default_sidebar_mode': v }, 'sidebar mode')
+    )));
+    iface.body.appendChild(igrid);
+    container.appendChild(iface.card);
+
+    const amb = makeCard('Ambient Bar', s.ambient_visible ? 'visible' : 'hidden', s.ambient_visible ? 'healthy' : 'idle');
+    const agrid = el('div', 'owo-form-grid');
+    agrid.appendChild(muxToggle('Show ambient bar', s.ambient_visible, (v) => muxSet({ 'ambient_visible': v }, 'ambient bar')));
+    const ambValue = s.custom_ambient_id ? `custom:${s.custom_ambient_id}` : s.ambient_preset;
+    agrid.appendChild(muxField('Ambient preset or saved ambient', muxSelect(
+      muxCatalog(mux.data.ambients, s.custom_ambient_id), ambValue,
+      (v) => muxSet({ 'ambient_preset': v }, 'ambient preset')
+    )));
+    amb.body.appendChild(agrid);
+    muxErrorNote(amb.body, 'ambients');
+    container.appendChild(amb.card);
+  }
+
+  function muxTerminalControl(key, value) {
+    const set = (v) => muxSet({ 'terminal': { [key]: v } }, `terminal ${key}`);
+    if (key === 'ansi_palette_preset') {
+      const presets = mux.data.themes && Array.isArray(mux.data.themes.presets) ? mux.data.themes.presets : [];
+      return muxSelect(presets.map((p) => ({ id: p.id, label: p.label || p.id })), value, set);
+    }
+    if (MUX_TERMINAL_CHOICES[key]) {
+      return muxSelect(MUX_TERMINAL_CHOICES[key].map((c) => ({ id: c, label: c === null ? 'default' : String(c) })), value, set);
+    }
+    if (typeof value === 'boolean') {
+      return muxCheckbox(value, set);
+    }
+    if (typeof value === 'number') {
+      return muxInput('number', value, (v) => set(v.trim() === '' ? null : Number(v)));
+    }
+    if (value && typeof value === 'object') {
+      const area = el('textarea', 'owo-textarea owo-mono');
+      area.value = JSON.stringify(value);
+      area.addEventListener('change', () => {
+        try {
+          set(JSON.parse(area.value || 'null'));
+        } catch (err) {
+          window.OwOUI.toast(`terminal ${key}: invalid JSON: ${err.message}`, 'error');
+        }
+      });
+      return area;
+    }
+    return muxInput('text', value, (v) => set(v.trim() === '' ? null : v.trim()));
+  }
+
+  function renderMuxTerminal(container, s) {
+    const term = s.terminal && typeof s.terminal === 'object' ? s.terminal : {};
+    const { card, body } = makeCard('Terminal', `${s.terminal_font_size_px} px`, 'read-only');
+    const grid = el('div', 'owo-form-grid');
+    grid.appendChild(muxField('Font size (px, 9-28)', muxInput('number', s.terminal_font_size_px,
+      (v) => muxSet({ 'terminal_font_size_px': Number(v) }, 'font size'))));
+    for (const [key, value] of Object.entries(term)) {
+      if (key !== 'font_size_px') {
+        grid.appendChild(muxField(key.replace(/_/g, ' '), muxTerminalControl(key, value)));
+      }
+    }
+    body.appendChild(grid);
+    muxErrorNote(body, 'themes');
+    const actions = el('div', 'owo-row');
+    actions.appendChild(muxButton('Import Ghostty config', 'owo-btn owo-btn-primary', () => {
+      muxRun('import_ghostty_config', {}, 'Imported Ghostty config', ['settings', 'themes']);
+    }));
+    actions.appendChild(muxButton('Reset terminal defaults', 'owo-btn owo-btn-danger', () => {
+      if (window.confirm('Reset every terminal setting to its default?')) {
+        muxSet({ 'reset_terminal_defaults': true }, 'terminal defaults');
+      }
+    }));
+    body.appendChild(actions);
+    container.appendChild(card);
+  }
+
+  function renderMuxWorkspace(container, s) {
+    const tiles = makeCard('Context Tiles & Apps');
+    const tgrid = el('div', 'owo-form-grid');
+    const seg = el('div', 'owo-segmented');
+    for (const mode of ['auto', 'always', 'hidden']) {
+      const btn = muxButton(mode, 'owo-segment', () => muxSet({ 'speak_tab_mode': mode }, 'Speak tab mode'));
+      btn.setAttribute('aria-pressed', String(s.speak_tab_mode === mode));
+      seg.appendChild(btn);
+    }
+    tgrid.appendChild(muxField('OwO Speak Dictation tab', seg));
+    tgrid.appendChild(muxToggle('Hide the OwO Control tile', s.control_tile_hidden, (v) => muxSet({ 'control_tile_hidden': v }, 'Control tile')));
+    tiles.body.appendChild(tgrid);
+    const installed = Array.isArray(s.installed_addons) ? s.installed_addons : [];
+    const list = el('div', 'owo-status-list');
+    for (const addon of MUX_ADDONS) {
+      const has = installed.includes(addon);
+      const row = el('div', 'owo-status-row');
+      row.appendChild(el('strong', '', `OwO ${addon}`));
+      const right = el('div', 'owo-row');
+      right.appendChild(el('span', pillClass(has ? 'healthy' : 'idle'), has ? 'installed' : 'not installed'));
+      right.appendChild(has
+        ? muxButton('Uninstall', 'owo-btn owo-btn-danger', () => {
+          if (window.confirm(`Uninstall OwO ${addon}?`)) {
+            muxRun('manage_addon', { addon, action: 'uninstall', confirm: true }, `Uninstall of ${addon} started; Refresh to see the result`);
+          }
+        })
+        : muxButton('Install', 'owo-btn', () => {
+          muxRun('manage_addon', { addon, action: 'install' }, `Install of ${addon} started; Refresh to see the result`);
+        }));
+      row.appendChild(right);
+      list.appendChild(row);
+    }
+    tiles.body.appendChild(list);
+    container.appendChild(tiles.card);
+
+    const bar = s.status_bar || {};
+    const sb = makeCard('Bottom Status Bar', bar.visible ? 'visible' : 'hidden', bar.visible ? 'healthy' : 'idle');
+    const sgrid = el('div', 'owo-form-grid');
+    for (const [key, label] of MUX_STATUS_BAR) {
+      sgrid.appendChild(muxToggle(label, bar[key], (v) => muxSet({ 'status_bar': { [key]: v } }, `status bar ${label}`)));
+    }
+    sb.body.appendChild(sgrid);
+    container.appendChild(sb.card);
+
+    const ka = mux.data.keepAlive || {};
+    const agents = makeCard('Agents, Keep Alive & Developer');
+    const agrid = el('div', 'owo-form-grid');
+    agrid.appendChild(muxToggle('Dangerously skip permissions', s.dangerously_skip_permissions, (v) => muxSet({ 'dangerously_skip_permissions': v }, 'skip permissions')));
+    agrid.appendChild(muxToggle('Confirm before closing a Session', s.confirm_close_session, (v) => muxSet({ 'confirm_close_session': v }, 'confirm close')));
+    agrid.appendChild(muxToggle('Keep Alive (prevent sleep)', s.keep_alive_enabled, (v) =>
+      muxRun('update_settings', { 'keep_alive_enabled': v }, 'Saved Keep Alive', ['settings', 'keepAlive'])));
+    agrid.appendChild(muxToggle('Debug Mode', s.debug_mode, (v) => muxSet({ 'debug_mode': v }, 'Debug Mode')));
+    agents.body.appendChild(agrid);
+    if (ka.headline) {
+      agents.body.appendChild(el('p', 'owo-muted', `Keep Alive: ${ka.headline}`));
+    }
+    muxErrorNote(agents.body, 'keepAlive');
+    container.appendChild(agents.card);
+  }
+
+  function renderMuxAlerts(container, s) {
+    const n = s.notifications || {};
+    const effective = n.effective_colors || {};
+    const { card, body } = makeCard('Alerts', n.toast_enabled ? 'toasts on' : 'toasts off', n.toast_enabled ? 'healthy' : 'idle');
+    const grid = el('div', 'owo-form-grid');
+    for (const [key, label] of MUX_NOTIFY_TOGGLES) {
+      grid.appendChild(muxToggle(label, n[key], (v) => muxSet({ [key]: v }, label)));
+    }
+    grid.appendChild(muxField('Auto-dismiss after (s, 2-60)', muxInput('number', n.auto_dismiss_secs,
+      (v) => muxSet({ 'auto_dismiss_secs': Number(v) }, 'auto-dismiss seconds'))));
+    for (const [key, kind, label] of MUX_TOAST_COLORS) {
+      grid.appendChild(muxColor(label, n[key], effective[kind],
+        (v) => muxSet({ [key]: v }, label),
+        () => muxSet({ [key]: null }, `${label} (default)`)));
+    }
+    body.appendChild(grid);
+    body.appendChild(muxButton('Send test notification', 'owo-btn owo-btn-primary', () => {
+      muxRun('send_toast', { kind: 'info', title: 'OwO Mux test notification', body: 'Sent from owo ui mux' }, 'Test notification sent');
+    }));
+    container.appendChild(card);
+  }
+
+  function hostPill(status) {
+    switch (status) {
+      case 'local':
+      case 'connected':
+        return 'healthy';
+      case 'connecting':
+      case 'reconnecting':
+        return 'pending';
+      default:
+        return 'error';
+    }
+  }
+
+  function renderMuxHosts(container) {
+    const hosts = mux.data.state && Array.isArray(mux.data.state.hosts) ? mux.data.state.hosts : [];
+    const { card, body } = makeCard('Hosts', String(hosts.length), 'read-only');
+    muxErrorNote(body, 'state');
+    const list = el('div', 'owo-status-list');
+    for (const h of hosts) {
+      const row = el('div', 'owo-status-row');
+      const info = el('div', 'owo-stack');
+      info.appendChild(el('strong', '', `${h.label || h.id} (${h.id})`));
+      info.appendChild(el('span', 'owo-mono owo-muted', h.ssh_alias ? `ssh ${h.ssh_alias}` : h.kind || ''));
+      if (h.connection_error) {
+        info.appendChild(el('span', 'owo-muted', h.connection_error));
+      }
+      row.appendChild(info);
+      const right = el('div', 'owo-row');
+      right.appendChild(el('span', pillClass(hostPill(h.connection_status)), h.connection_status || 'unknown'));
+      if (h.kind !== 'local') {
+        right.appendChild(muxButton('Remove', 'owo-btn owo-btn-danger', () => {
+          if (window.confirm(`Remove host ${h.id}? Its Sessions are detached.`)) {
+            muxRun('remove_remote_host', { host_id: h.id, confirm: true }, `Removed ${h.id}`, ['state']);
+          }
+        }));
+      }
+      row.appendChild(right);
+      list.appendChild(row);
+    }
+    body.appendChild(list);
+    container.appendChild(card);
+
+    const add = makeCard('Add Remote SSH Host');
+    const form = el('form', 'owo-stack');
+    const grid = el('div', 'owo-form-grid');
+    const fields = [
+      ['host_id', 'Host id'],
+      ['ssh_alias', 'SSH alias (a Host entry in your ssh config)'],
+      ['label', 'Label'],
+      ['tmux_session', 'tmux session'],
+      ['default_working_directory', 'Working directory'],
+    ];
+    const inputs = {};
+    for (const [key, label] of fields) {
+      inputs[key] = muxInput('text', '', () => {});
+      grid.appendChild(muxField(label, inputs[key]));
+    }
+    form.appendChild(grid);
+    const submit = el('button', 'owo-btn owo-btn-primary', 'Add host');
+    submit.type = 'submit';
+    form.appendChild(submit);
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const args = {};
+      for (const [key] of fields) {
+        const v = inputs[key].value.trim();
+        if (v) {
+          args[key] = v;
+        }
+      }
+      muxRun('add_remote_host', args, `Added host ${args.host_id || ''}`, ['state']);
+    });
+    add.body.appendChild(form);
+    container.appendChild(add.card);
+  }
+
+  function renderMuxSurface(container) {
+    if (!mux.loaded) {
+      container.appendChild(el('div', 'owo-empty', 'Loading OwO Mux settings...'));
+      if (!mux.loading) {
+        mux.loading = true;
+        loadMux().finally(() => {
+          mux.loading = false;
+          renderMain();
+        });
+      }
+      return;
+    }
+    const s = mux.data.settings;
+    if (!s) {
+      const err = mux.errors.settings;
+      const down = Boolean(err && err.status === 503);
+      const { card, body } = makeCard(down ? 'OwO Mux is not running' : 'OwO Mux settings unavailable', 'offline', 'error');
+      body.appendChild(el('p', '', down
+        ? 'Start OwO Mux, then press Refresh. Settings are read and written live over its control socket.'
+        : 'get_settings failed, so no settings can be shown or edited.'));
+      body.appendChild(el('code', '', err ? err.message : 'no reply'));
+      container.appendChild(card);
+      renderProductSurface(container, 'mux');
+      return;
+    }
+    const tab = muxTab();
+    const seg = el('div', 'owo-segmented');
+    for (const t of MUX_TABS) {
+      const btn = muxButton(t.label, 'owo-segment', () => {
+        window.location.hash = `#/${t.id}`;
+      });
+      btn.setAttribute('aria-pressed', String(t.id === tab));
+      seg.appendChild(btn);
+    }
+    container.appendChild(seg);
+    switch (tab) {
+      case 'terminal':
+        renderMuxTerminal(container, s);
+        break;
+      case 'workspace':
+        renderMuxWorkspace(container, s);
+        break;
+      case 'alerts':
+        renderMuxAlerts(container, s);
+        break;
+      case 'hosts':
+        renderMuxHosts(container);
+        break;
+      default:
+        renderMuxAppearance(container, s);
+        break;
+    }
+  }
+
   function renderInstallSurface(container) {
     const { card, body } = makeCard('Modular 3-Zone Installer', 'Zone B1 -> B2 -> B3', 'working');
     body.appendChild(
@@ -629,6 +1149,9 @@ const APP_JS: &str = r#"
       case 'config':
         renderConfigSurface(main);
         break;
+      case 'mux':
+        renderMuxSurface(main);
+        break;
       case 'install':
         renderInstallSurface(main);
         break;
@@ -693,6 +1216,11 @@ const APP_JS: &str = r#"
     window.OwOUI.applyTheme(state.activePreset);
     wireTopbarActions();
     wireTabCloseAutoExit();
+    window.addEventListener('hashchange', () => {
+      if (state.surface === 'mux') {
+        renderMain();
+      }
+    });
     refreshAll().catch((err) => {
       window.OwOUI.toast(err.message || 'Failed to reach local owo ui server', 'error');
       renderNav();

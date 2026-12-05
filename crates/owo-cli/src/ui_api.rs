@@ -1,8 +1,13 @@
 //! Transport-agnostic JSON API router shared by `AF_UNIX` and `127.0.0.1` `owo ui` transports.
 
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use owo_config::{ConfigFile, LkgConfigStore, set_config_key};
+use owo_config::{
+    ConfigError, ConfigFile, LkgConfigStore, expand_config_path, read_secure_string, set_config_key,
+};
+use owo_ipc::{IpcError, RpcClient};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -11,6 +16,12 @@ use crate::status::build_status_report;
 use crate::ui_approvals::{ApprovalDecision, ApprovalKind, ApprovalStore};
 use crate::ui_assets::{THEMES_JSON, normalize_theme_preset};
 use crate::ui_guard::{ApiEndpoint, MAX_JSON_DEPTH, check_json_depth};
+
+/// Mux's own default `control.sock`, used when `mux.toml` sets no `[mcp].socket_path`.
+const DEFAULT_MUX_CONTROL_SOCKET: &str = "~/Library/Application Support/owo-mux/control.sock";
+
+/// Stays under the 2 s timeout of Mux's `ui.sock` client so Mux sees our error, not its own.
+const MUX_RPC_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Shared runtime state for `owo ui` HTTP handlers.
 #[derive(Debug, Clone)]
@@ -142,11 +153,46 @@ impl UiAppState {
             },
             ApiEndpoint::ApproveStage => self.handle_approve_stage(body_bytes),
             ApiEndpoint::ApproveConfirm => self.handle_approve_confirm(body_bytes),
+            ApiEndpoint::MuxTool(tool) => self.handle_mux_tool(tool, body_bytes),
             ApiEndpoint::Bye => ApiReply {
                 status: 200,
                 body: json!({ "ok": true, "shutting_down": true }),
                 should_shutdown: true,
             },
+        }
+    }
+
+    /// Forwards one allowlisted tool to Mux's `control.sock` as `ctl/call`.
+    fn handle_mux_tool(&self, tool: &str, body_bytes: &[u8]) -> ApiReply {
+        let arguments = if body_bytes.trim_ascii().is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_slice::<Value>(body_bytes) {
+                Ok(obj @ Value::Object(_)) => obj,
+                Ok(_) => {
+                    return ApiReply::err(400, format!("{tool}: arguments must be a JSON object"));
+                }
+                Err(err) => return ApiReply::err(400, format!("{tool}: invalid JSON body: {err}")),
+            }
+        };
+        let socket = match mux_control_socket(&self.config_dir) {
+            Ok(path) => path,
+            Err(err) => return ApiReply::err(500, err),
+        };
+        let reply = RpcClient::connect(&socket, MUX_RPC_TIMEOUT).and_then(|mut client| {
+            client.call("ctl/call", json!({ "name": tool, "arguments": arguments }))
+        });
+        match reply {
+            Ok(result) => ApiReply::ok(result),
+            Err(IpcError::Rpc { message, .. }) => ApiReply::err(502, format!("{tool}: {message}")),
+            Err(err) if mux_not_running(&err) => ApiReply::err(
+                503,
+                format!("OwO Mux is not running ({}): {err}", socket.display()),
+            ),
+            Err(err) => ApiReply::err(
+                502,
+                format!("{tool}: OwO Mux control socket {}: {err}", socket.display()),
+            ),
         }
     }
 
@@ -243,4 +289,27 @@ impl UiAppState {
             Err(err) => ApiReply::err(400, err),
         }
     }
+}
+
+/// Resolves Mux's `control.sock` the way Mux does: `[mcp].socket_path` in `mux.toml`, else the default.
+fn mux_control_socket(config_dir: &Path) -> Result<PathBuf, String> {
+    let mux_toml = ConfigFile::Mux.path_in(config_dir);
+    let configured = match read_secure_string(&mux_toml) {
+        Ok((text, _)) => text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|err| format!("cannot parse {}: {err}", mux_toml.display()))?
+            .get("mcp")
+            .and_then(|mcp| mcp.get("socket_path"))
+            .and_then(|item| item.as_str())
+            .map(str::to_owned),
+        Err(ConfigError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("cannot read {}: {err}", mux_toml.display())),
+    };
+    expand_config_path(configured.as_deref().unwrap_or(DEFAULT_MUX_CONTROL_SOCKET))
+        .map_err(|err| format!("invalid OwO Mux control socket path: {err}"))
+}
+
+fn mux_not_running(err: &IpcError) -> bool {
+    matches!(err, IpcError::Io { source, .. }
+        if matches!(source.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused))
 }
