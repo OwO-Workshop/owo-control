@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use owo_config::{
-    ConfigError, ConfigFile, ConfigStore, ConfigWatcher, ExportFormat, LkgConfigStore, PolicyTier,
-    build_env_map, ensure_secure_dir, format_env_exports, get_effective_key,
-    parse_and_validate_toml, resolve_owo_home, set_config_key, shell_single_quote,
-    write_atomic_secure,
+    ConfigError, ConfigFile, ConfigStore, ConfigWatcher, ExportFormat, LkgConfigStore,
+    MuxAppPreset, PolicyTier, build_env_map, ensure_secure_dir, format_env_exports,
+    get_effective_key, parse_and_validate_toml, remove_mux_app, resolve_owo_home, set_config_key,
+    shell_single_quote, upsert_mux_app, validate_mux_app_preset, write_atomic_secure,
 };
 
 struct TempDir {
@@ -411,5 +411,254 @@ fn resolve_owo_home_follows_four_step_contract() -> Result<(), Box<dyn Error>> {
     );
     // Neither set -> None
     assert_eq!(resolve_owo_home(Some(OsStr::new("")), None), None);
+    Ok(())
+}
+
+#[test]
+fn mux_apps_round_trip_through_schema_store_and_lkg() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("muxapps")?;
+    let mux_toml = r#"
+schema_version = 1
+
+[local]
+scrollback_lines = 5000
+
+[mux.apps.editor]
+title = "Code Editor"
+command = "/Applications/Example Editor.app"
+args = ["--new-window", "--profile=work"]
+bundle_id = "com.example.editor"
+app_name = "Example Editor"
+folder = "Tools"
+dock = true
+
+[mux.apps.viewer]
+title = "Log Viewer"
+command = "~/bin/log-viewer"
+dock = false
+"#;
+    parse_and_validate_toml(ConfigFile::Mux, mux_toml)?;
+    write_atomic_secure(&ConfigFile::Mux.path_in(&tmp.path), mux_toml.as_bytes())?;
+
+    let store = ConfigStore::new(&tmp.path);
+    let (eff, _) = store.load_strict(None)?;
+    let mux = eff.mux.as_ref().ok_or("expected mux config")?;
+    assert_eq!(mux.apps().len(), 2);
+
+    let editor = mux.apps().get("editor").ok_or("missing editor preset")?;
+    assert_eq!(editor.title, "Code Editor");
+    assert_eq!(editor.command, "/Applications/Example Editor.app");
+    assert_eq!(editor.args, vec!["--new-window", "--profile=work"]);
+    assert_eq!(editor.bundle_id.as_deref(), Some("com.example.editor"));
+    assert_eq!(editor.app_name.as_deref(), Some("Example Editor"));
+    assert_eq!(editor.folder.as_deref(), Some("Tools"));
+    assert!(editor.dock);
+
+    let viewer = mux.apps().get("viewer").ok_or("missing viewer preset")?;
+    assert_eq!(viewer.title, "Log Viewer");
+    assert_eq!(viewer.command, "~/bin/log-viewer");
+    assert!(viewer.args.is_empty());
+    assert!(!viewer.dock);
+
+    let lkg = LkgConfigStore::new(&tmp.path, None);
+    let snap = lkg.current()?;
+    assert_eq!(snap.mux.as_ref().map(|m| m.apps().len()), Some(2));
+    Ok(())
+}
+
+#[test]
+fn mux_apps_rejects_shell_invocations_metacharacters_traversal_and_invalid_ids() {
+    // 1. Direct & env-wrapped shell -c / --command invocations
+    for (cmd, args) in [
+        ("/bin/sh", vec!["-c", "echo pwn"]),
+        ("/bin/bash", vec!["-lc", "id"]),
+        ("/bin/zsh", vec!["--command", "whoami"]),
+        ("/usr/bin/env", vec!["sh", "-c", "echo pwn"]),
+        ("/usr/bin/env", vec!["-i", "FOO=1", "bash", "-c", "id"]),
+        ("/usr/bin/env", vec!["env", "zsh", "-c", "id"]),
+        ("/usr/bin/env", vec!["-S", "sh -c id"]),
+        ("/usr/bin/env", vec!["-P", "/bin", "sh", "-c", "id"]),
+        ("/usr/bin/env", vec!["-iu", "FOO", "/bin/sh", "-c", "id"]),
+    ] {
+        let preset = MuxAppPreset {
+            title: "Shell Attempt".into(),
+            command: cmd.into(),
+            args: args.into_iter().map(String::from).collect(),
+            bundle_id: None,
+            app_name: None,
+            folder: None,
+            dock: true,
+        };
+        assert!(
+            validate_mux_app_preset("shell-bad", &preset).is_err(),
+            "expected shell invocation rejection for {cmd}"
+        );
+    }
+
+    // 2. Shell metacharacters, spaces in non-.app binaries, and .. traversal in command
+    for bad_cmd in [
+        "relative/bin",
+        "/usr/bin/tool;id",
+        "/usr/bin/tool|cat",
+        "/usr/bin/tool&",
+        "/usr/bin/$(whoami)",
+        "/usr/bin/`id`",
+        "/usr/bin/tool --flag",
+        "/usr/bin/../bin/tool",
+        "/Applications//Example.app",
+        "/Applications/.app",
+        "/Applications/Bad -Flag.app",
+    ] {
+        let toml = format!(
+            "schema_version = 1\n[mux.apps.bad]\ntitle = \"Bad\"\ncommand = \"{bad_cmd}\"\n"
+        );
+        assert!(
+            parse_and_validate_toml(ConfigFile::Mux, &toml).is_err(),
+            "expected command rejection for {bad_cmd}"
+        );
+    }
+
+    // 3. Args are argv-only (never shell-interpreted): schema-legal args must load.
+    for ok_arg in [
+        "foo;bar",
+        "--url=https://example.invalid/?a=1&b=2",
+        "out>file",
+        "../relative",
+        "a\\tb",
+    ] {
+        let toml = format!(
+            "schema_version = 1\n[mux.apps.ok]\ntitle = \"Ok\"\ncommand = \"/usr/local/bin/tool\"\nargs = [\"{ok_arg}\"]\n"
+        );
+        assert!(
+            parse_and_validate_toml(ConfigFile::Mux, &toml).is_ok(),
+            "expected argv arg acceptance for {ok_arg}"
+        );
+    }
+
+    // 3b. Multibyte command paths are validated without panicking.
+    for cmd in ["/€ab", "/€€", "/ab€€"] {
+        let preset = MuxAppPreset {
+            title: "Unicode".into(),
+            command: cmd.into(),
+            args: Vec::new(),
+            bundle_id: None,
+            app_name: None,
+            folder: None,
+            dock: true,
+        };
+        assert!(
+            validate_mux_app_preset("unicode", &preset).is_ok(),
+            "expected multibyte command acceptance for {cmd}"
+        );
+    }
+
+    // 4. Invalid preset IDs and unknown fields
+    for bad_id in [
+        "BadUpper",
+        ".hidden",
+        "..",
+        "-leading",
+        "has.dot",
+        "has space",
+    ] {
+        let preset = MuxAppPreset {
+            title: "Valid".into(),
+            command: "/usr/local/bin/tool".into(),
+            args: Vec::new(),
+            bundle_id: None,
+            app_name: None,
+            folder: None,
+            dock: true,
+        };
+        assert!(
+            validate_mux_app_preset(bad_id, &preset).is_err(),
+            "expected invalid id rejection for {bad_id}"
+        );
+    }
+
+    let unknown_field = "schema_version = 1\n[mux.apps.ok]\ntitle = \"Ok\"\ncommand = \"/usr/local/bin/tool\"\nextra = true\n";
+    assert!(matches!(
+        parse_and_validate_toml(ConfigFile::Mux, unknown_field),
+        Err(ConfigError::SchemaViolation { .. })
+    ));
+}
+
+#[test]
+fn mux_apps_atomic_upsert_and_remove_preserves_comments_and_siblings() -> Result<(), Box<dyn Error>>
+{
+    let tmp = TempDir::new("muxedit")?;
+    let mux_path = ConfigFile::Mux.path_in(&tmp.path);
+    let initial = "# Mux config header\nschema_version = 1\n\n[local]\n# Keep local comment\nscrollback_lines = 8000\n";
+    write_atomic_secure(&mux_path, initial.as_bytes())?;
+
+    let preset = MuxAppPreset {
+        title: "Inspector".into(),
+        command: "/Applications/Example Inspector.app".into(),
+        args: vec!["--readonly".into()],
+        bundle_id: Some("com.example.inspector".into()),
+        app_name: Some("Example Inspector".into()),
+        folder: Some("Utilities".into()),
+        dock: true,
+    };
+    upsert_mux_app(&tmp.path, "inspector", &preset)?;
+
+    let after_upsert = fs::read_to_string(&mux_path)?;
+    assert!(after_upsert.contains("# Mux config header"));
+    assert!(after_upsert.contains("# Keep local comment"));
+    assert!(after_upsert.contains("scrollback_lines = 8000"));
+    assert!(after_upsert.contains("[mux.apps.inspector]"));
+
+    let mode = fs::symlink_metadata(&mux_path)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // Invalid preset fails BEFORE touching disk
+    let bad = MuxAppPreset {
+        title: "Broken".into(),
+        command: "/bin/sh".into(),
+        args: vec!["-c".into(), "id".into()],
+        bundle_id: None,
+        app_name: None,
+        folder: None,
+        dock: true,
+    };
+    assert!(upsert_mux_app(&tmp.path, "broken", &bad).is_err());
+    assert_eq!(fs::read_to_string(&mux_path)?, after_upsert);
+
+    // Update existing preset (clear optional fields and toggle dock)
+    let updated = MuxAppPreset {
+        title: "Inspector Updated".into(),
+        command: "/usr/local/bin/inspector".into(),
+        args: Vec::new(),
+        bundle_id: None,
+        app_name: None,
+        folder: None,
+        dock: false,
+    };
+    upsert_mux_app(&tmp.path, "inspector", &updated)?;
+    let (eff, _) = ConfigStore::new(&tmp.path).load_strict(None)?;
+    let loaded = eff
+        .mux
+        .as_ref()
+        .and_then(|m| m.apps().get("inspector"))
+        .ok_or("expected updated inspector preset")?;
+    assert_eq!(loaded, &updated);
+
+    // Remove preset and confirm siblings + comments survive
+    remove_mux_app(&tmp.path, "inspector")?;
+    let after_remove = fs::read_to_string(&mux_path)?;
+    assert!(after_remove.contains("# Mux config header"));
+    assert!(after_remove.contains("# Keep local comment"));
+    assert!(after_remove.contains("scrollback_lines = 8000"));
+    assert!(!after_remove.contains("inspector"));
+    assert_eq!(
+        fs::symlink_metadata(&mux_path)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Removing a missing preset fails closed
+    assert!(matches!(
+        remove_mux_app(&tmp.path, "inspector"),
+        Err(ConfigError::InvalidKey(_))
+    ));
     Ok(())
 }

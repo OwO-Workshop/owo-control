@@ -133,6 +133,17 @@ const APP_CSS: &str = r#"
   gap: 12px;
 }
 
+.owo-field--full {
+  grid-column: 1 / -1;
+}
+
+.owo-app-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 .owo-empty {
   padding: 16px;
   border: 1px dashed var(--owo-border-subtle, #262930);
@@ -170,6 +181,8 @@ const APP_JS: &str = r#"
     activePreset: document.documentElement.dataset.owoTheme || 'owo_brass',
     status: null,
     config: null,
+    muxApps: {},
+    editingMuxAppId: null,
     doctor: null,
     approvals: [],
   };
@@ -295,10 +308,11 @@ const APP_JS: &str = r#"
   }
 
   async function refreshAll() {
-    const [themeRes, statusRes, configRes, doctorRes, approveRes] = await Promise.all([
+    const [themeRes, statusRes, configRes, muxAppsRes, doctorRes, approveRes] = await Promise.all([
       window.OwOUI.call('/api/theme'),
       window.OwOUI.call('/api/status'),
       window.OwOUI.call('/api/config'),
+      window.OwOUI.call('/api/mux/apps'),
       window.OwOUI.call('/api/mcp/doctor'),
       window.OwOUI.call('/api/approve/list'),
     ]);
@@ -311,6 +325,10 @@ const APP_JS: &str = r#"
     }
     state.status = statusRes;
     state.config = configRes;
+    state.muxApps = muxAppsRes && muxAppsRes.apps && typeof muxAppsRes.apps === 'object' ? muxAppsRes.apps : {};
+    if (state.editingMuxAppId && !Object.prototype.hasOwnProperty.call(state.muxApps, state.editingMuxAppId)) {
+      state.editingMuxAppId = null;
+    }
     state.doctor = doctorRes;
     state.approvals = approveRes && Array.isArray(approveRes.approvals) ? approveRes.approvals : [];
 
@@ -475,6 +493,229 @@ const APP_JS: &str = r#"
     return card;
   }
 
+  function renderMuxAppsCard() {
+    const entries = Object.entries(state.muxApps || {});
+    const { card, body } = makeCard(
+      'External App Sessions',
+      `${entries.length} ${entries.length === 1 ? 'preset' : 'presets'}`,
+      'live'
+    );
+    body.appendChild(
+      el(
+        'p',
+        '',
+        'Declarative [mux.apps.<id>] launchers in ~/.config/owo/mux.toml (argv-only, zero shell evaluation, 0600 atomic writes).'
+      )
+    );
+
+    if (entries.length === 0) {
+      body.appendChild(
+        el('div', 'owo-empty', 'No external app presets configured in ~/.config/owo/mux.toml yet.')
+      );
+    } else {
+      const list = el('div', 'owo-status-list');
+      for (const [id, app] of entries) {
+        const row = el('div', 'owo-status-row');
+        const left = el('div', 'owo-stack');
+
+        const titleRow = el('div', 'owo-row');
+        titleRow.appendChild(el('strong', '', app.title || id));
+        titleRow.appendChild(el('code', '', id));
+        left.appendChild(titleRow);
+
+        const argvParts = [app.command].concat(Array.isArray(app.args) ? app.args : []);
+        left.appendChild(el('code', '', argvParts.join(' ')));
+
+        const meta = el('div', 'owo-app-meta');
+        const dockMode = app.dock === false ? 'floating' : 'docked';
+        meta.appendChild(el('span', pillClass(app.dock === false ? 'idle' : 'live'), dockMode));
+        if (app.folder) {
+          meta.appendChild(el('span', 'owo-pill owo-pill--thinking', `folder: ${app.folder}`));
+        }
+        if (app.bundle_id) {
+          meta.appendChild(el('span', 'owo-muted owo-mono', `bundle: ${app.bundle_id}`));
+        }
+        if (app.app_name) {
+          meta.appendChild(el('span', 'owo-muted owo-mono', `app: ${app.app_name}`));
+        }
+        left.appendChild(meta);
+        row.appendChild(left);
+
+        const right = el('div', 'owo-row');
+        const editBtn = el('button', 'owo-btn', 'Edit');
+        editBtn.type = 'button';
+        editBtn.addEventListener('click', () => {
+          state.editingMuxAppId = id;
+          renderMain();
+        });
+        const removeBtn = el('button', 'owo-btn owo-btn-danger', 'Remove');
+        removeBtn.type = 'button';
+        removeBtn.addEventListener('click', async () => {
+          try {
+            await window.OwOUI.call('/api/mux/apps/remove', { id });
+            if (state.editingMuxAppId === id) {
+              state.editingMuxAppId = null;
+            }
+            window.OwOUI.toast(`Removed preset '${id}' from mux.toml`, 'ok');
+            await refreshAll();
+          } catch (err) {
+            window.OwOUI.toast(err.message, 'error');
+          }
+        });
+        right.appendChild(editBtn);
+        right.appendChild(removeBtn);
+        row.appendChild(right);
+        list.appendChild(row);
+      }
+      body.appendChild(list);
+    }
+
+    const editingId = state.editingMuxAppId;
+    const editingApp = editingId && state.muxApps[editingId] ? state.muxApps[editingId] : null;
+
+    const form = el('form', 'owo-stack');
+    form.appendChild(
+      el('h3', '', editingId ? `Edit Preset: ${editingId}` : 'Add External App Preset')
+    );
+
+    const grid = el('div', 'owo-form-grid');
+
+    function makeTextField(label, value, placeholder, disabled) {
+      const wrap = el('label', 'owo-field');
+      wrap.appendChild(el('span', 'owo-label', label));
+      const input = el('input', 'owo-input');
+      input.type = 'text';
+      input.value = value || '';
+      if (placeholder) {
+        input.placeholder = placeholder;
+      }
+      if (disabled) {
+        input.disabled = true;
+      }
+      wrap.appendChild(input);
+      grid.appendChild(wrap);
+      return input;
+    }
+
+    const idInput = makeTextField('Preset ID (slug)', editingId || '', 'example-app', Boolean(editingId));
+    const titleInput = makeTextField('Title', editingApp ? editingApp.title : '', 'Example App', false);
+    const cmdInput = makeTextField(
+      'Command Path (absolute or ~/...)',
+      editingApp ? editingApp.command : '',
+      '/Applications/Example.app',
+      false
+    );
+    const folderInput = makeTextField('Sidebar Folder (optional)', editingApp ? editingApp.folder : '', 'Tools', false);
+    const bundleInput = makeTextField(
+      'Bundle ID (optional)',
+      editingApp ? editingApp.bundle_id : '',
+      'com.example.app',
+      false
+    );
+    const appNameInput = makeTextField(
+      'App Name (optional)',
+      editingApp ? editingApp.app_name : '',
+      'Example',
+      false
+    );
+
+    const dockWrap = el('label', 'owo-field');
+    dockWrap.appendChild(el('span', 'owo-label', 'Dock Mode'));
+    const dockSelect = el('select', 'owo-select');
+    const optDock = document.createElement('option');
+    optDock.value = 'true';
+    optDock.textContent = 'Docked (Center Stage)';
+    const optFloat = document.createElement('option');
+    optFloat.value = 'false';
+    optFloat.textContent = 'Floating (Standalone)';
+    if (editingApp && editingApp.dock === false) {
+      optFloat.selected = true;
+    } else {
+      optDock.selected = true;
+    }
+    dockSelect.appendChild(optDock);
+    dockSelect.appendChild(optFloat);
+    dockWrap.appendChild(dockSelect);
+    grid.appendChild(dockWrap);
+
+    const argsWrap = el('label', 'owo-field owo-field--full');
+    argsWrap.appendChild(el('span', 'owo-label', 'Arguments (one argv entry per line, optional)'));
+    const argsInput = el('textarea', 'owo-textarea');
+    argsInput.placeholder = '--flag\n--profile=default';
+    argsInput.value = editingApp && Array.isArray(editingApp.args) ? editingApp.args.join('\n') : '';
+    argsWrap.appendChild(argsInput);
+    grid.appendChild(argsWrap);
+
+    form.appendChild(grid);
+
+    const actions = el('div', 'owo-row');
+    const saveBtn = el(
+      'button',
+      'owo-btn owo-btn-primary',
+      editingId ? 'Update Preset' : 'Save Preset'
+    );
+    saveBtn.type = 'submit';
+    actions.appendChild(saveBtn);
+
+    if (editingId) {
+      const cancelBtn = el('button', 'owo-btn owo-btn-ghost', 'Cancel Edit');
+      cancelBtn.type = 'button';
+      cancelBtn.addEventListener('click', () => {
+        state.editingMuxAppId = null;
+        renderMain();
+      });
+      actions.appendChild(cancelBtn);
+    }
+
+    form.appendChild(actions);
+
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const id = (editingId || idInput.value).trim();
+      const title = titleInput.value.trim();
+      const command = cmdInput.value.trim();
+      const args = argsInput.value
+        .split('\n')
+        .filter((line) => line.length > 0);
+      const payload = {
+        id,
+        title,
+        command,
+        args,
+        dock: dockSelect.value !== 'false',
+      };
+      const bundleId = bundleInput.value.trim();
+      const appName = appNameInput.value.trim();
+      const folder = folderInput.value.trim();
+      if (bundleId.length > 0) {
+        payload.bundle_id = bundleId;
+      }
+      if (appName.length > 0) {
+        payload.app_name = appName;
+      }
+      if (folder.length > 0) {
+        payload.folder = folder;
+      }
+
+      try {
+        await window.OwOUI.call('/api/mux/apps/set', payload);
+        state.editingMuxAppId = null;
+        window.OwOUI.toast(`Saved preset '${id}' to ~/.config/owo/mux.toml (0600 atomic write)`, 'ok');
+        await refreshAll();
+      } catch (err) {
+        window.OwOUI.toast(err.message, 'error');
+      }
+    });
+
+    body.appendChild(form);
+    return card;
+  }
+
+  function renderMuxSurface(container) {
+    container.appendChild(renderMuxAppsCard());
+    renderProductSurface(container, 'mux');
+  }
+
   function renderProductSurface(container, productId) {
     const status = state.status || {};
     const discovery = status.discovery || {};
@@ -554,7 +795,7 @@ const APP_JS: &str = r#"
 
     if (pending.length === 0) {
       container.appendChild(
-        el('div', 'owo-empty', 'No pending trust-boundary approvals. Privileged MCP actions (install_component, update_mcp_policy) will appear here as Concept C Micro-Approval Cards.')
+        el('div', 'owo-empty', 'No pending trust-boundary approvals. Privileged MCP actions (install_component, update_mcp_policy, set_mux_app, remove_mux_app) will appear here as Concept C Micro-Approval Cards.')
       );
     } else {
       // Mount one interactive Micro-Approval Card at a time so Escape never bulk-denies queued cards.
@@ -628,6 +869,9 @@ const APP_JS: &str = r#"
     switch (state.surface) {
       case 'config':
         renderConfigSurface(main);
+        break;
+      case 'mux':
+        renderMuxSurface(main);
         break;
       case 'install':
         renderInstallSurface(main);

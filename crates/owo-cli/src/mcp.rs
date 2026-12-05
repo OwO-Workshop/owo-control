@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_config::{
-    ConfigFile, ConfigStore, ConfigWatcher, EffectiveConfig, LkgConfigStore, PolicyTier,
-    ensure_secure_dir, expand_config_path, get_effective_key, resolve_owo_home_env, set_config_key,
-    validate_no_traversal,
+    ConfigFile, ConfigStore, ConfigWatcher, EffectiveConfig, LkgConfigStore, MuxAppPreset,
+    PolicyTier, ensure_secure_dir, expand_config_path, get_effective_key, resolve_owo_home_env,
+    set_config_key, validate_no_traversal,
 };
 use owo_ipc::{RpcClient, ToolCallResult, ToolContent, read_frame_bytes, write_frame};
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,34 @@ struct ResolvedTool {
     service: String,
     descriptor: McpToolDescriptor,
     backend: ToolBackend,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetMuxAppArgs {
+    id: String,
+    title: String,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    bundle_id: Option<String>,
+    #[serde(default)]
+    app_name: Option<String>,
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default = "default_dock_true")]
+    dock: bool,
+}
+
+const fn default_dock_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveMuxAppArgs {
+    id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -600,6 +628,45 @@ impl McpGateway {
                     is_error: false,
                 })
             }
+            "list_mux_apps" => {
+                let apps = effective
+                    .mux
+                    .as_ref()
+                    .map(|m| m.apps().clone())
+                    .unwrap_or_default();
+                let text = serde_json::to_string_pretty(&json!({ "apps": apps }))
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            "set_mux_app" => {
+                let parsed: SetMuxAppArgs = serde_json::from_value(args.clone())
+                    .map_err(|e| format!("invalid set_mux_app arguments: {e}"))?;
+                let preset = MuxAppPreset {
+                    title: parsed.title,
+                    command: parsed.command,
+                    args: parsed.args,
+                    bundle_id: parsed.bundle_id,
+                    app_name: parsed.app_name,
+                    folder: parsed.folder,
+                    dock: parsed.dock,
+                };
+                // NEVER silently mutate executable [mux.apps.*] entries from MCP: ALWAYS stage Micro-Approval Card!
+                let card = approvals.stage(ApprovalKind::SetMuxApp {
+                    id: parsed.id,
+                    preset,
+                })?;
+                staged_approval_reply(&card)
+            }
+            "remove_mux_app" => {
+                let parsed: RemoveMuxAppArgs = serde_json::from_value(args.clone())
+                    .map_err(|e| format!("invalid remove_mux_app arguments: {e}"))?;
+                // NEVER silently mutate [mux.apps.*] from MCP: ALWAYS stage Micro-Approval Card!
+                let card = approvals.stage(ApprovalKind::RemoveMuxApp { id: parsed.id })?;
+                staged_approval_reply(&card)
+            }
             other => Err(format!("unknown control action '{other}'")),
         }
     }
@@ -1054,6 +1121,23 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
                 tier,
             },
         },
+        ResolvedTool {
+            wire_name: "owo_control_list_mux_apps".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_list_mux_apps".into(),
+                description: "List configured declarative [mux.apps.*] external app presets from ~/.config/owo/mux.toml (read-only).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "list_mux_apps",
+                tier,
+            },
+        },
     ];
 
     if matches!(tier, PolicyTier::PromptUser | PolicyTier::Allow) {
@@ -1127,6 +1211,57 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
             },
             backend: ToolBackend::BuiltinControl {
                 action: "update_mcp_policy",
+                tier,
+            },
+        });
+        tools.push(ResolvedTool {
+            wire_name: "owo_control_set_mux_app".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_set_mux_app".into(),
+                description: "Stage a human-confirmed Concept C Micro-Approval Card to add or update a declarative [mux.apps.<id>] external app preset in ~/.config/owo/mux.toml (never silently mutates mux.toml).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Lowercase ASCII preset slug (^[a-z0-9][a-z0-9_-]{0,47}$)." },
+                        "title": { "type": "string", "description": "Human-readable display name." },
+                        "command": { "type": "string", "description": "Absolute (/...) or home-relative (~/...) executable or .app bundle path (argv-only)." },
+                        "args": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional explicit argv array passed without shell interpretation (no NUL bytes)."
+                        },
+                        "bundle_id": { "type": "string", "description": "Optional macOS bundle identifier." },
+                        "app_name": { "type": "string", "description": "Optional desktop application display name." },
+                        "folder": { "type": "string", "description": "Optional sidebar folder display name." },
+                        "dock": { "type": "boolean", "description": "Whether the launched app participates in center-stage docking (default true)." }
+                    },
+                    "required": ["id", "title", "command"],
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "set_mux_app",
+                tier,
+            },
+        });
+        tools.push(ResolvedTool {
+            wire_name: "owo_control_remove_mux_app".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_remove_mux_app".into(),
+                description: "Stage a human-confirmed Concept C Micro-Approval Card to remove a declarative [mux.apps.<id>] preset from ~/.config/owo/mux.toml (never silently mutates mux.toml).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Preset slug under [mux.apps.<id>] to remove." }
+                    },
+                    "required": ["id"],
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "remove_mux_app",
                 tier,
             },
         });
