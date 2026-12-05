@@ -498,7 +498,7 @@ const APP_JS: &str = r#"
     const { card, body } = makeCard(
       'External App Sessions',
       `${entries.length} ${entries.length === 1 ? 'preset' : 'presets'}`,
-      'read-only'
+      'live'
     );
     body.appendChild(
       el(
@@ -676,7 +676,6 @@ const APP_JS: &str = r#"
       const command = cmdInput.value.trim();
       const args = argsInput.value
         .split('\n')
-        .map((line) => line.trim())
         .filter((line) => line.length > 0);
       const payload = {
         id,

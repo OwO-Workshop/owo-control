@@ -429,6 +429,9 @@ fn validate_and_describe(kind: ApprovalKind) -> Result<CardDescriptor, String> {
             if cfg_file == ConfigFile::McpPolicy {
                 return Err("use update_mcp_policy for mcp-policy.toml edits".into());
             }
+            if is_mux_apps_key(cfg_file, &key) {
+                return Err("use set_mux_app/remove_mux_app for [mux.*] edits".into());
+            }
             let normalized_val = if cfg_file == ConfigFile::Owo && key.trim() == "theme.preset" {
                 normalize_theme_preset(&value)
                     .ok_or_else(|| format!("unknown theme preset '{value}'"))?
@@ -535,6 +538,9 @@ fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<Str
             if cfg_file == ConfigFile::McpPolicy {
                 return Err("mcp-policy.toml cannot be updated via ConfigSet".into());
             }
+            if is_mux_apps_key(cfg_file, key) {
+                return Err("[mux.*] cannot be updated via ConfigSet".into());
+            }
             set_config_key(config_dir, cfg_file, key, value).map_err(|e| e.to_string())?;
             Ok(format!("updated {}: {key} = {value}", cfg_file.filename()))
         }
@@ -561,4 +567,10 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// `[mux.*]` launchers must only change through the danger-gated `SetMuxApp`/`RemoveMuxApp` cards.
+fn is_mux_apps_key(file: ConfigFile, key: &str) -> bool {
+    let key = key.trim();
+    file == ConfigFile::Mux && (key == "mux" || key.starts_with("mux."))
 }
