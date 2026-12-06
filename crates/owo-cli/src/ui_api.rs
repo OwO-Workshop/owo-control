@@ -5,11 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use owo_config::{
-    ConfigError, ConfigFile, HELPER_ACTIONS_FILENAME, HELPER_HOTKEYS_FILENAME, HelperActionEntry,
-    HelperHotkeysConfig, LkgConfigStore, actions_requiring_approval, expand_config_path,
-    parse_and_validate_helper_actions, parse_and_validate_helper_hotkeys, read_helper_actions,
-    read_helper_hotkeys, read_secure_string, set_config_key, validate_helper_actions,
-    validate_helper_hotkeys, write_helper_actions, write_helper_hotkeys,
+    ConfigError, ConfigFile, HELPER_ACTIONS_FILENAME, HELPER_HOTKEYS_FILENAME,
+    HelperActionsWriteOutcome, LkgConfigStore, expand_config_path,
+    parse_and_validate_helper_actions, parse_and_validate_helper_hotkeys, read_secure_string,
+    set_config_key, try_write_helper_actions_if_ungated, write_helper_hotkeys,
 };
 use owo_ipc::{IpcError, RpcClient};
 use serde::Deserialize;
@@ -145,6 +144,8 @@ impl UiAppState {
                 match (lkg.current(), lkg.diagnostics()) {
                     (Ok(eff), Ok(diags)) => ApiReply::ok(json!({
                         "effective": eff.as_ref(),
+                        "hotkeys": eff.helper_hotkeys,
+                        "actions": eff.helper_actions,
                         "loaded_files": eff.loaded_files,
                         "mcp_policy_valid": eff.mcp_policy_valid,
                         "diagnostics": diags,
@@ -263,78 +264,28 @@ impl UiAppState {
     }
 
     fn handle_helper_hotkeys_set(&self, key: &str, value: &Value) -> ApiReply {
-        let proposed = if key.is_empty() || key == "hotkeys" {
-            let raw = match value {
-                Value::Object(_) => match serde_json::to_string(value) {
-                    Ok(s) => s,
-                    Err(err) => return ApiReply::err(400, err.to_string()),
-                },
-                Value::String(s) => s.clone(),
-                _ => {
-                    return ApiReply::err(
-                        400,
-                        "hotkeys.json requires a JSON object or JSON-encoded string",
-                    );
-                }
-            };
-            match parse_and_validate_helper_hotkeys(&raw) {
-                Ok(cfg) => cfg,
+        if !key.is_empty() && key != "hotkeys" {
+            return ApiReply::err(
+                400,
+                format!("unsupported hotkeys.json key '{key}' (pass whole hotkeys object)"),
+            );
+        }
+        let raw = match value {
+            Value::Object(_) => match serde_json::to_string(value) {
+                Ok(s) => s,
                 Err(err) => return ApiReply::err(400, err.to_string()),
+            },
+            Value::String(s) => s.clone(),
+            _ => {
+                return ApiReply::err(
+                    400,
+                    "hotkeys.json requires a JSON object or JSON-encoded string",
+                );
             }
-        } else if key == "hop" {
-            let Some(hop_str) = value.as_str() else {
-                return ApiReply::err(400, "hotkeys.json 'hop' must be a string");
-            };
-            let mut current = match read_helper_hotkeys(&self.config_dir) {
-                Ok(Some((cfg, _))) => cfg,
-                Ok(None) => HelperHotkeysConfig::default(),
-                Err(err) => return ApiReply::err(400, err.to_string()),
-            };
-            current.hop = hop_str.to_string();
-            match validate_helper_hotkeys(&current) {
-                Ok(cfg) => cfg,
-                Err(err) => return ApiReply::err(400, err.to_string()),
-            }
-        } else if key == "macros" {
-            let parsed_macros: Value = match value {
-                Value::Array(_) => value.clone(),
-                Value::String(s) => match serde_json::from_str(s) {
-                    Ok(v) => v,
-                    Err(err) => return ApiReply::err(400, format!("invalid macros JSON: {err}")),
-                },
-                _ => return ApiReply::err(400, "hotkeys.json 'macros' must be a 3-element array"),
-            };
-            let Some(arr) = parsed_macros.as_array() else {
-                return ApiReply::err(400, "hotkeys.json 'macros' must be a 3-element array");
-            };
-            if arr.len() != 3 {
-                return ApiReply::err(400, "hotkeys.json 'macros' must contain exactly 3 keys");
-            }
-            let mut items = Vec::with_capacity(3);
-            for item in arr {
-                let Some(s) = item.as_str() else {
-                    return ApiReply::err(400, "each macro hotkey must be a string");
-                };
-                items.push(s.to_string());
-            }
-            let macros: [String; 3] = match items.try_into() {
-                Ok(m) => m,
-                Err(_) => {
-                    return ApiReply::err(400, "hotkeys.json 'macros' must contain exactly 3 keys");
-                }
-            };
-            let mut current = match read_helper_hotkeys(&self.config_dir) {
-                Ok(Some((cfg, _))) => cfg,
-                Ok(None) => HelperHotkeysConfig::default(),
-                Err(err) => return ApiReply::err(400, err.to_string()),
-            };
-            current.macros = macros;
-            match validate_helper_hotkeys(&current) {
-                Ok(cfg) => cfg,
-                Err(err) => return ApiReply::err(400, err.to_string()),
-            }
-        } else {
-            return ApiReply::err(400, format!("unknown hotkeys.json key '{key}'"));
+        };
+        let proposed = match parse_and_validate_helper_hotkeys(&raw) {
+            Ok(cfg) => cfg,
+            Err(err) => return ApiReply::err(400, err.to_string()),
         };
 
         match write_helper_hotkeys(&self.config_dir, &proposed) {
@@ -348,82 +299,37 @@ impl UiAppState {
     }
 
     fn handle_helper_actions_set(&self, key: &str, value: &Value) -> ApiReply {
-        let proposed: Vec<HelperActionEntry> = if key.is_empty() || key == "actions" {
-            let raw = match value {
-                Value::Array(_) => match serde_json::to_string(value) {
-                    Ok(s) => s,
-                    Err(err) => return ApiReply::err(400, err.to_string()),
-                },
-                Value::String(s) => s.clone(),
-                _ => {
-                    return ApiReply::err(
-                        400,
-                        "actions.json requires a JSON array or JSON-encoded string",
-                    );
-                }
-            };
-            match parse_and_validate_helper_actions(&raw) {
-                Ok(entries) => entries,
-                Err(err) => return ApiReply::err(400, err.to_string()),
-            }
-        } else if let Ok(idx) = key.parse::<usize>() {
-            let single_val: Value = match value {
-                Value::Object(_) => value.clone(),
-                Value::String(s) => match serde_json::from_str(s) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        return ApiReply::err(400, format!("invalid action entry JSON: {err}"));
-                    }
-                },
-                _ => {
-                    return ApiReply::err(
-                        400,
-                        "indexed actions.json update requires a JSON object",
-                    );
-                }
-            };
-            let wrapped = match serde_json::to_string(&vec![single_val]) {
+        if !key.is_empty() && key != "actions" {
+            return ApiReply::err(
+                400,
+                format!("unsupported actions.json key '{key}' (pass whole actions array)"),
+            );
+        }
+        let raw = match value {
+            Value::Array(_) => match serde_json::to_string(value) {
                 Ok(s) => s,
                 Err(err) => return ApiReply::err(400, err.to_string()),
-            };
-            let mut parsed_single = match parse_and_validate_helper_actions(&wrapped) {
-                Ok(v) => v,
-                Err(err) => return ApiReply::err(400, err.to_string()),
-            };
-            let Some(entry) = parsed_single.pop() else {
-                return ApiReply::err(400, "invalid action entry");
-            };
-            let mut list = match read_helper_actions(&self.config_dir) {
-                Ok(Some((v, _))) => v,
-                Ok(None) => Vec::new(),
-                Err(err) => return ApiReply::err(400, err.to_string()),
-            };
-            if idx < list.len() {
-                list[idx] = entry;
-            } else if idx == list.len() {
-                list.push(entry);
-            } else {
+            },
+            Value::String(s) => s.clone(),
+            _ => {
                 return ApiReply::err(
                     400,
-                    format!("action index {idx} out of bounds (len {})", list.len()),
+                    "actions.json requires a JSON array or JSON-encoded string",
                 );
             }
-            if let Err(err) = validate_helper_actions(&list) {
-                return ApiReply::err(400, err.to_string());
-            }
-            list
-        } else {
-            return ApiReply::err(400, format!("invalid actions.json key '{key}'"));
+        };
+        let proposed = match parse_and_validate_helper_actions(&raw) {
+            Ok(entries) => entries,
+            Err(err) => return ApiReply::err(400, err.to_string()),
         };
 
-        // Fail-closed: if actions.json is absent or unreadable, treat existing as None so every
-        // run/script entry requires human confirmation.
-        let existing = read_helper_actions(&self.config_dir)
-            .ok()
-            .flatten()
-            .map(|(v, _)| v);
-        if !actions_requiring_approval(existing.as_deref(), &proposed).is_empty() {
-            return match self
+        match try_write_helper_actions_if_ungated(&self.config_dir, &proposed) {
+            Ok(HelperActionsWriteOutcome::Applied(_)) => ApiReply::ok(json!({
+                "ok": true,
+                "file": HELPER_ACTIONS_FILENAME,
+                "actions": proposed,
+            })),
+            Ok(HelperActionsWriteOutcome::ApprovalRequired(_)) => match self
                 .approvals
                 .stage(ApprovalKind::HelperActionsSet { actions: proposed })
             {
@@ -434,15 +340,7 @@ impl UiAppState {
                     "approval": card,
                 })),
                 Err(err) => ApiReply::err(400, err),
-            };
-        }
-
-        match write_helper_actions(&self.config_dir, &proposed) {
-            Ok(_) => ApiReply::ok(json!({
-                "ok": true,
-                "file": HELPER_ACTIONS_FILENAME,
-                "actions": proposed,
-            })),
+            },
             Err(err) => ApiReply::err(400, err.to_string()),
         }
     }

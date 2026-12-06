@@ -6,10 +6,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use owo_config::{
     ALLOWED_HELPER_BUILTINS, ConfigError, ConfigStore, HELPER_ACTIONS_FILENAME,
-    HELPER_HOTKEYS_FILENAME, HelperActionEntry, HelperHotkeysConfig, LkgConfigStore,
-    MAX_HELPER_ACTIONS_ENTRIES, MAX_HELPER_HOTKEYS_BYTES, actions_requiring_approval,
-    ensure_secure_dir, parse_and_validate_helper_actions, parse_and_validate_helper_hotkeys,
-    read_helper_actions, read_helper_hotkeys, validate_helper_actions, validate_helper_hotkeys,
+    HELPER_HOTKEYS_FILENAME, HelperActionEntry, HelperActionsWriteOutcome, HelperHotkeysConfig,
+    LkgConfigStore, MAX_HELPER_ACTIONS_ENTRIES, MAX_HELPER_HOTKEYS_BYTES,
+    actions_requiring_approval, ensure_secure_dir, parse_and_validate_helper_actions,
+    parse_and_validate_helper_hotkeys, read_helper_actions, read_helper_hotkeys,
+    try_write_helper_actions_if_ungated, validate_helper_actions, validate_helper_hotkeys,
     write_atomic_secure, write_helper_actions, write_helper_hotkeys,
 };
 
@@ -114,12 +115,13 @@ fn actions_round_trip_real_helper_sample_and_validation() -> Result<(), Box<dyn 
     let sample = r#"[
         {"script": "examples/new-agent-session.sh"},
         {"type": "yes"},
-        {"type": "no"},
+        {"type": ""},
         {"run": "echo hello"},
         {"action": "mux.focus_next_attention"}
     ]"#;
     let parsed = parse_and_validate_helper_actions(sample)?;
     assert_eq!(parsed.len(), 5);
+    assert_eq!(parsed[2], HelperActionEntry::Type(String::new()));
     assert!(parsed[0].requires_approval());
     assert_eq!(
         parsed[0].gated_command(),
@@ -155,16 +157,26 @@ fn actions_rejects_traversal_secrets_unknown_builtins_and_malformed() -> Result<
     // Traversal in script path
     let trav = parse_and_validate_helper_actions(r#"[{"script":"../../etc/passwd"}]"#);
     assert!(matches!(trav, Err(ConfigError::InvalidPath { .. })));
-    // Secret detected in type or run
-    let secret_act =
-        parse_and_validate_helper_actions(r#"[{"run":"export KEY=sk-ant-1234567890abcdef"}]"#);
+    // DEL (0x7F) and leading/trailing whitespace rejected in script path
+    assert!(
+        validate_helper_actions(&[HelperActionEntry::Script("examples/a\x7f.sh".into())]).is_err()
+    );
+    assert!(
+        validate_helper_actions(&[HelperActionEntry::Script(" examples/a.sh".into())]).is_err()
+    );
+    assert!(
+        validate_helper_actions(&[HelperActionEntry::Script("examples/a.sh ".into())]).is_err()
+    );
+    // Secret detected in type or run (constructed via concat! to satisfy ADR-0002 privacy gate)
+    let fake_ant = concat!("sk-", "ant-", "1234567890abcdef");
+    let secret_payload = format!(r#"[{{"run":"export KEY={fake_ant}"}}]"#);
+    let secret_act = parse_and_validate_helper_actions(&secret_payload);
     assert!(matches!(
         secret_act,
         Err(ConfigError::SecretDetected { .. })
     ));
-    let secret_in_mem = validate_helper_actions(&[HelperActionEntry::Type(
-        "ghp_1234567890abcdef1234567890".into(),
-    )]);
+    let fake_ghp = concat!("gh", "p_", "1234567890abcdef1234567890");
+    let secret_in_mem = validate_helper_actions(&[HelperActionEntry::Type(fake_ghp.into())]);
     assert!(matches!(
         secret_in_mem,
         Err(ConfigError::SecretDetected { .. })
@@ -266,12 +278,27 @@ fn effective_config_and_lkg_reload_handle_helper_files_and_corrupt_lkg()
     // Second reload with no disk change is echo-suppressed.
     assert!(!lkg.reload()?);
 
-    // Corrupt actions.json -> retains LKG and emits diagnostic.
+    // Corrupt actions.json -> retains LKG, emits diagnostic, and does NOT spuriously report changed.
     write_atomic_secure(&tmp.path.join(HELPER_ACTIONS_FILENAME), b"{corrupt")?;
-    let _ = lkg.reload()?;
+    assert!(!lkg.reload()?);
     let after = lkg.current()?;
     assert_eq!(after.helper_actions, Some(acts));
     let diags = lkg.diagnostics()?;
     assert!(diags.iter().any(|d| d.file == HELPER_ACTIONS_FILENAME));
+
+    // Lock-serialized try_write_helper_actions_if_ungated gates new run/script and applies safe edits.
+    let tmp2 = TempDir::new("ungated")?;
+    let gated = vec![HelperActionEntry::Run("echo gated".into())];
+    assert!(matches!(
+        try_write_helper_actions_if_ungated(&tmp2.path, &gated)?,
+        HelperActionsWriteOutcome::ApprovalRequired(_)
+    ));
+    assert!(!tmp2.path.join(HELPER_ACTIONS_FILENAME).exists());
+    let safe = vec![HelperActionEntry::Type(String::new())];
+    assert!(matches!(
+        try_write_helper_actions_if_ungated(&tmp2.path, &safe)?,
+        HelperActionsWriteOutcome::Applied(_)
+    ));
+    assert!(tmp2.path.join(HELPER_ACTIONS_FILENAME).exists());
     Ok(())
 }

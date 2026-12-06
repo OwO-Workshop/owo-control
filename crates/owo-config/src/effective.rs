@@ -631,6 +631,9 @@ impl LkgConfigStore {
             Ok(None) => next.helper_hotkeys = None,
             Err(err) => {
                 new_helper_hotkeys_fp = prev_helper_hotkeys_fp.clone();
+                if next.helper_hotkeys.is_some() {
+                    loaded_files.push(HELPER_HOTKEYS_FILENAME.to_string());
+                }
                 diagnostics.push(ConfigDiagnostic {
                     file: HELPER_HOTKEYS_FILENAME.into(),
                     message: format!("retaining LKG: {err}"),
@@ -647,6 +650,9 @@ impl LkgConfigStore {
             Ok(None) => next.helper_actions = None,
             Err(err) => {
                 new_helper_actions_fp = prev_helper_actions_fp.clone();
+                if next.helper_actions.is_some() {
+                    loaded_files.push(HELPER_ACTIONS_FILENAME.to_string());
+                }
                 diagnostics.push(ConfigDiagnostic {
                     file: HELPER_ACTIONS_FILENAME.into(),
                     message: format!("retaining LKG: {err}"),

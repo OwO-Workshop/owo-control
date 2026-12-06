@@ -6,8 +6,8 @@ use serde_json::Value;
 
 use crate::error::ConfigError;
 use crate::fs_sec::{
-    FileFingerprint, ensure_secure_dir, read_secure_string, verify_dir_permissions,
-    write_atomic_secure,
+    DirFlock, FileFingerprint, MAX_CONFIG_FILE_BYTES, ensure_secure_dir, read_secure_string,
+    verify_dir_permissions, write_atomic_secure, write_atomic_secure_locked,
 };
 use crate::paths::validate_no_traversal;
 use crate::secrets::{detect_secret_in_str, scan_json_for_secrets, scan_raw_text_for_secrets};
@@ -55,6 +55,15 @@ pub enum HelperActionEntry {
     Run(String),
     Script(String),
     Action(String),
+}
+
+/// Result of attempting an atomic, lock-serialized write of `actions.json` without approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperActionsWriteOutcome {
+    /// No new or changed `run`/`script` entries were present; `actions.json` was atomically written.
+    Applied(FileFingerprint),
+    /// One or more new or changed `run`/`script` entries require human approval; disk was untouched.
+    ApprovalRequired(Vec<(usize, HelperActionEntry)>),
 }
 
 impl HelperActionEntry {
@@ -270,12 +279,6 @@ pub fn write_helper_hotkeys(
         })?;
     rendered.push('\n');
     let path = dir.join(HELPER_HOTKEYS_FILENAME);
-    if rendered.len() > MAX_HELPER_HOTKEYS_BYTES {
-        return Err(ConfigError::FileTooLarge {
-            path,
-            max_bytes: MAX_HELPER_HOTKEYS_BYTES,
-        });
-    }
     ensure_secure_dir(dir)?;
     write_atomic_secure(&path, rendered.as_bytes())
 }
@@ -312,12 +315,12 @@ pub fn validate_helper_actions(entries: &[HelperActionEntry]) -> Result<(), Conf
 
         match entry {
             HelperActionEntry::Type(s) => {
-                if s.is_empty() || s.len() > MAX_HELPER_TEXT_BYTES || s.as_bytes().contains(&0) {
+                if s.len() > MAX_HELPER_TEXT_BYTES || s.as_bytes().contains(&0) {
                     return Err(ConfigError::SchemaViolation {
                         file: HELPER_ACTIONS_FILENAME.into(),
                         json_path,
                         message: format!(
-                            "entry {one_based} 'type' must be non-empty, <= {MAX_HELPER_TEXT_BYTES} bytes, and contain no NUL bytes"
+                            "entry {one_based} 'type' must be <= {MAX_HELPER_TEXT_BYTES} bytes and contain no NUL bytes"
                         ),
                     });
                 }
@@ -337,20 +340,20 @@ pub fn validate_helper_actions(entries: &[HelperActionEntry]) -> Result<(), Conf
                 }
             }
             HelperActionEntry::Script(s) => {
-                let trimmed = s.trim();
-                if trimmed.is_empty()
+                if s.is_empty()
+                    || s != s.trim()
                     || s.len() > MAX_HELPER_SCRIPT_PATH_BYTES
-                    || s.bytes().any(|b| b == 0 || b < 0x20)
+                    || s.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
                 {
                     return Err(ConfigError::SchemaViolation {
                         file: HELPER_ACTIONS_FILENAME.into(),
                         json_path,
                         message: format!(
-                            "entry {one_based} 'script' must be non-empty, <= {MAX_HELPER_SCRIPT_PATH_BYTES} bytes, and contain no NUL/control characters"
+                            "entry {one_based} 'script' must be non-empty, trimmed, <= {MAX_HELPER_SCRIPT_PATH_BYTES} bytes, and contain no NUL/control/DEL characters"
                         ),
                     });
                 }
-                validate_no_traversal(Path::new(trimmed))?;
+                validate_no_traversal(Path::new(s))?;
             }
             HelperActionEntry::Action(s) => {
                 if !ALLOWED_HELPER_BUILTINS.contains(&s.as_str()) {
@@ -372,6 +375,12 @@ pub fn validate_helper_actions(entries: &[HelperActionEntry]) -> Result<(), Conf
 
 /// Parses, secret-scans, and validates raw `actions.json` text.
 pub fn parse_and_validate_helper_actions(raw: &str) -> Result<Vec<HelperActionEntry>, ConfigError> {
+    if raw.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(ConfigError::FileTooLarge {
+            path: PathBuf::from(HELPER_ACTIONS_FILENAME),
+            max_bytes: MAX_CONFIG_FILE_BYTES,
+        });
+    }
     scan_raw_text_for_secrets(HELPER_ACTIONS_FILENAME, raw)?;
 
     let val: Value = serde_json::from_str(raw).map_err(|e| ConfigError::Decode {
@@ -490,6 +499,31 @@ pub fn write_helper_actions(
     rendered.push('\n');
     ensure_secure_dir(dir)?;
     write_atomic_secure(&dir.join(HELPER_ACTIONS_FILENAME), rendered.as_bytes())
+}
+
+/// Acquires [`DirFlock`] once, checks existing `actions.json` (fail-closed `None` if absent or
+/// corrupt), and either returns [`HelperActionsWriteOutcome::ApprovalRequired`] without touching
+/// disk or atomically writes `actions.json` at `0600` while holding the lock.
+pub fn try_write_helper_actions_if_ungated(
+    dir: &Path,
+    entries: &[HelperActionEntry],
+) -> Result<HelperActionsWriteOutcome, ConfigError> {
+    validate_helper_actions(entries)?;
+    let _lock = DirFlock::acquire(dir)?;
+    let existing = read_helper_actions(dir).ok().flatten().map(|(v, _)| v);
+    let gated = actions_requiring_approval(existing.as_deref(), entries);
+    if !gated.is_empty() {
+        let owned: Vec<(usize, HelperActionEntry)> =
+            gated.into_iter().map(|(idx, e)| (idx, e.clone())).collect();
+        return Ok(HelperActionsWriteOutcome::ApprovalRequired(owned));
+    }
+    let mut rendered = serde_json::to_string_pretty(entries).map_err(|e| ConfigError::Decode {
+        file: HELPER_ACTIONS_FILENAME.into(),
+        message: e.to_string(),
+    })?;
+    rendered.push('\n');
+    let fp = write_atomic_secure_locked(&dir.join(HELPER_ACTIONS_FILENAME), rendered.as_bytes())?;
+    Ok(HelperActionsWriteOutcome::Applied(fp))
 }
 
 /// Returns every `(index, entry)` in `proposed` that executes a command or script (`run` / `script`)

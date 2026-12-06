@@ -551,30 +551,37 @@ fn validate_and_describe(kind: ApprovalKind) -> Result<CardDescriptor, String> {
         }
         ApprovalKind::HelperActionsSet { actions } => {
             validate_helper_actions(&actions).map_err(|e| e.to_string())?;
+            let has_gated = actions.iter().any(HelperActionEntry::requires_approval);
             let mut diff_lines = vec!["@@ ~/.config/owo/actions.json @@".to_string()];
             for (idx, entry) in actions.iter().enumerate() {
-                if let Some((kind, cmd)) = entry.gated_command() {
-                    diff_lines.push(format!("+ [{idx}] {kind}: {cmd}"));
-                } else {
-                    match entry {
-                        HelperActionEntry::Type(text) => {
-                            diff_lines.push(format!("+ [{idx}] type: {text}"));
-                        }
-                        HelperActionEntry::Action(name) => {
-                            diff_lines.push(format!("+ [{idx}] action: {name}"));
-                        }
-                        HelperActionEntry::Run(_) | HelperActionEntry::Script(_) => {}
-                    }
-                }
+                let (kind, raw_val) = match entry {
+                    HelperActionEntry::Run(cmd) => ("run", cmd.as_str()),
+                    HelperActionEntry::Script(path) => ("script", path.as_str()),
+                    HelperActionEntry::Type(text) => ("type", text.as_str()),
+                    HelperActionEntry::Action(name) => ("action", name.as_str()),
+                };
+                diff_lines.push(format!("+ [{idx}] {kind}: {}", escape_diff_value(raw_val)));
             }
+            let (title, summary) = if has_gated {
+                (
+                    "Update actions.json (command/script execution)".into(),
+                    "Human confirmation required before committing command/script entries to ~/.config/owo/actions.json (0600)."
+                        .into(),
+                )
+            } else {
+                (
+                    "Update actions.json".into(),
+                    "Human confirmation required before committing OwO Helper actions to ~/.config/owo/actions.json (0600)."
+                        .into(),
+                )
+            };
             Ok((
-                "Update actions.json (command/script execution)".into(),
+                title,
                 "actions.json".into(),
-                "Human confirmation required before committing command/script entries to ~/.config/owo/actions.json (0600)."
-                    .into(),
+                summary,
                 format!("~/.config/owo/actions.json · {} entries", actions.len()),
                 diff_lines,
-                true,
+                has_gated,
                 ApprovalKind::HelperActionsSet { actions },
             ))
         }
@@ -649,6 +656,27 @@ fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<Str
             ))
         }
     }
+}
+
+fn escape_diff_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{{{:04X}}}", ch as u32);
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn now_secs() -> u64 {

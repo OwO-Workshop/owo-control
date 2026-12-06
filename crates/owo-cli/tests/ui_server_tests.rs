@@ -1178,21 +1178,22 @@ fn api_config_set_manages_helper_hotkeys_and_gates_run_script_actions() -> Resul
     assert_eq!(hk_reply.body["file"], json!("hotkeys.json"));
     assert_eq!(hk_reply.body["hotkeys"]["hop"], json!("F15"));
 
-    // Keyed update on hop also applies directly.
+    // Whole-document update with JSON-encoded string also applies directly.
     let hop_body = serde_json::to_vec(&json!({
         "file": "hotkeys.json",
-        "key": "hop",
-        "value": "F14"
+        "key": "hotkeys",
+        "value": r#"{"hop":"F14","macros":["F16","F19","F20"]}"#
     }))?;
     let hop_reply = state.dispatch_api(ApiEndpoint::ConfigSet, &hop_body);
     assert_eq!(hop_reply.status, 200);
     assert_eq!(hop_reply.body["hotkeys"]["hop"], json!("F14"));
 
-    // 2. actions.json with only type/action applies directly.
+    // 2. actions.json with only type/action (including blank {"type":""} slot) applies directly.
     let safe_act_body = serde_json::to_vec(&json!({
         "file": "actions",
         "value": [
             { "type": "yes" },
+            { "type": "" },
             { "action": "mux.focus_next_attention" }
         ]
     }))?;
@@ -1203,17 +1204,20 @@ fn api_config_set_manages_helper_hotkeys_and_gates_run_script_actions() -> Resul
     let actions_path = env.config_dir.join("actions.json");
     assert!(actions_path.exists());
 
-    // GET /api/config exposes helper_hotkeys and helper_actions.
+    // GET /api/config exposes helper_hotkeys/helper_actions AND top-level hotkeys/actions.
     let get_reply = state.dispatch_api(ApiEndpoint::ConfigGet, &[]);
     assert_eq!(get_reply.status, 200);
     assert_eq!(
         get_reply.body["effective"]["helper_hotkeys"]["hop"],
         json!("F14")
     );
+    assert_eq!(get_reply.body["hotkeys"]["hop"], json!("F14"));
     assert_eq!(
         get_reply.body["effective"]["helper_actions"][0]["type"],
         json!("yes")
     );
+    assert_eq!(get_reply.body["actions"][0]["type"], json!("yes"));
+    assert_eq!(get_reply.body["actions"][1]["type"], json!(""));
 
     // 3. Invalid actions entry is rejected 400 (never staged).
     let bad_act_body = serde_json::to_vec(&json!({
@@ -1277,6 +1281,24 @@ fn api_config_set_manages_helper_hotkeys_and_gates_run_script_actions() -> Resul
     assert!(on_disk_after_approve.contains("examples/new-agent-session.sh"));
     let mode = fs::symlink_metadata(&actions_path)?.permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
+
+    // 5. Approval card diff_lines escapes newlines & Unicode bidi overrides, and sets danger=false for safe actions.
+    let spoof_card = state.approvals.stage(ApprovalKind::HelperActionsSet {
+        actions: vec![owo_config::HelperActionEntry::Run(
+            "echo ok\n+ [1] type: spoof\u{202E}evil".into(),
+        )],
+    })?;
+    assert!(spoof_card.danger);
+    assert_eq!(spoof_card.diff_lines.len(), 2);
+    assert!(!spoof_card.diff_lines[1].contains('\n'));
+    assert!(spoof_card.diff_lines[1].contains("\\n"));
+    assert!(spoof_card.diff_lines[1].contains("\\u{202E}"));
+
+    let safe_card = state.approvals.stage(ApprovalKind::HelperActionsSet {
+        actions: vec![owo_config::HelperActionEntry::Type("hello".into())],
+    })?;
+    assert!(!safe_card.danger);
+    assert_eq!(safe_card.title, "Update actions.json");
 
     Ok(())
 }

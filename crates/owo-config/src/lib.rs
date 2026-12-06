@@ -26,10 +26,11 @@ pub use fs_sec::{
 };
 pub use helper::{
     ALLOWED_HELPER_BUILTINS, HELPER_ACTIONS_FILENAME, HELPER_HOTKEYS_FILENAME, HelperActionEntry,
-    HelperHotkeysConfig, MAX_HELPER_ACTIONS_ENTRIES, MAX_HELPER_HOTKEYS_BYTES,
-    actions_requiring_approval, parse_and_validate_helper_actions,
+    HelperActionsWriteOutcome, HelperHotkeysConfig, MAX_HELPER_ACTIONS_ENTRIES,
+    MAX_HELPER_HOTKEYS_BYTES, actions_requiring_approval, parse_and_validate_helper_actions,
     parse_and_validate_helper_hotkeys, read_helper_actions, read_helper_hotkeys,
-    validate_helper_actions, validate_helper_hotkeys, write_helper_actions, write_helper_hotkeys,
+    try_write_helper_actions_if_ungated, validate_helper_actions, validate_helper_hotkeys,
+    write_helper_actions, write_helper_hotkeys,
 };
 pub use model::{
     AgentProfile, HardwareConfig, HarnessConfig, HarnessWorkspaceConfig, HotkeysConfig,

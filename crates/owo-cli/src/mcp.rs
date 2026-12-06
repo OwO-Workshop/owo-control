@@ -8,11 +8,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_config::{
     ConfigFile, ConfigStore, ConfigWatcher, EffectiveConfig, HELPER_ACTIONS_FILENAME,
-    HELPER_HOTKEYS_FILENAME, LkgConfigStore, PolicyTier, actions_requiring_approval,
+    HELPER_HOTKEYS_FILENAME, HelperActionsWriteOutcome, LkgConfigStore, PolicyTier,
     ensure_secure_dir, expand_config_path, get_effective_key, parse_and_validate_helper_actions,
     parse_and_validate_helper_hotkeys, read_helper_actions, read_helper_hotkeys,
-    resolve_owo_home_env, set_config_key, validate_no_traversal, write_helper_actions,
-    write_helper_hotkeys,
+    resolve_owo_home_env, set_config_key, try_write_helper_actions_if_ungated,
+    validate_no_traversal, write_helper_hotkeys,
 };
 use owo_ipc::{RpcClient, ToolCallResult, ToolContent, read_frame_bytes, write_frame};
 use serde::{Deserialize, Serialize};
@@ -634,30 +634,33 @@ impl McpGateway {
                 let raw = serde_json::to_string(actions_val).map_err(|e| e.to_string())?;
                 let proposed =
                     parse_and_validate_helper_actions(&raw).map_err(|e| e.to_string())?;
-                let existing = read_helper_actions(&self.opts.config_dir)
-                    .ok()
-                    .flatten()
-                    .map(|(v, _)| v);
-                let requires_approval =
-                    !actions_requiring_approval(existing.as_deref(), &proposed).is_empty();
                 // NEVER silently write new/changed `run` or `script` entries via MCP, even under Allow!
-                if requires_approval || !matches!(tier, PolicyTier::Allow) {
+                if !matches!(tier, PolicyTier::Allow) {
                     let card =
                         approvals.stage(ApprovalKind::HelperActionsSet { actions: proposed })?;
-                    staged_approval_reply(&card)
-                } else {
-                    write_helper_actions(&self.opts.config_dir, &proposed)
-                        .map_err(|e| e.to_string())?;
-                    let payload = json!({
-                        "status": "applied",
-                        "file": HELPER_ACTIONS_FILENAME,
-                        "actions": proposed,
-                    });
-                    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-                    Ok(ToolCallResult {
-                        content: vec![ToolContent::text(text)],
-                        is_error: false,
-                    })
+                    return staged_approval_reply(&card);
+                }
+                match try_write_helper_actions_if_ungated(&self.opts.config_dir, &proposed)
+                    .map_err(|e| e.to_string())?
+                {
+                    HelperActionsWriteOutcome::Applied(_) => {
+                        let payload = json!({
+                            "status": "applied",
+                            "file": HELPER_ACTIONS_FILENAME,
+                            "actions": proposed,
+                        });
+                        let text =
+                            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                        Ok(ToolCallResult {
+                            content: vec![ToolContent::text(text)],
+                            is_error: false,
+                        })
+                    }
+                    HelperActionsWriteOutcome::ApprovalRequired(_) => {
+                        let card = approvals
+                            .stage(ApprovalKind::HelperActionsSet { actions: proposed })?;
+                        staged_approval_reply(&card)
+                    }
                 }
             }
             other => Err(format!("unknown control action '{other}'")),
