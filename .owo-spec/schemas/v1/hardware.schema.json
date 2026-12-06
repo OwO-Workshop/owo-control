@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://owo-workshop.github.io/owo-spec/schemas/v1/hardware.schema.json",
   "title": "OwO Hardware Overlay Configuration (hardware.toml)",
-  "description": "Configuration at ~/.config/owo/hardware.toml (mode 0600) governing OwO Helper hotkeys/macros, OwO Terminal USB CDC broker settings, and OwO Pad Vial HID parameters.",
+  "description": "Configuration at ~/.config/owo/hardware.toml (mode 0600) governing OwO Terminal USB CDC broker settings and OwO Pad Vial HID parameters.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version"],
@@ -10,54 +10,6 @@
     "schema_version": {
       "const": 1,
       "description": "Configuration schema version. Must be 1."
-    },
-    "helper": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "enabled": {
-          "type": "boolean",
-          "default": true
-        },
-        "keypad_profile": {
-          "type": "string",
-          "enum": ["owo-pad", "wooting-uwu", "custom"],
-          "default": "owo-pad"
-        },
-        "hop_hotkey": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64,
-          "default": "F13"
-        },
-        "mux_probe_timeout_ms": {
-          "type": "integer",
-          "minimum": 50,
-          "maximum": 2000,
-          "default": 500,
-          "description": "Bounded timeout when probing OwO Mux control.sock before falling back to iTerm2/Ghostty."
-        },
-        "fallback_terminals": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "enum": ["iterm2", "ghostty", "terminal"]
-          },
-          "maxItems": 4,
-          "uniqueItems": true,
-          "default": ["ghostty", "iterm2"]
-        },
-        "macros": {
-          "type": "object",
-          "description": "Macro bindings keyed by F16-F18 or macro_1..macro_8. Each entry MUST specify exactly one action key (type, run, or script).",
-          "additionalProperties": false,
-          "patternProperties": {
-            "^(f1[6-8]|macro_[1-8])$": {
-              "$ref": "#/$defs/macroAction"
-            }
-          }
-        }
-      }
     },
     "terminal": {
       "type": "object",
@@ -156,51 +108,6 @@
           "default": 0
         }
       }
-    }
-  },
-  "$defs": {
-    "macroAction": {
-      "type": "object",
-      "additionalProperties": false,
-      "oneOf": [
-        {
-          "required": ["type"],
-          "properties": {
-            "label": { "type": "string", "minLength": 1, "maxLength": 64 },
-            "type": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 1024,
-              "description": "Literal text typed into the active application."
-            }
-          }
-        },
-        {
-          "required": ["run"],
-          "properties": {
-            "label": { "type": "string", "minLength": 1, "maxLength": 64 },
-            "run": {
-              "type": "array",
-              "minItems": 1,
-              "maxItems": 32,
-              "items": { "type": "string", "minLength": 1, "maxLength": 512 },
-              "description": "Explicit argv array executed directly without a shell."
-            }
-          }
-        },
-        {
-          "required": ["script"],
-          "properties": {
-            "label": { "type": "string", "minLength": 1, "maxLength": 64 },
-            "script": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 512,
-              "description": "Path to a user-owned executable script validated against traversal and symlinks."
-            }
-          }
-        }
-      ]
     }
   }
 }

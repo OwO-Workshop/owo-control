@@ -141,6 +141,28 @@
             }
           }
         },
+        "macros": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/policyTier",
+              "default": "read-only",
+              "description": "OwO Macros (`owo_macros_*`) global-hotkey & macro daemon. Read-only status, action listing, and permission status run directly; macro/hotkey mutations and action execution always resolve to 'prompt-user' Micro-Approval Cards."
+            },
+            "allow_unapproved_writes": {
+              "const": false,
+              "default": false,
+              "description": "Never silently auto-applied: agent-invoked mutations to ~/.config/owo/macros.toml (actions, keypad_profile, hop_hotkey) always resolve to 'prompt-user' Micro-Approval Card confirmation."
+            },
+            "allow_unapproved_exec": {
+              "const": false,
+              "default": false,
+              "description": "Never silently auto-applied: agent-invoked execution of macro actions (type, run, script) always resolves to 'prompt-user' Micro-Approval Card confirmation."
+            }
+          }
+        },
         "print": {
           "type": "object",
           "additionalProperties": false,
@@ -240,6 +262,7 @@
                 "mux": { "$ref": "#/$defs/policyTier" },
                 "speak": { "$ref": "#/$defs/policyTier" },
                 "hardware": { "$ref": "#/$defs/policyTier" },
+                "macros": { "$ref": "#/$defs/policyTier" },
                 "print": { "$ref": "#/$defs/policyTier" },
                 "config": { "$ref": "#/$defs/policyTier" },
                 "harness": { "$ref": "#/$defs/policyTier" }

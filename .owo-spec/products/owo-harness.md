@@ -120,7 +120,7 @@ Per [`policies/security.md`](../policies/security.md):
   - `tools/macros/macro-helpers.sh`: When `owo-mux` is on `PATH` and `control.sock` is live, launches sessions via `owo-mux ctl sessions create --cwd <dir> --program <cmd> --arg ...` before falling back to iTerm2 / Ghostty / Terminal.app.
   - `tools/artifact/artifact.sh`: When `TERM_PROGRAM="OwOMux"` or `OWO_MUX_SOCKET` is live, calls `owo-mux ctl artifact open --path <file> --title <title>` (additive to Mux's passive PTY `ArtifactStreamScanner`), falling back cleanly to local browser or remote `artifact pull`.
   - `tools/statusline/statusline.py` -> `$OWO_HOME/cache/usage.txt`: Pure data TSV readable by both `owo-monitor` and `OwO Mux` with zero IPC coupling.
-- **With OwO Hardware:** Any OwO Harness macro (`new-ticket.sh`, `new-chat.sh`) can be bound to an **OwO Pad** macro key (`F16`-`F18`) via **OwO Helper**'s `~/.config/owo/actions.json`.
+- **With OwO Macros (`OwO-Workshop/owo-macros`):** Any OwO Harness macro (`new-ticket.sh`, `new-chat.sh`) can be bound to an **OwO Pad** or **Wooting UwU** macro key (`F16`-`F18` / `macro_1`–`macro_8`) via **OwO Macros**'s `~/.config/owo/macros.toml` (`[macros.actions]`, migrating `hardware.toml` `[macros]` and `actions.json`).
 
 ---
 

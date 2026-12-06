@@ -285,9 +285,37 @@ fn embedded_ui_assets_contain_zero_external_urls_and_all_spec_files() -> Result<
         }
     }
 
+    for path in [
+        "icons/owo-line.svg",
+        "icons/owo-mux.svg",
+        "icons/owo-control.svg",
+        "icons/owo-speak.svg",
+        "icons/owo-terminal.svg",
+        "icons/owo-pad.svg",
+        "icons/owo-studio.svg",
+        "icons/owo-macros.svg",
+        "icons/owo-print.svg",
+        "icons/owo-harness.svg",
+        "icons/owo-monitor.svg",
+    ] {
+        let asset = embedded_asset(path).ok_or_else(|| format!("missing embedded icon {path}"))?;
+        assert_eq!(asset.content_type, "image/svg+xml; charset=utf-8");
+        assert!(!asset.bytes.is_empty(), "empty embedded icon {path}");
+        let text = std::str::from_utf8(asset.bytes)?;
+        assert!(text.contains("<svg"), "embedded icon {path} is not SVG");
+        let without_w3_ns = text
+            .replace("xmlns=\"http://www.w3.org/2000/svg\"", "")
+            .replace("xmlns:xlink=\"http://www.w3.org/1999/xlink\"", "");
+        assert!(
+            !without_w3_ns.contains("http://") && !without_w3_ns.contains("https://"),
+            "embedded icon {path} must not contain external network URLs"
+        );
+    }
+
     let html_cfg = render_index_html(UiSurface::Config, "owo_brass");
     assert!(html_cfg.contains("data-owo-theme=\"owo_brass\""));
     assert!(html_cfg.contains("data-owo-surface=\"config\""));
+    assert!(html_cfg.contains("/icons/owo-control.svg"));
     assert!(!html_cfg.contains("meta name=\"owo-token\""));
     assert!(!html_cfg.contains("http://") && !html_cfg.contains("https://"));
 
@@ -499,6 +527,18 @@ fn unix_socket_server_serves_0600_getpeereid_with_zero_tcp_ports() -> Result<(),
     assert_eq!(r_font.status, 200);
     assert_eq!(r_font.header("content-type"), Some("font/woff2"));
     assert!(r_font.body.len() > 1000);
+
+    let r_icon = send_unix_request(
+        &sock_for_client,
+        "GET /icons/owo-control.svg HTTP/1.1\r\nHost: owo-ui\r\nConnection: close\r\n\r\n",
+    )?;
+    assert_eq!(r_icon.status, 200);
+    assert_eq!(
+        r_icon.header("content-type"),
+        Some("image/svg+xml; charset=utf-8")
+    );
+    assert_eq!(r_icon.header("content-security-policy"), Some(STRICT_CSP));
+    assert!(std::str::from_utf8(&r_icon.body)?.contains("<svg"));
 
     let r_doctor = send_unix_request(
         &sock_for_client,

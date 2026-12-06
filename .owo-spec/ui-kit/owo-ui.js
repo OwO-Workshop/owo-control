@@ -1,7 +1,8 @@
 /* The OwO Line - Shared Zero-Network Local WebView Runtime Helper (v1.0.0)
  * Strict-CSP compliant: zero eval, zero innerHTML, zero external network calls.
- * Works identically over owo-ui:// (OwO Mux WKWebView -> 0600 AF_UNIX) or
- * ephemeral 127.0.0.1 loopback + 32-hex X-OwO-Token header in a browser. */
+ * Works identically over owo-ui:// (OwO Mux webview session -> 0600 AF_UNIX) or
+ * ephemeral 127.0.0.1 loopback + 32-hex X-OwO-Token header in a browser; both
+ * served only by owo-control (owo ui), never a product-private transport. */
 
 (function initOwOUI(root) {
   'use strict';

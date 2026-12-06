@@ -24,7 +24,7 @@
         "lan_only": {
           "const": true,
           "default": true,
-          "description": "Hard invariant: connections are restricted strictly to pinned RFC 1918 / link-local LAN IPv4 addresses. Zero internet, zero Bambu Cloud, public IPs rejected fail-closed."
+          "description": "Hard invariant: connections are restricted strictly to pinned RFC 1918 / link-local LAN IPv4 addresses (excluding cloud metadata endpoints 169.254.169.254 and 169.254.170.2). Zero internet, zero Bambu Cloud, public IPs rejected fail-closed."
         },
         "allow_public_ips": {
           "const": false,
@@ -141,6 +141,70 @@
         }
       }
     },
+    "mux_bridge": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Opt-in, fail-closed OwO Mux External App Session status bridge (disabled by default; omitted table or enabled=false spawns zero threads/tasks, zero AF_UNIX probes, and zero idle wakeups). Registers active printers in OwO Mux's Left Sidebar via register-app --surface print so clicking opens owo ui print as a Mux webview session.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Fail-closed default: false. When omitted or false, owo-printd spawns zero bridge threads/tasks and performs zero AF_UNIX or CLI probes."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["per_printer", "fleet"],
+          "default": "per_printer",
+          "description": "Sidebar session granularity: one session per configured printer ('per_printer') or a single aggregate session ('fleet', highest severity wins)."
+        },
+        "folder": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "not": {
+            "pattern": "^\\s+$"
+          },
+          "default": "3D Print",
+          "description": "OwO Mux Left Sidebar folder display name (1..=64 non-control chars, non-blank)."
+        },
+        "debounce_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000,
+          "default": 250,
+          "description": "Steady-state telemetry coalesce window in milliseconds (0..=10000). High-priority transitions ('error' and 'needs_attention') bypass debounce immediately."
+        },
+        "reconnect_initial_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 60000,
+          "default": 1000,
+          "description": "Initial exponential backoff delay in milliseconds when OwO Mux is absent or disconnects (100..=60000)."
+        },
+        "reconnect_max_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 300000,
+          "default": 30000,
+          "description": "Maximum exponential backoff ceiling in milliseconds (100..=300000). Runtime validation enforces reconnect_max_ms >= reconnect_initial_ms."
+        },
+        "socket_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^(~/|/)[^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f/]$",
+          "not": {
+            "anyOf": [
+              { "pattern": "(^|/)\\.\\.(/|$)" },
+              { "pattern": "//" }
+            ]
+          },
+          "default": "~/Library/Application Support/owo/mux/control.sock",
+          "description": "Optional explicit absolute (/...) or home-relative (~/...) path to OwO Mux's 0600 AF_UNIX control socket. Rejects relative paths, '..' traversal, '//', control characters, and trailing slashes; runtime additionally rejects symlinks (O_NOFOLLOW) and enforces getpeereid() ownership."
+        }
+      }
+    },
     "printers": {
       "type": "object",
       "description": "Map of named local LAN printer profiles keyed by printer ID. Contains non-secret metadata ONLY; printer Access Codes are stored strictly in macOS Keychain (WhenUnlockedThisDeviceOnly) and are prohibited here.",
@@ -168,7 +232,10 @@
         "lan_ip": {
           "type": "string",
           "pattern": "^(10\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])|172\\.(1[6-9]|2[0-9]|3[0-1])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])|192\\.168\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])|169\\.254\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]))$",
-          "description": "Pinned RFC 1918 (10/8, 172.16/12, 192.168/16) or link-local (169.254/16) IPv4 literal. Public IPs, loopback, CGNAT, and DNS hostnames fail closed."
+          "not": {
+            "enum": ["169.254.169.254", "169.254.170.2"]
+          },
+          "description": "Pinned RFC 1918 (10/8, 172.16/12, 192.168/16) or link-local (169.254/16, excluding cloud metadata endpoints 169.254.169.254 IMDS and 169.254.170.2 AWS ECS task metadata) IPv4 literal. Public IPs, cloud metadata endpoints, loopback, CGNAT, and DNS hostnames fail closed."
         },
         "serial": {
           "type": "string",
@@ -209,8 +276,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 65535,
-          "default": 6000,
-          "description": "Local LAN TLS camera stream port."
+          "description": "Optional local LAN TLS camera stream port. When omitted, defaults by backend and model: 322 (RTSPS) for bambu-lan H2C/H2D/X1C/custom, 6000 (legacy TLS JPEG) for bambu-lan P1S/A1, and 443 (TLS webcam front) for klipper-moonraker."
         },
         "tls_cert_sha256": {
           "type": "string",
@@ -220,7 +286,7 @@
         "keychain_account": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-          "description": "Optional macOS Keychain account identifier for looking up the printer's Access Code (defaults to the printer ID). Never put the Access Code value itself in TOML."
+          "description": "Optional macOS Keychain lookup key for the printer's credential (Bambu Access Code or Moonraker API key), stored under account 'printer:<key>'. Defaults to the printer's serial when omitted. Never put the secret value itself in TOML."
         },
         "vortek_hotends": {
           "type": "integer",

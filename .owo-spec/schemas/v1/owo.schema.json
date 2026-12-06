@@ -158,7 +158,7 @@
           "minLength": 1,
           "maxLength": 64,
           "default": "Cmd+Comma",
-          "description": "Shortcut in any OwO app to open its on-demand owo ui <product> local WebView (rendered inside OwO Mux or in a standalone browser)."
+          "description": "OwO Mux shortcut that opens the owo ui mux settings surface as a webview session (headless OwO products have no settings shortcut; they open settings via owo ui <surface>)."
         },
         "speak_push_to_talk": {
           "type": "string",

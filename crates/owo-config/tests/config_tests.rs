@@ -106,7 +106,7 @@ fn validates_all_six_schemas_and_rejects_violations() -> Result<(), Box<dyn Erro
     )?;
     parse_and_validate_toml(
         ConfigFile::Hardware,
-        "schema_version = 1\n[helper.macros.f16]\nlabel = \"Ping\"\ntype = \"hello\"\n",
+        "schema_version = 1\n[terminal]\nusb_vid = \"0x303A\"\n[pad]\nrgb_brightness_cap = 85\n",
     )?;
     parse_and_validate_toml(
         ConfigFile::Harness,
@@ -131,13 +131,23 @@ fn validates_all_six_schemas_and_rejects_violations() -> Result<(), Box<dyn Erro
     );
     assert!(matches!(bad_prop, Err(ConfigError::SchemaViolation { .. })));
 
-    // Reject hardware macro with both `type` and `run` (oneOf violation)
-    let bad_macro = parse_and_validate_toml(
+    // Reject hardware.toml pad brightness exceeding power budget cap (maximum: 85)
+    let bad_pad_cap = parse_and_validate_toml(
         ConfigFile::Hardware,
-        "schema_version = 1\n[helper.macros.f16]\ntype = \"hi\"\nrun = [\"echo\"]\n",
+        "schema_version = 1\n[pad]\nrgb_brightness_cap = 120\n",
     );
     assert!(matches!(
-        bad_macro,
+        bad_pad_cap,
+        Err(ConfigError::SchemaViolation { .. })
+    ));
+
+    // Reject removed [helper] table in hardware.toml (moved to macros.schema.json)
+    let bad_helper = parse_and_validate_toml(
+        ConfigFile::Hardware,
+        "schema_version = 1\n[helper.macros.f16]\nlabel = \"Ping\"\ntype = \"hello\"\n",
+    );
+    assert!(matches!(
+        bad_helper,
         Err(ConfigError::SchemaViolation { .. })
     ));
 
