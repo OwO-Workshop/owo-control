@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use owo_config::{
-    ConfigFile, ensure_secure_dir, read_secure_string, set_config_key, write_atomic_secure,
+    ConfigFile, HelperActionEntry, HelperHotkeysConfig, ensure_secure_dir, read_secure_string,
+    set_config_key, validate_helper_actions, validate_helper_hotkeys, write_atomic_secure,
+    write_helper_actions, write_helper_hotkeys,
 };
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +68,12 @@ pub enum ApprovalKind {
         file: String,
         key: String,
         value: String,
+    },
+    HelperActionsSet {
+        actions: Vec<HelperActionEntry>,
+    },
+    HelperHotkeysSet {
+        hotkeys: HelperHotkeysConfig,
     },
 }
 
@@ -541,6 +549,54 @@ fn validate_and_describe(kind: ApprovalKind) -> Result<CardDescriptor, String> {
                 },
             ))
         }
+        ApprovalKind::HelperActionsSet { actions } => {
+            validate_helper_actions(&actions).map_err(|e| e.to_string())?;
+            let mut diff_lines = vec!["@@ ~/.config/owo/actions.json @@".to_string()];
+            for (idx, entry) in actions.iter().enumerate() {
+                if let Some((kind, cmd)) = entry.gated_command() {
+                    diff_lines.push(format!("+ [{idx}] {kind}: {cmd}"));
+                } else {
+                    match entry {
+                        HelperActionEntry::Type(text) => {
+                            diff_lines.push(format!("+ [{idx}] type: {text}"));
+                        }
+                        HelperActionEntry::Action(name) => {
+                            diff_lines.push(format!("+ [{idx}] action: {name}"));
+                        }
+                        HelperActionEntry::Run(_) | HelperActionEntry::Script(_) => {}
+                    }
+                }
+            }
+            Ok((
+                "Update actions.json (command/script execution)".into(),
+                "actions.json".into(),
+                "Human confirmation required before committing command/script entries to ~/.config/owo/actions.json (0600)."
+                    .into(),
+                format!("~/.config/owo/actions.json · {} entries", actions.len()),
+                diff_lines,
+                true,
+                ApprovalKind::HelperActionsSet { actions },
+            ))
+        }
+        ApprovalKind::HelperHotkeysSet { hotkeys } => {
+            let normalized = validate_helper_hotkeys(&hotkeys).map_err(|e| e.to_string())?;
+            Ok((
+                "Update hotkeys.json".into(),
+                "hotkeys.json".into(),
+                "Human confirmation required before committing OwO Helper hotkeys to ~/.config/owo/hotkeys.json (0600)."
+                    .into(),
+                format!("~/.config/owo/hotkeys.json · hop={}", normalized.hop),
+                vec![
+                    "@@ ~/.config/owo/hotkeys.json @@".into(),
+                    format!("+ hop = \"{}\"", normalized.hop),
+                    format!("+ macros = {:?}", normalized.macros),
+                ],
+                false,
+                ApprovalKind::HelperHotkeysSet {
+                    hotkeys: normalized,
+                },
+            ))
+        }
     }
 }
 
@@ -575,6 +631,22 @@ fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<Str
             }
             set_config_key(config_dir, cfg_file, key, value).map_err(|e| e.to_string())?;
             Ok(format!("updated {}: {key} = {value}", cfg_file.filename()))
+        }
+        ApprovalKind::HelperActionsSet { actions } => {
+            validate_helper_actions(actions).map_err(|e| e.to_string())?;
+            write_helper_actions(config_dir, actions).map_err(|e| e.to_string())?;
+            Ok(format!(
+                "updated ~/.config/owo/actions.json ({} entries)",
+                actions.len()
+            ))
+        }
+        ApprovalKind::HelperHotkeysSet { hotkeys } => {
+            let normalized = validate_helper_hotkeys(hotkeys).map_err(|e| e.to_string())?;
+            write_helper_hotkeys(config_dir, &normalized).map_err(|e| e.to_string())?;
+            Ok(format!(
+                "updated ~/.config/owo/hotkeys.json: hop={}, macros={:?}",
+                normalized.hop, normalized.macros
+            ))
         }
     }
 }
