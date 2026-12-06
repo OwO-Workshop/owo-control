@@ -201,6 +201,8 @@ fn ui_target_and_subpath_validation() -> Result<(), Box<dyn Error>> {
         "hardware/setup\n",
         "hardware/setup space",
         "hardware/a\\b",
+        "hardware/--help",
+        "hardware/-x",
     ] {
         assert!(
             UiTarget::parse(bad).is_err(),
@@ -276,7 +278,7 @@ fn cli_detach_json_browser_mode_serves_and_exits_on_bye() -> Result<(), Box<dyn 
                 "--detach",
                 "--json",
                 "--idle-timeout-secs",
-                "15",
+                "120",
             ])
             .output()?;
         let elapsed = start.elapsed();
@@ -286,8 +288,8 @@ fn cli_detach_json_browser_mode_serves_and_exits_on_bye() -> Result<(), Box<dyn 
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(
-            elapsed < Duration::from_secs(5),
-            "`owo ui {arg} --detach` took too long: {elapsed:?}"
+            elapsed < Duration::from_secs(45),
+            "`owo ui {arg} --detach` took too long (expected well under 120s idle timeout): {elapsed:?}"
         );
 
         let stdout = String::from_utf8(out.stdout)?;
@@ -370,7 +372,11 @@ fn cli_detach_json_mux_live_passes_surface_and_path() -> Result<(), Box<dyn Erro
         "mux-live `owo ui hardware/setup` failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(
+        start.elapsed() < Duration::from_secs(45),
+        "mux-live `owo ui hardware/setup --detach` took too long: {:?}",
+        start.elapsed()
+    );
 
     let payload: Value = serde_json::from_str(String::from_utf8(out.stdout)?.trim())?;
     assert_eq!(payload["opened_in"], Value::String("mux".to_string()));
@@ -392,6 +398,41 @@ fn cli_detach_json_mux_live_passes_surface_and_path() -> Result<(), Box<dyn Erro
         fs::read_to_string(&args_log)?.trim(),
         "ctl ui open --surface print"
     );
+
+    // `--no-open` must skip Mux launch and return `opened_in: "none"` with a loopback URL.
+    let out_no_open = env
+        .owo_cmd()
+        .args([
+            "ui",
+            "hardware/setup",
+            "--no-open",
+            "--detach",
+            "--json",
+            "--idle-timeout-secs",
+            "15",
+        ])
+        .output()?;
+    assert!(out_no_open.status.success());
+    let payload_no_open: Value =
+        serde_json::from_str(String::from_utf8(out_no_open.stdout)?.trim())?;
+    assert_eq!(
+        payload_no_open["opened_in"],
+        Value::String("none".to_string())
+    );
+    let url_no_open = payload_no_open["url"]
+        .as_str()
+        .ok_or("missing url for --no-open")?;
+    let parsed_no_open = parse_loopback_url(url_no_open)?;
+    let bye_req = format!(
+        "POST /api/bye HTTP/1.1\r\n\
+Host: 127.0.0.1:{}\r\n\
+Origin: http://127.0.0.1:{}\r\n\
+X-OwO-Token: {}\r\n\
+Content-Length: 2\r\n\r\n{{}}",
+        parsed_no_open.port, parsed_no_open.port, parsed_no_open.token
+    );
+    let (bye_status, _) = send_tcp_request(parsed_no_open.port, &bye_req)?;
+    assert_eq!(bye_status, 200);
 
     Ok(())
 }

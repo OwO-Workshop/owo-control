@@ -31,8 +31,7 @@ const CONNECTION_READ_SLICE: Duration = Duration::from_millis(250);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const DEFAULT_BROWSER_IDLE_SECS: u64 = 600;
 const DEFAULT_UNIX_IDLE_SECS: u64 = 1800;
-const DETACHED_READY_TIMEOUT: Duration = Duration::from_secs(5);
-const INTERNAL_SERVE_DETACHED: &str = "__serve-detached";
+const DETACHED_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Transport B: Hardened ephemeral `127.0.0.1:0` loopback HTTP/1.1 server for standalone browsers.
 pub struct UiLoopbackServer {
@@ -87,20 +86,19 @@ impl UiLoopbackServer {
     /// Builds the browser launch URL with an optional validated client-side subpath (`#t=<token>/<path>`).
     #[must_use]
     pub fn url_for_target(&self, surface: UiSurface, path: Option<&str>) -> String {
-        match path {
-            Some(p) if validate_subpath(p).is_ok() => format!(
-                "http://127.0.0.1:{}/{}#t={}/{p}",
-                self.port,
-                surface.as_str(),
-                self.token
-            ),
-            _ => format!(
-                "http://127.0.0.1:{}/{}#t={}",
-                self.port,
-                surface.as_str(),
-                self.token
-            ),
+        let mut url = format!(
+            "http://127.0.0.1:{}/{}#t={}",
+            self.port,
+            surface.as_str(),
+            self.token
+        );
+        if let Some(p) = path
+            && validate_subpath(p).is_ok()
+        {
+            url.push('/');
+            url.push_str(p);
         }
+        url
     }
 
     /// Serves requests until `/api/bye` or `idle_timeout` elapses.
@@ -321,9 +319,6 @@ pub fn run_ui_command(
             "serve-socket" => {
                 return run_serve_socket(config_dir, runtime_dir, app_search_dirs, &args[1..]);
             }
-            INTERNAL_SERVE_DETACHED => {
-                return run_serve_detached(config_dir, runtime_dir, app_search_dirs, &args[1..]);
-            }
             _ => {}
         }
     }
@@ -369,7 +364,10 @@ pub fn run_ui_command(
         i += 1;
     }
 
-    if !force_browser && try_open_in_mux_path(target.surface, target.path.as_deref(), runtime_dir) {
+    if !force_browser
+        && !no_open
+        && try_open_in_mux_path(target.surface, target.path.as_deref(), runtime_dir)
+    {
         if as_json {
             emit_launch_json("mux", None)?;
         }
@@ -378,21 +376,7 @@ pub fn run_ui_command(
 
     if detach {
         let (port, url) = spawn_detached_loopback(config_dir, runtime_dir, &target, idle_secs)?;
-        if !no_open {
-            open_browser_url(&url);
-        }
-        if as_json {
-            let opened_in = if no_open { "none" } else { "browser" };
-            emit_launch_json(opened_in, Some(&url))?;
-        } else {
-            println!(
-                "OwO UI ({}) listening on 127.0.0.1:{port}",
-                target.surface.as_str()
-            );
-            if no_open {
-                println!("Open in browser: {url}");
-            }
-        }
+        finish_browser_launch(target.surface, port, &url, no_open, as_json)?;
         return Ok(());
     }
 
@@ -403,22 +387,33 @@ pub fn run_ui_command(
     );
     let server = UiLoopbackServer::bind_ephemeral(state, Duration::from_secs(idle_secs))?;
     let url = server.url_for_target(target.surface, target.path.as_deref());
+    finish_browser_launch(target.surface, server.port(), &url, no_open, as_json)?;
+    server.serve()
+}
+
+fn finish_browser_launch(
+    surface: UiSurface,
+    port: u16,
+    url: &str,
+    no_open: bool,
+    as_json: bool,
+) -> Result<(), String> {
+    if !no_open {
+        open_browser_url(url);
+    }
     if as_json {
         let opened_in = if no_open { "none" } else { "browser" };
-        emit_launch_json(opened_in, Some(&url))?;
+        emit_launch_json(opened_in, Some(url))?;
     } else {
         println!(
-            "OwO UI ({}) listening on 127.0.0.1:{}",
-            target.surface.as_str(),
-            server.port()
+            "OwO UI ({}) listening on 127.0.0.1:{port}",
+            surface.as_str()
         );
+        if no_open {
+            println!("Open in browser: {url}");
+        }
     }
-    if !no_open {
-        open_browser_url(&url);
-    } else if !as_json {
-        println!("Open in browser: {url}");
-    }
-    server.serve()
+    Ok(())
 }
 
 fn emit_launch_json(opened_in: &str, url: Option<&str>) -> Result<(), String> {
@@ -450,8 +445,10 @@ fn spawn_detached_loopback(
     let exe = std::env::current_exe().map_err(|e| format!("failed to locate owo binary: {e}"))?;
     let mut child = Command::new(exe)
         .arg("ui")
-        .arg(INTERNAL_SERVE_DETACHED)
         .arg(target.to_arg())
+        .arg("--browser")
+        .arg("--no-open")
+        .arg("--json")
         .arg("--idle-timeout-secs")
         .arg(idle_secs.to_string())
         .env("OWO_CONFIG_DIR", config_dir)
@@ -463,12 +460,19 @@ fn spawn_detached_loopback(
         .spawn()
         .map_err(|e| format!("failed to spawn detached ui server: {e}"))?;
 
-    let Some(stdout) = child.stdout.take() else {
+    let ready = read_detached_ready(&mut child);
+    if ready.is_err() {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("detached ui server missing readiness pipe".to_string());
-    };
+    }
+    ready
+}
 
+fn read_detached_ready(child: &mut std::process::Child) -> Result<(u16, String), String> {
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "detached ui server missing readiness pipe".to_string())?;
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
@@ -477,88 +481,26 @@ fn spawn_detached_loopback(
         let _ = tx.send(res);
     });
 
-    match rx.recv_timeout(DETACHED_READY_TIMEOUT) {
-        Ok(Ok(line)) => {
-            if let Some(parsed) = parse_detached_ready_line(&line) {
-                Ok(parsed)
-            } else {
-                let _ = child.kill();
-                let _ = child.wait();
-                Err("detached ui server exited before becoming ready".to_string())
-            }
-        }
+    let line = match rx.recv_timeout(DETACHED_READY_TIMEOUT) {
+        Ok(Ok(line)) => line,
         Ok(Err(err)) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(format!(
+            return Err(format!(
                 "failed reading detached ui server readiness: {err}"
-            ))
+            ));
         }
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            Err("timed out waiting for detached ui server to start".to_string())
-        }
-    }
-}
-
-fn parse_detached_ready_line(line: &str) -> Option<(u16, String)> {
-    let rest = line.trim().strip_prefix("READY ")?;
-    let (port_str, url) = rest.split_once(' ')?;
-    let port = port_str.parse::<u16>().ok()?;
-    if !url.starts_with("http://127.0.0.1:") {
-        return None;
-    }
-    Some((port, url.to_string()))
-}
-
-fn run_serve_detached(
-    config_dir: &Path,
-    runtime_dir: &Path,
-    app_search_dirs: &[PathBuf],
-    args: &[String],
-) -> Result<(), String> {
-    let mut target = UiTarget {
-        surface: UiSurface::Config,
-        path: None,
+        Err(_) => return Err("timed out waiting for detached ui server to start".to_string()),
     };
-    let mut target_set = false;
-    let mut idle_secs = DEFAULT_BROWSER_IDLE_SECS;
+    parse_detached_ready_json(&line)
+        .ok_or_else(|| "detached ui server exited before becoming ready".to_string())
+}
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--idle-timeout-secs" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or("--idle-timeout-secs requires a non-negative integer")?;
-                idle_secs = raw
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid --idle-timeout-secs '{raw}'"))?;
-            }
-            pos if !pos.starts_with('-') && !target_set => {
-                target = UiTarget::parse(pos)?;
-                target_set = true;
-            }
-            other => return Err(format!("unexpected detached ui argument '{other}'")),
-        }
-        i += 1;
-    }
-
-    let state = UiAppState::new(
-        config_dir.to_path_buf(),
-        runtime_dir.to_path_buf(),
-        app_search_dirs.to_vec(),
-    );
-    let server = UiLoopbackServer::bind_ephemeral(state, Duration::from_secs(idle_secs))?;
-    let url = server.url_for_target(target.surface, target.path.as_deref());
-    {
-        let mut stdout = io::stdout().lock();
-        writeln!(stdout, "READY {} {url}", server.port()).map_err(|e| e.to_string())?;
-        stdout.flush().map_err(|e| e.to_string())?;
-    }
-    server.serve()
+fn parse_detached_ready_json(line: &str) -> Option<(u16, String)> {
+    let payload: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let url = payload.get("url")?.as_str()?;
+    let rest = url.strip_prefix("http://127.0.0.1:")?;
+    let (port_str, _) = rest.split_once('/')?;
+    let port = port_str.parse::<u16>().ok()?;
+    Some((port, url.to_string()))
 }
 
 fn run_serve_socket(

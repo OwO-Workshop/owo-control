@@ -137,6 +137,7 @@ pub fn validate_subpath(raw: &str) -> Result<&str, String> {
 
 fn is_valid_subpath_segment(seg: &str) -> bool {
     !seg.is_empty()
+        && !seg.starts_with('-')
         && seg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')

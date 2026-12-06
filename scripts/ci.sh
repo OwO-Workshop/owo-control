@@ -31,7 +31,7 @@ if git grep -nE '\bUdpSocket\b' -- 'crates/'; then
   exit 1
 fi
 # Isolate loopback-only std::net::TcpListener strictly to crates/owo-cli/src/ui_http.rs (and its integration tests).
-if git grep -nE '\b(TcpStream|TcpListener)\b' -- 'crates/' ':!crates/owo-cli/src/ui_http.rs' ':!crates/owo-cli/tests/ui_server_tests.rs'; then
+if git grep -nE '\b(TcpStream|TcpListener)\b' -- 'crates/' ':!crates/owo-cli/src/ui_http.rs' ':!crates/owo-cli/tests/ui_server_tests.rs' ':!crates/owo-cli/tests/ui_launcher_tests.rs'; then
   echo "ERROR: TCP socket usage outside isolated crates/owo-cli/src/ui_http.rs!" >&2
   exit 1
 fi
