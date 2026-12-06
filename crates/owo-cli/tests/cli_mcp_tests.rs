@@ -850,16 +850,19 @@ fn print_service_policy_discovery_and_mcp_routing() -> Result<(), Box<dyn Error>
     ensure_secure_dir(&print_dir)?;
     let print_sock = print_dir.join("control.sock");
     let print_listener = UnixIpcListener::bind(&print_sock)?;
-    let print_handle = thread::spawn(move || {
+    let print_handle = thread::spawn(move || -> Result<(), String> {
         // Expect 8 connections:
         // 1) ro tools/list, 2) list_services resolve, 3) update_mcp_policy resolve,
         // 4) pu tools/list, 5) pu tools/call resolve, 6) pu tools/call exec,
         // 7) run_doctor probe, 8) build_status_report probe.
         for _ in 0..8 {
-            if let Ok((stream, peer)) = print_listener.accept_verified() {
-                let _ = serve_rpc_connection(stream, &peer, &MockPrintService);
-            }
+            let (stream, peer) = print_listener
+                .accept_verified()
+                .map_err(|e| format!("mock print accept failed: {e}"))?;
+            serve_rpc_connection(stream, &peer, &MockPrintService)
+                .map_err(|e| format!("mock print serve failed: {e}"))?;
         }
+        Ok(())
     });
 
     // 3. Policy with control=prompt-user and print=read-only: only read-only print tools exposed.
@@ -979,6 +982,8 @@ enabled = false
             .any(|(svc, tier)| svc == "print" && tier == "prompt-user")
     );
 
-    let _ = print_handle.join();
+    print_handle
+        .join()
+        .map_err(|_| "mock print server thread panicked")??;
     Ok(())
 }

@@ -459,34 +459,36 @@ print = "read-only"
         eff.mcp_policy.effective_tier("print", Some("slicer")),
         PolicyTier::ReadOnly
     );
+    assert_eq!(
+        eff.mcp_policy.effective_tier("print", Some("unknown")),
+        PolicyTier::Off
+    );
+
+    // Omitted [services.print] falls back to default_action.
+    let fallback_policy = owo_config::McpPolicyConfig::fail_closed_all_off();
+    assert_eq!(
+        fallback_policy.effective_tier("print", None),
+        PolicyTier::Off
+    );
 
     // Violating any print const invariant must be rejected by schema validation.
-    let bad_start = parse_and_validate_toml(
-        ConfigFile::McpPolicy,
-        "schema_version = 1\ndefault_action = \"off\"\n[services.print]\nmode = \"allow\"\nallow_unapproved_start_print = true\n",
-    );
-    assert!(matches!(
-        bad_start,
-        Err(ConfigError::SchemaViolation { .. })
-    ));
-
-    let bad_approval = parse_and_validate_toml(
-        ConfigFile::McpPolicy,
-        "schema_version = 1\ndefault_action = \"off\"\n[services.print]\nmode = \"prompt-user\"\nrequire_approval_for_physical_actions = false\n",
-    );
-    assert!(matches!(
-        bad_approval,
-        Err(ConfigError::SchemaViolation { .. })
-    ));
-
-    let bad_public_ip = parse_and_validate_toml(
-        ConfigFile::McpPolicy,
-        "schema_version = 1\ndefault_action = \"off\"\n[services.print]\nmode = \"prompt-user\"\nallow_public_ip_connections = true\n",
-    );
-    assert!(matches!(
-        bad_public_ip,
-        Err(ConfigError::SchemaViolation { .. })
-    ));
+    for bad_line in [
+        "require_approval_for_physical_actions = false",
+        "allow_unapproved_start_print = true",
+        "allow_unapproved_temps = true",
+        "allow_unapproved_stop_print = true",
+        "allow_unapproved_gcode = true",
+        "allow_public_ip_connections = true",
+    ] {
+        let toml = format!(
+            "schema_version = 1\ndefault_action = \"off\"\n[services.print]\nmode = \"prompt-user\"\n{bad_line}\n"
+        );
+        let res = parse_and_validate_toml(ConfigFile::McpPolicy, &toml);
+        assert!(
+            matches!(res, Err(ConfigError::SchemaViolation { .. })),
+            "expected SchemaViolation for {bad_line}"
+        );
+    }
 
     Ok(())
 }
