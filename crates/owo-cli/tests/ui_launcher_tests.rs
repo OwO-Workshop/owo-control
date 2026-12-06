@@ -1,0 +1,397 @@
+use std::error::Error;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use owo_cli::ui_api::UiAppState;
+use owo_cli::ui_guard::{
+    MAX_SUBPATH_BYTES, Method, Request, Route, TransportMode, UiSurface, UiTarget, route,
+    validate_subpath,
+};
+use owo_cli::ui_http::UiLoopbackServer;
+use owo_config::ensure_secure_dir;
+use owo_ipc::UnixIpcListener;
+use serde_json::Value;
+
+struct LauncherEnv {
+    root: PathBuf,
+    home_dir: PathBuf,
+    config_dir: PathBuf,
+    runtime_dir: PathBuf,
+    apps_dir: PathBuf,
+}
+
+impl LauncherEnv {
+    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::var_os("OWO_TEST_TMPDIR")
+            .or_else(|| std::env::var_os("TMPDIR"))
+            .map(PathBuf::from)
+            .ok_or("neither OWO_TEST_TMPDIR nor TMPDIR is set")?;
+        fs::create_dir_all(&base)?;
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = base.join(format!("ul{tag}{}{id}", std::process::id() % 10000));
+        if root.exists() {
+            fs::remove_dir_all(&root)?;
+        }
+        ensure_secure_dir(&root)?;
+        let home_dir = root.join("home");
+        let config_dir = root.join("cfg");
+        let runtime_dir = root.join("run");
+        let apps_dir = root.join("apps");
+        ensure_secure_dir(&home_dir)?;
+        ensure_secure_dir(&config_dir)?;
+        ensure_secure_dir(&runtime_dir)?;
+        ensure_secure_dir(&apps_dir)?;
+        Ok(Self {
+            root,
+            home_dir,
+            config_dir,
+            runtime_dir,
+            apps_dir,
+        })
+    }
+
+    fn ui_state(&self) -> UiAppState {
+        UiAppState::new(
+            self.config_dir.clone(),
+            self.runtime_dir.clone(),
+            vec![self.apps_dir.clone()],
+        )
+    }
+
+    fn owo_cmd(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_owo"));
+        cmd.env("HOME", &self.home_dir)
+            .env("OWO_CONFIG_DIR", &self.config_dir)
+            .env("OWO_RUNTIME_DIR", &self.runtime_dir);
+        cmd
+    }
+}
+
+impl Drop for LauncherEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn send_tcp_request(port: u16, raw_request: &str) -> Result<(u16, String), Box<dyn Error>> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    stream.write_all(raw_request.as_bytes())?;
+    stream.flush()?;
+
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    let text = String::from_utf8(buf)?;
+    let status_line = text
+        .split("\r\n")
+        .next()
+        .ok_or("missing HTTP status line")?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or("missing HTTP status code")?
+        .parse()?;
+    Ok((status, text))
+}
+
+struct ParsedLoopbackUrl {
+    port: u16,
+    surface: String,
+    token: String,
+    subpath: Option<String>,
+}
+
+fn parse_loopback_url(url: &str) -> Result<ParsedLoopbackUrl, Box<dyn Error>> {
+    let rest = url
+        .strip_prefix("http://127.0.0.1:")
+        .ok_or_else(|| format!("unexpected loopback url prefix: {url}"))?;
+    let (port_str, after_port) = rest
+        .split_once('/')
+        .ok_or_else(|| format!("missing path separator in url: {url}"))?;
+    let port: u16 = port_str.parse()?;
+    let (surface, fragment) = after_port
+        .split_once("#t=")
+        .ok_or_else(|| format!("missing #t= fragment in url: {url}"))?;
+    let (token, subpath) = match fragment.split_once('/') {
+        Some((tok, path)) => (tok.to_string(), Some(path.to_string())),
+        None => (fragment.to_string(), None),
+    };
+    Ok(ParsedLoopbackUrl {
+        port,
+        surface: surface.to_string(),
+        token,
+        subpath,
+    })
+}
+
+#[test]
+fn print_surface_parsed_and_routed() -> Result<(), Box<dyn Error>> {
+    assert_eq!(UiSurface::parse("print"), Some(UiSurface::Print));
+    assert_eq!(UiSurface::Print.as_str(), "print");
+    assert_eq!(UiSurface::Print.label(), "OwO Print");
+    assert!(UiSurface::ALL.contains(&UiSurface::Print));
+
+    let req = Request {
+        method: Method::Get,
+        target: "/print",
+        host_header: Some("127.0.0.1:4321"),
+        origin_header: None,
+        token_header: None,
+        content_length_header: None,
+        has_transfer_encoding: false,
+    };
+    let mode = TransportMode::Loopback {
+        port: 4321,
+        token: "0123456789abcdef0123456789abcdef",
+    };
+    assert_eq!(
+        route(&req, mode),
+        Ok(Route::Index {
+            surface: UiSurface::Print
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn ui_target_and_subpath_validation() -> Result<(), Box<dyn Error>> {
+    let bare = UiTarget::parse("print")?;
+    assert_eq!(bare.surface, UiSurface::Print);
+    assert_eq!(bare.path, None);
+
+    let nested = UiTarget::parse("hardware/setup")?;
+    assert_eq!(nested.surface, UiSurface::Hardware);
+    assert_eq!(nested.path.as_deref(), Some("setup"));
+
+    let deep = UiTarget::parse("hardware/setup/step-1_A")?;
+    assert_eq!(deep.surface, UiSurface::Hardware);
+    assert_eq!(deep.path.as_deref(), Some("setup/step-1_A"));
+
+    let max_len_path = "a".repeat(MAX_SUBPATH_BYTES);
+    assert_eq!(validate_subpath(&max_len_path), Ok(max_len_path.as_str()));
+
+    let over_max = format!("hardware/{}", "a".repeat(MAX_SUBPATH_BYTES + 1));
+    assert!(UiTarget::parse(&over_max).is_err());
+
+    for bad in [
+        "",
+        "bogus",
+        "bogus/setup",
+        "hardware/",
+        "hardware/setup/",
+        "hardware//setup",
+        "/hardware",
+        "hardware/../x",
+        "hardware/.",
+        "hardware/..",
+        "hardware/foo%2e%2e",
+        "http://evil.com",
+        "hardware/http:evil",
+        "hardware/setup?x=1",
+        "hardware/setup#x",
+        "hardware/setup\n",
+        "hardware/setup space",
+        "hardware/a\\b",
+    ] {
+        assert!(
+            UiTarget::parse(bad).is_err(),
+            "expected UiTarget::parse({bad:?}) to fail"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn url_for_target_encodes_token_and_optional_subpath() -> Result<(), Box<dyn Error>> {
+    let env = LauncherEnv::new("url")?;
+    let server = UiLoopbackServer::bind_ephemeral(env.ui_state(), Duration::from_secs(5))?;
+
+    let bare_url = server.url_for_target(UiSurface::Print, None);
+    let parsed_bare = parse_loopback_url(&bare_url)?;
+    assert_eq!(parsed_bare.port, server.port());
+    assert_eq!(parsed_bare.surface, "print");
+    assert_eq!(parsed_bare.token, server.token());
+    assert_eq!(parsed_bare.subpath, None);
+
+    let deep_url = server.url_for_target(UiSurface::Hardware, Some("setup/step-1"));
+    let parsed_deep = parse_loopback_url(&deep_url)?;
+    assert_eq!(parsed_deep.port, server.port());
+    assert_eq!(parsed_deep.surface, "hardware");
+    assert_eq!(parsed_deep.token, server.token());
+    assert_eq!(parsed_deep.subpath.as_deref(), Some("setup/step-1"));
+
+    let sanitized_url = server.url_for_target(UiSurface::Hardware, Some("../evil"));
+    assert!(!sanitized_url.contains(".."));
+    Ok(())
+}
+
+#[test]
+fn cli_rejects_bogus_surface_and_traversal_subpath() -> Result<(), Box<dyn Error>> {
+    let env = LauncherEnv::new("bad")?;
+
+    for arg in ["bogus", "hardware/../x", "hardware/", "hardware/a%20b"] {
+        let out = env
+            .owo_cmd()
+            .args(["ui", arg, "--detach", "--json"])
+            .output()?;
+        assert!(
+            !out.status.success(),
+            "expected `owo ui {arg}` to fail, got status {:?}",
+            out.status
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("panicked"),
+            "unexpected panic for `owo ui {arg}`: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_detach_json_browser_mode_serves_and_exits_on_bye() -> Result<(), Box<dyn Error>> {
+    let env = LauncherEnv::new("brk")?;
+
+    for (arg, expected_surface, expected_subpath) in [
+        ("hardware/setup", "hardware", Some("setup")),
+        ("print", "print", None),
+    ] {
+        let start = Instant::now();
+        let out = env
+            .owo_cmd()
+            .args([
+                "ui",
+                arg,
+                "--browser",
+                "--no-open",
+                "--detach",
+                "--json",
+                "--idle-timeout-secs",
+                "15",
+            ])
+            .output()?;
+        let elapsed = start.elapsed();
+        assert!(
+            out.status.success(),
+            "`owo ui {arg}` failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "`owo ui {arg} --detach` took too long: {elapsed:?}"
+        );
+
+        let stdout = String::from_utf8(out.stdout)?;
+        let payload: Value = serde_json::from_str(stdout.trim())?;
+        assert_eq!(payload["opened_in"], Value::String("none".to_string()));
+        let url = payload["url"]
+            .as_str()
+            .ok_or("missing url field in --json output")?;
+
+        let parsed = parse_loopback_url(url)?;
+        let port = parsed.port;
+        let token = parsed.token;
+        assert_eq!(parsed.surface, expected_surface);
+        assert_eq!(parsed.subpath.as_deref(), expected_subpath);
+        assert_eq!(token.len(), 32);
+
+        let (status, resp) = send_tcp_request(
+            port,
+            &format!("GET /{expected_surface} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        )?;
+        assert_eq!(status, 200);
+        assert!(resp.contains(&format!("data-owo-surface=\"{expected_surface}\"")));
+
+        let bye_req = format!(
+            "POST /api/bye HTTP/1.1\r\n\
+Host: 127.0.0.1:{port}\r\n\
+Origin: http://127.0.0.1:{port}\r\n\
+X-OwO-Token: {token}\r\n\
+Content-Length: 2\r\n\r\n{{}}"
+        );
+        let (bye_status, _) = send_tcp_request(port, &bye_req)?;
+        assert_eq!(bye_status, 200);
+
+        let mut stopped = false;
+        for _ in 0..40 {
+            if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
+                stopped = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            stopped,
+            "detached loopback server on port {port} did not exit after /api/bye"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn cli_detach_json_mux_live_passes_surface_and_path() -> Result<(), Box<dyn Error>> {
+    let env = LauncherEnv::new("mux")?;
+
+    let mux_dir = env.runtime_dir.join("mux");
+    ensure_secure_dir(&mux_dir)?;
+    let sock_path = mux_dir.join("control.sock");
+    let _mux_listener = UnixIpcListener::bind(&sock_path)?;
+
+    let local_bin = env.home_dir.join(".local").join("bin");
+    fs::create_dir_all(&local_bin)?;
+    let args_log = env.root.join("mux-args.txt");
+    let mock_mux = local_bin.join("owo-mux");
+    fs::write(
+        &mock_mux,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nexit 0\n",
+            args_log.display()
+        ),
+    )?;
+    fs::set_permissions(&mock_mux, fs::Permissions::from_mode(0o700))?;
+
+    let start = Instant::now();
+    let out = env
+        .owo_cmd()
+        .args(["ui", "hardware/setup", "--detach", "--json"])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "mux-live `owo ui hardware/setup` failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+
+    let payload: Value = serde_json::from_str(String::from_utf8(out.stdout)?.trim())?;
+    assert_eq!(payload["opened_in"], Value::String("mux".to_string()));
+    assert!(payload.get("url").is_none());
+    assert_eq!(
+        fs::read_to_string(&args_log)?.trim(),
+        "ctl ui open --surface hardware --path setup"
+    );
+
+    let out_print = env
+        .owo_cmd()
+        .args(["ui", "print", "--detach", "--json"])
+        .output()?;
+    assert!(out_print.status.success());
+    let payload_print: Value = serde_json::from_str(String::from_utf8(out_print.stdout)?.trim())?;
+    assert_eq!(payload_print["opened_in"], Value::String("mux".to_string()));
+    assert!(payload_print.get("url").is_none());
+    assert_eq!(
+        fs::read_to_string(&args_log)?.trim(),
+        "ctl ui open --surface print"
+    );
+
+    Ok(())
+}

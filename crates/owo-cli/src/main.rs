@@ -25,7 +25,7 @@ fn usage() -> &'static str {
 Usage:\n\
   owo status [--json]\n\
   owo config <get|set|profile|validate|export-env> [args...]\n\
-  owo ui [config|mux|speak|hardware|harness|install|approve] [--browser] [--no-open] [--idle-timeout-secs <n>]\n\
+  owo ui [config|mux|speak|hardware|harness|install|approve|print][/<path>] [--detach] [--json] [--browser] [--no-open] [--idle-timeout-secs <n>]\n\
   owo ui serve-socket [--socket <path>] [--idle-timeout-secs <n>]\n\
   owo mcp [--service <svc>...] [--profile <name>]\n\
   owo mcp print [--agent <claude|codex|agy|opencode|goose|cursor|all>] [--service <svc>...] [--profile <name>]\n\

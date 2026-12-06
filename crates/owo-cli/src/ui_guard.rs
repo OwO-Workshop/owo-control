@@ -17,6 +17,9 @@ pub const MAX_JSON_DEPTH: usize = 64;
 /// Maximum length of a static asset path.
 const MAX_STATIC_PATH_LENGTH: usize = 160;
 
+/// Maximum byte length of a client-side UI deep-link subpath (`<surface>/<path>`).
+pub const MAX_SUBPATH_BYTES: usize = 128;
+
 /// Strict Content-Security-Policy emitted on every `owo ui` response (`.owo-spec/ui-kit/README.md`).
 pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -49,11 +52,12 @@ pub enum UiSurface {
     Harness,
     Install,
     Approve,
+    Print,
 }
 
 impl UiSurface {
     /// All canonical surface names in display order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Config,
         Self::Mux,
         Self::Speak,
@@ -61,6 +65,7 @@ impl UiSurface {
         Self::Harness,
         Self::Install,
         Self::Approve,
+        Self::Print,
     ];
 
     /// Parses a strict lowercase surface identifier. Rejects unknown names and traversal.
@@ -74,6 +79,7 @@ impl UiSurface {
             "harness" => Some(Self::Harness),
             "install" => Some(Self::Install),
             "approve" => Some(Self::Approve),
+            "print" => Some(Self::Print),
             _ => None,
         }
     }
@@ -89,6 +95,7 @@ impl UiSurface {
             Self::Harness => "harness",
             Self::Install => "install",
             Self::Approve => "approve",
+            Self::Print => "print",
         }
     }
 
@@ -103,6 +110,71 @@ impl UiSurface {
             Self::Harness => "OwO Harness",
             Self::Install => "Modular Installer",
             Self::Approve => "Approvals",
+            Self::Print => "OwO Print",
+        }
+    }
+}
+
+/// Validates a client-side UI subpath: `/`-separated non-empty segments of `[A-Za-z0-9_-]`,
+/// at most [`MAX_SUBPATH_BYTES`] bytes (no leading/trailing slash, no `.`/`..`/`%`/`:`).
+pub fn validate_subpath(raw: &str) -> Result<&str, String> {
+    if raw.is_empty() {
+        return Err("ui subpath must not be empty".to_string());
+    }
+    if raw.len() > MAX_SUBPATH_BYTES {
+        return Err(format!(
+            "ui subpath exceeds maximum length of {MAX_SUBPATH_BYTES} bytes"
+        ));
+    }
+    if raw.split('/').all(is_valid_subpath_segment) {
+        Ok(raw)
+    } else {
+        Err(format!(
+            "invalid ui subpath '{raw}' (expected '/'-separated segments of [A-Za-z0-9_-])"
+        ))
+    }
+}
+
+fn is_valid_subpath_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Parsed `owo ui` launch target (`<surface>` or `<surface>/<path>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiTarget {
+    pub surface: UiSurface,
+    pub path: Option<String>,
+}
+
+impl UiTarget {
+    /// Parses `<surface>[/<path>]`, rejecting unknown surfaces and invalid subpaths fail-closed.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let (surface_raw, subpath_raw) = match raw.split_once('/') {
+            Some((s, p)) => (s, Some(p)),
+            None => (raw, None),
+        };
+        let surface = UiSurface::parse(surface_raw).ok_or_else(|| {
+            format!(
+                "unknown ui surface '{surface_raw}' (expected one of: {})",
+                UiSurface::ALL.map(UiSurface::as_str).join(", ")
+            )
+        })?;
+        let path = match subpath_raw {
+            Some(p) => Some(validate_subpath(p)?.to_string()),
+            None => None,
+        };
+        Ok(Self { surface, path })
+    }
+
+    /// Formats the canonical `<surface>` or `<surface>/<path>` CLI argument.
+    #[must_use]
+    pub fn to_arg(&self) -> String {
+        match &self.path {
+            Some(p) => format!("{}/{p}", self.surface.as_str()),
+            None => self.surface.as_str().to_string(),
         }
     }
 }
