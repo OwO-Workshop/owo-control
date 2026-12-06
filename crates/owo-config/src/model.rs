@@ -377,6 +377,11 @@ impl McpPolicyConfig {
                 .hardware
                 .as_ref()
                 .map_or(self.default_action, |s| s.mode),
+            "print" => self
+                .services
+                .print
+                .as_ref()
+                .map_or(self.default_action, |s| s.mode),
             "config" => self
                 .services
                 .config
@@ -397,6 +402,7 @@ impl McpPolicyConfig {
                     "mux" => prof.services.mux.unwrap_or(base),
                     "speak" => prof.services.speak.unwrap_or(base),
                     "hardware" => prof.services.hardware.unwrap_or(base),
+                    "print" => prof.services.print.unwrap_or(base),
                     "config" => prof.services.config.unwrap_or(base),
                     "harness" => prof.services.harness.unwrap_or(base),
                     _ => base,
@@ -429,6 +435,7 @@ pub struct McpServicesPolicy {
     pub mux: Option<McpMuxServicePolicy>,
     pub speak: Option<McpSpeakServicePolicy>,
     pub hardware: Option<McpHardwareServicePolicy>,
+    pub print: Option<McpPrintServicePolicy>,
     pub config: Option<McpReadOnlyServicePolicy>,
     pub harness: Option<McpHarnessServicePolicy>,
 }
@@ -490,6 +497,24 @@ pub struct McpHardwareServicePolicy {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct McpPrintServicePolicy {
+    pub mode: PolicyTier,
+    #[serde(default = "default_true")]
+    pub require_approval_for_physical_actions: bool,
+    #[serde(default)]
+    pub allow_unapproved_start_print: bool,
+    #[serde(default)]
+    pub allow_unapproved_temps: bool,
+    #[serde(default)]
+    pub allow_unapproved_stop_print: bool,
+    #[serde(default)]
+    pub allow_unapproved_gcode: bool,
+    #[serde(default)]
+    pub allow_public_ip_connections: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpReadOnlyServicePolicy {
     pub mode: PolicyTier,
     #[serde(default)]
@@ -523,6 +548,7 @@ pub struct McpProfileServices {
     pub mux: Option<PolicyTier>,
     pub speak: Option<PolicyTier>,
     pub hardware: Option<PolicyTier>,
+    pub print: Option<PolicyTier>,
     pub config: Option<PolicyTier>,
     pub harness: Option<PolicyTier>,
 }

@@ -4,6 +4,7 @@ use owo_config::{ConfigDiagnostic, LkgConfigStore, PolicyTier};
 use serde::Serialize;
 
 use crate::discovery::{DiscoverySnapshot, discover_system};
+use crate::ui_approvals::ALLOWED_POLICY_SERVICES;
 
 /// Serializable report emitted by `owo status --json`.
 #[derive(Debug, Serialize)]
@@ -29,8 +30,7 @@ pub fn build_status_report(
     let diagnostics = lkg.diagnostics().map_err(|e| e.to_string())?;
     let discovery = discover_system(config_dir, runtime_dir, app_search_dirs);
 
-    let services = ["control", "mux", "speak", "hardware", "config", "harness"];
-    let mcp_tiers = services
+    let mcp_tiers = ALLOWED_POLICY_SERVICES
         .iter()
         .map(|svc| {
             let tier = if effective.mcp_policy_valid {
