@@ -4,12 +4,12 @@ Shared, zero-network local WebView design system for every product and agent ski
 
 ## Architecture Contract
 
-Every product's configuration, inspector, and trust-boundary approval UI runs on demand via **`owo ui <product>`** (or the **`owo-ui`** agent skill) and renders identically on two zero-lock-in hosts:
+The OwO Line is headless (zero native settings windows, zero menu-bar status items). Every product's settings and configuration are accessible across three surfaces — **MCP** (`owo_<service>_*`), **standalone WebView** (`owo ui <surface>[/<path>]`), and as an **`OwO Mux` Session** — per the [launcher contract](../products/owo-control.md#3a-owo-ui-launcher-contract-normative). All WebView and Mux Session surfaces share this visual identity (tokens, 9 themes, UI kit) while displaying **each product's own logo** (from `.owo-spec/assets/product-icons/svg/<product>.svg`, cataloged in `.owo-spec/assets/product-icons/manifest.json`) in the surface header and session chrome. Both WebView hosts are served only by `owo-control` (product-private transports are forbidden):
 
 | Host | Transport | Network Ports | Auth |
 |---|---|---|---|
-| **`OwO Mux.app`** (terminal-space `WKWebView`) | `owo-ui://` custom `WKURLSchemeHandler` -> `0600` `AF_UNIX` | **0 TCP ports** | `getpeereid()` + `LOCAL_PEERTOKEN` |
-| **Standalone Browser** (outside `OwO Mux`) | Ephemeral `127.0.0.1` loopback (`guard.rs`, auto-exits on close) | 1 ephemeral loopback port | 32-hex `X-OwO-Token` header + `Origin`/`Host` loopback allowlist |
+| **`OwO Mux.app`** (webview session) | `owo-ui://` custom `WKURLSchemeHandler` -> `0600` `AF_UNIX` | **0 TCP ports** | `getpeereid()` + `LOCAL_PEERTOKEN` |
+| **Standalone Browser** (outside `OwO Mux`) | Ephemeral `127.0.0.1` loopback (`ui_guard.rs`, auto-exits on close) | 1 ephemeral loopback port | 32-hex `X-OwO-Token` header + `Origin`/`Host` loopback allowlist |
 
 ## Loading Order
 

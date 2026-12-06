@@ -7,7 +7,7 @@
 ## 1. Product Description
 
 ### OwO Speak
-One of the **2 tiny native OS surfaces (zero native settings windows)** in **The OwO Line**: a native Apple Silicon macOS voice-to-text and raw meeting transcription runtime engineered around a **3-fabric concurrent Apple Silicon pipeline** (CPU real-time audio -> Apple Neural Engine ASR -> Metal GPU local cleanup). Hold or double-tap `Fn` (or **OwO Pad**'s Talk key) to summon a floating `#101113` `NSPanel` pill with a 120 Hz Metal `o w o` waveform styled by `.owo-spec/themes/themes.json` and insert cleaned dictation directly at the cursor; toggle meeting mode to capture dual-stream raw transcripts separating **`Me`** (local microphone) and **`Others`** (Core Audio Process Taps - zero Screen Recording permission, zero virtual audio drivers, zero AI summaries). Configuration, `public_glossary`, vault management, and MCP policy open on demand via **`owo ui speak`** (inside `OwO Mux` or a standalone browser).
+A **headless daemon** in **The OwO Line** (zero native settings window, zero menu-bar status item; its dictation pill is the line's one runtime overlay): a native Apple Silicon macOS voice-to-text and raw meeting transcription runtime engineered around a **3-fabric concurrent Apple Silicon pipeline** (CPU real-time audio -> Apple Neural Engine ASR -> Metal GPU local cleanup). Hold or double-tap `Fn` (or **OwO Pad**'s Talk key) to summon a floating `#101113` `NSPanel` pill with a 120 Hz Metal `o w o` waveform styled by `.owo-spec/themes/themes.json` and insert cleaned dictation directly at the cursor; toggle meeting mode to capture dual-stream raw transcripts separating **`Me`** (local microphone) and **`Others`** (Core Audio Process Taps - zero Screen Recording permission, zero virtual audio drivers, zero AI summaries). Configuration, `public_glossary`, vault management, and MCP policy open on demand via **`owo ui speak`** per the [`owo ui` launcher contract](owo-control.md#3a-owo-ui-launcher-contract-normative) (first run and relaunch open it with `--detach`; see [headless daemon lifecycle](owo-control.md#headless-daemon-lifecycle)).
 
 ### Who It Is For
 - Apple Silicon Mac developers and engineers who want instant, Wispr-class dictation for prompting coding agents and crisp raw meeting transcripts (`Me` / `Others`) without sending a single audio frame or word to a cloud API, without installing virtual audio kernel/HAL drivers, and without granting Screen Recording access.
@@ -64,8 +64,8 @@ One of the **2 tiny native OS surfaces (zero native settings windows)** in **The
 ```
 
 Key architectural components:
-1. **Host UI & Input Shell (`OwO Speak.app` — Tiny Native OS Surface #1, Zero Settings Window):**
-   - Minimal native AppKit + Metal overlay (`NSPanel` pill styled from `.owo-spec/themes/themes.json` — default `owo_brass` `#101113` anodized surface with Satin Brass `#C8A86B` accent and 120 Hz Metal `o w o` audio-reactive waveform). Zero native SwiftUI settings window; all configuration opens on demand via `owo ui speak`.
+1. **Host UI & Input Shell (`OwO Speak.app` — Headless Daemon, Zero Settings Window):**
+   - Minimal native AppKit + Metal overlay (`NSPanel` pill styled from `.owo-spec/themes/themes.json` — default `owo_brass` `#101113` anodized surface with Satin Brass `#C8A86B` accent and 120 Hz Metal `o w o` audio-reactive waveform). Zero native settings window and zero menu-bar status item; all configuration opens on demand via `owo ui speak`, and Microphone / Accessibility / System Audio grants follow the [permission-request contract](owo-control.md#permission-request-contract).
    - Dictation trigger: `Fn` hold (push-to-talk) or `Fn` double-tap (hands-free lock), plus native pairing with **OwO Pad**'s unwrapped `KC_RCTL` Talk key.
    - Holds macOS Microphone and Accessibility permissions for cursor insertion; never holds network entitlements.
 2. **Sandboxed Zero-Network Core (`owo-core.xpc`):**
@@ -116,12 +116,12 @@ Per [`CHARTER.md`](../CHARTER.md) Pillar 2 and [`policies/security.md`](../polic
 ## 6. Interfaces & Integration Points
 
 - **With OwO Spec:** Mirrors `CHARTER.md`, `policies/`, `products/`, `schemas/`, `tokens/`, `themes/`, `ui-kit/`, and `templates/` into `.owo-spec/` via `scripts/sync-spec.sh`, validates `~/.config/owo/speak.toml` against `schemas/v1/speak.schema.json`, enforces zero drift in CI, and sources the floating pill surface, accent, and 6-state waveform palette from `.owo-spec/themes/themes.json`.
-- **With OwO Control & Standalone `owo mcp`:** Non-secret `~/.config/owo/speak.toml` settings reload via `owo-config-core` (`< 5 ms` `kqueue`), settings open on demand via `owo ui speak` (inside `OwO Mux`'s terminal-space `WKWebView` or standalone browser), model installs/air-gap `.owo-pkg` imports route through Zone B2 `owo-fetch` -> Zone B3 offline verifier, and standalone `owo mcp` gates `owo_speak_*` behind human-only `mcp-policy.toml` (default `off`).
+- **With OwO Control & Standalone `owo mcp`:** Non-secret `~/.config/owo/speak.toml` settings reload via `owo-config-core` (`< 5 ms` `kqueue`), settings open on demand via `owo ui speak` (an `OwO Mux` webview session or loopback browser tab), model installs/air-gap `.owo-pkg` imports route through Zone B2 `owo-fetch` -> Zone B3 offline verifier, and standalone `owo mcp` gates `owo_speak_*` behind human-only `mcp-policy.toml` (default `off`).
 - **With OwO Mux (Opt-In Encrypted Transcripts Seam):**
   - `OwO Mux` never reads plaintext transcript or dictionary files from disk (none exist).
   - When the user enables `OwO Speak`'s optional `0600` `~/Library/Application Support/owo/speak/control.sock`, `OwO Mux`'s optional `Transcripts` tab connects as a `getpeereid()`-authenticated local peer to list, search, or copy decrypted `Me` / `Others` transcript snippets into an active coding agent session on demand.
-- **With OwO Pad & OwO Helper (`OwO-Workshop/owo-hardware`):**
-  - OwO Pad's Key 0 (`KC_RCTL`, unwrapped zero-lag modifier) or `Fn` triggers push-to-talk / hands-free dictation directly with zero dependency on OwO Helper.
+- **With OwO Pad (`OwO-Workshop/owo-hardware`) & OwO Macros (`OwO-Workshop/owo-macros`):**
+  - OwO Pad's Key 0 (`KC_RCTL`, unwrapped zero-lag modifier) or `Fn` triggers push-to-talk / hands-free dictation directly with zero dependency on OwO Macros.
   - Optional future status cues can signal OwO Terminal (`thinking`/`working`/`happy` avatar states) strictly via local opt-in USB CDC Wire Protocol v1.
 - **With OwO Harness:** Built end-to-end by dogfooding `OwO-Workshop/owo-harness` (`ticket-runbook`, TDD, clean-slate audits, `ADR-0002` privacy gates).
 

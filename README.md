@@ -1,8 +1,12 @@
+<p align="center">
+  <img src=".owo-spec/assets/product-icons/svg/owo-control.svg" alt="OwO Control" width="96" height="96">
+</p>
+
 # OwO Control (`owo` / `owo ui` / `owo mcp` / `owo-hw-broker` / `owo-fetch`)
 
 Unified, zero-network, native Apple Silicon (`aarch64-apple-darwin`) configuration hub, on-demand local WebView UI server, local IPC foundation, modular MCP gateway, USB CDC hardware broker, and isolated zero-TCC artifact fetcher for **The OwO Line** ([`OwO-Workshop`](https://github.com/OwO-Workshop)).
 
-> **Unified Local-WebView UI Architecture:** Standalone SwiftUI `OwO Control.app` is retired so `OwO Mux.app` remains the sole full desktop GUI. Every product's config, inspector, modular installer, and trust-boundary Micro-Approval UI is served on demand by **`owo ui [surface]`** styled from compile-time embedded `.owo-spec/ui-kit/` + `.owo-spec/themes/` (9 shared presets, default `owo_brass`, zero external URLs) — over `0600` `AF_UNIX` (`owo-ui://`, 0 TCP ports) inside `OwO Mux`, or over an ephemeral hardened `127.0.0.1:0` loopback server in any standalone browser.
+> **Unified Local-WebView UI Architecture:** Standalone SwiftUI `OwO Control.app` is retired so `OwO Mux.app` remains the sole full desktop GUI. Every product's config, inspector, modular installer, and trust-boundary Micro-Approval UI is served on demand by **`owo ui [surface]`** styled from compile-time embedded `.owo-spec/ui-kit/`, `.owo-spec/themes/` (9 shared presets, default `owo_brass`, zero external URLs), and `.owo-spec/assets/product-icons/svg/` — over `0600` `AF_UNIX` (`owo-ui://`, 0 TCP ports) inside `OwO Mux`, or over an ephemeral hardened `127.0.0.1:0` loopback server in any standalone browser.
 
 ## Architecture
 

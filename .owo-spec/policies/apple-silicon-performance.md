@@ -31,7 +31,7 @@ Host software in **The OwO Line** targets **Apple Silicon M-series Macs (`aarch6
 - Release `RUSTFLAGS` baseline: `-C target-cpu=apple-m1`. Local developer benchmarks may test `-C target-cpu=native` when explicitly noted in benchmark output.
 - Keep `Cargo.lock` committed and run release/CI builds with `--locked`.
 
-### Swift (`OwO Helper`)
+### Swift (`OwO Macros` — `OwO-Workshop/owo-macros`)
 - Build exclusively for `arm64-apple-macos` with `-O` and whole-module optimization (`-whole-module-optimization`).
 - Mark performance-sensitive classes `final`, prefer value types (`struct`), and avoid Objective-C dynamic dispatch in input/hotkey paths.
 

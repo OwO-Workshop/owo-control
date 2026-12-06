@@ -22,6 +22,29 @@ const FONT_SPACE_GROTESK: &[u8] =
 const FONT_JETBRAINS_MONO: &[u8] =
     include_bytes!("../../../.owo-spec/ui-kit/fonts/sub-JetBrainsMono-400.woff2");
 
+const ICON_OWO_LINE: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-line.svg");
+const ICON_OWO_MUX: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-mux.svg");
+const ICON_OWO_CONTROL: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-control.svg");
+const ICON_OWO_SPEAK: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-speak.svg");
+const ICON_OWO_TERMINAL: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-terminal.svg");
+const ICON_OWO_PAD: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-pad.svg");
+const ICON_OWO_STUDIO: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-studio.svg");
+const ICON_OWO_MACROS: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-macros.svg");
+const ICON_OWO_PRINT: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-print.svg");
+const ICON_OWO_HARNESS: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-harness.svg");
+const ICON_OWO_MONITOR: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-monitor.svg");
+
 /// Canonical 9 shared theme preset identifiers matching `.owo-spec/themes/themes.json`.
 pub const CANONICAL_THEME_PRESETS: [&str; 9] = [
     "owo_brass",
@@ -140,6 +163,33 @@ const APP_CSS: &str = r#"
   color: var(--owo-text-muted, #8c8f96);
   font-size: 13px;
 }
+
+.owo-brand-icon,
+.owo-nav-icon,
+.owo-surface-icon,
+.owo-component-icon {
+  flex: none;
+  border-radius: 5px;
+  display: block;
+}
+
+.owo-nav-item-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.owo-surface-heading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.owo-component-lead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
 "#;
 
 const APP_JS: &str = r#"
@@ -147,21 +197,21 @@ const APP_JS: &str = r#"
   'use strict';
 
   const SURFACES = [
-    { id: 'config', label: 'Config', subtitle: 'Shared hub configuration (~/.config/owo/owo.toml)' },
-    { id: 'mux', label: 'OwO Mux', subtitle: 'Live OwO Mux settings over its 0600 control socket' },
-    { id: 'speak', label: 'OwO Speak', subtitle: 'Dictation overlay, Touch ID policy & vault status' },
-    { id: 'hardware', label: 'Hardware', subtitle: 'USB CDC broker, OwO Terminal & OwO Pad controls' },
-    { id: 'harness', label: 'Harness', subtitle: 'Zone A workspace ($OWO_HOME) & read-only skills' },
-    { id: 'install', label: 'Installer', subtitle: 'Modular 3-Zone component installation (Micro-Approval gated)' },
-    { id: 'approve', label: 'Approvals', subtitle: 'Concept C Micro-Approval Cards for trust-boundary actions' },
+    { id: 'config', label: 'Config', icon: '/icons/owo-control.svg', subtitle: 'Shared hub configuration (~/.config/owo/owo.toml)' },
+    { id: 'mux', label: 'OwO Mux', icon: '/icons/owo-mux.svg', subtitle: 'Live OwO Mux settings over its 0600 control socket' },
+    { id: 'speak', label: 'OwO Speak', icon: '/icons/owo-speak.svg', subtitle: 'Dictation overlay, Touch ID policy & vault status' },
+    { id: 'hardware', label: 'Hardware', icon: '/icons/owo-studio.svg', subtitle: 'USB CDC broker, OwO Terminal & OwO Pad controls' },
+    { id: 'harness', label: 'Harness', icon: '/icons/owo-harness.svg', subtitle: 'Zone A workspace ($OWO_HOME) & read-only skills' },
+    { id: 'install', label: 'Installer', icon: '/icons/owo-line.svg', subtitle: 'Modular 3-Zone component installation (Micro-Approval gated)' },
+    { id: 'approve', label: 'Approvals', icon: '/icons/owo-control.svg', subtitle: 'Concept C Micro-Approval Cards for trust-boundary actions' },
   ];
 
   const COMPONENTS = [
-    { id: 'owo-mux', title: 'OwO Mux', desc: 'Native Apple Silicon Agent Cockpit & WKWebView host' },
-    { id: 'owo-speak', title: 'OwO Speak', desc: 'Offline local dictation & floating Fn Metal pill' },
-    { id: 'owo-hardware', title: 'OwO Hardware', desc: 'OwO Helper hotkey daemon, Terminal & Pad bridge' },
-    { id: 'owo-harness', title: 'OwO Harness', desc: 'Zone A agent workflow rules, skills & OwO Monitor' },
-    { id: 'owo-mcp', title: 'OwO MCP', desc: 'Standalone zero-network MCP stdio router' },
+    { id: 'owo-mux', title: 'OwO Mux', icon: '/icons/owo-mux.svg', desc: 'Native Apple Silicon Agent Cockpit & WKWebView host' },
+    { id: 'owo-speak', title: 'OwO Speak', icon: '/icons/owo-speak.svg', desc: 'Offline local dictation & floating Fn Metal pill' },
+    { id: 'owo-hardware', title: 'OwO Hardware', icon: '/icons/owo-studio.svg', desc: 'OwO Helper hotkey daemon, Terminal & Pad bridge' },
+    { id: 'owo-harness', title: 'OwO Harness', icon: '/icons/owo-harness.svg', desc: 'Zone A agent workflow rules, skills & OwO Monitor' },
+    { id: 'owo-mcp', title: 'OwO MCP', icon: '/icons/owo-control.svg', desc: 'Standalone zero-network MCP stdio router' },
   ];
 
   const state = {
@@ -266,6 +316,15 @@ const APP_JS: &str = r#"
     return { card, body };
   }
 
+  function makeIcon(src, className, size) {
+    const img = el('img', className);
+    img.src = src;
+    img.alt = '';
+    img.width = size;
+    img.height = size;
+    return img;
+  }
+
   function renderNav() {
     const nav = document.getElementById('owo-nav');
     if (!nav) {
@@ -282,7 +341,10 @@ const APP_JS: &str = r#"
         btn.classList.add('is-active');
         btn.setAttribute('aria-current', 'page');
       }
-      btn.appendChild(el('span', '', item.label));
+      const lead = el('span', 'owo-nav-item-label');
+      lead.appendChild(makeIcon(item.icon, 'owo-nav-icon', 18));
+      lead.appendChild(el('span', '', item.label));
+      btn.appendChild(lead);
       if (item.id === 'approve' && pendingCount > 0) {
         btn.appendChild(el('span', 'owo-pill owo-pill--working', String(pendingCount)));
       }
@@ -1051,10 +1113,13 @@ const APP_JS: &str = r#"
     const list = el('div', 'owo-status-list');
     for (const comp of COMPONENTS) {
       const row = el('div', 'owo-status-row');
+      const lead = el('div', 'owo-component-lead');
+      lead.appendChild(makeIcon(comp.icon, 'owo-component-icon', 24));
       const info = el('div', 'owo-stack');
       info.appendChild(el('strong', '', comp.title));
       info.appendChild(el('span', 'owo-muted', comp.desc));
-      row.appendChild(info);
+      lead.appendChild(info);
+      row.appendChild(lead);
 
       const btn = el('button', 'owo-btn owo-btn-primary', 'Stage Install');
       btn.type = 'button';
@@ -1151,7 +1216,10 @@ const APP_JS: &str = r#"
     clear(main);
     const meta = SURFACES.find((s) => s.id === state.surface) || SURFACES[0];
     const header = el('div', 'owo-stack');
-    header.appendChild(el('h1', '', meta.label));
+    const heading = el('div', 'owo-surface-heading');
+    heading.appendChild(makeIcon(meta.icon, 'owo-surface-icon', 28));
+    heading.appendChild(el('h1', '', meta.label));
+    header.appendChild(heading);
     header.appendChild(el('p', '', meta.subtitle));
     main.appendChild(header);
 
@@ -1272,6 +1340,50 @@ pub fn embedded_asset(relative_path: &str) -> Option<EmbeddedAsset> {
             content_type: "font/woff2",
             bytes: FONT_JETBRAINS_MONO,
         }),
+        "icons/owo-line.svg" => Some(EmbeddedAsset {
+            content_type: "image/svg+xml; charset=utf-8",
+            bytes: ICON_OWO_LINE,
+        }),
+        "icons/owo-mux.svg" => Some(EmbeddedAsset {
+            content_type: "image/svg+xml; charset=utf-8",
+            bytes: ICON_OWO_MUX,
+        }),
+        "icons/owo-control.svg" => Some(EmbeddedAsset {
+            content_type: "image/svg+xml; charset=utf-8",
+            bytes: ICON_OWO_CONTROL,
+        }),
+        "icons/owo-speak.svg" => Some(EmbeddedAsset {
+            content_type: "image/svg+xml; charset=utf-8",
+            bytes: ICON_OWO_SPEAK,
+        }),
+        "icons/owo-terminal.svg" => Some(EmbeddedAsset {
+            content_type: "image/svg+xml; charset=utf-8",
+            bytes: ICON_OWO_TERMINAL,
+        }),
+        "icons/owo-pad.svg" => Some(EmbeddedAsset {
+            content_type: "image/svg+xml; charset=utf-8",
+            bytes: ICON_OWO_PAD,
+        }),
+        "icons/owo-studio.svg" => Some(EmbeddedAsset {
+            content_type: "image/svg+xml; charset=utf-8",
+            bytes: ICON_OWO_STUDIO,
+        }),
+        "icons/owo-macros.svg" => Some(EmbeddedAsset {
+            content_type: "image/svg+xml; charset=utf-8",
+            bytes: ICON_OWO_MACROS,
+        }),
+        "icons/owo-print.svg" => Some(EmbeddedAsset {
+            content_type: "image/svg+xml; charset=utf-8",
+            bytes: ICON_OWO_PRINT,
+        }),
+        "icons/owo-harness.svg" => Some(EmbeddedAsset {
+            content_type: "image/svg+xml; charset=utf-8",
+            bytes: ICON_OWO_HARNESS,
+        }),
+        "icons/owo-monitor.svg" => Some(EmbeddedAsset {
+            content_type: "image/svg+xml; charset=utf-8",
+            bytes: ICON_OWO_MONITOR,
+        }),
         "app.css" => Some(EmbeddedAsset {
             content_type: "text/css; charset=utf-8",
             bytes: APP_CSS.as_bytes(),
@@ -1302,6 +1414,7 @@ pub fn render_index_html(surface: UiSurface, initial_theme: &str) -> String {
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="{scheme}">
   <title>OwO Control — {title}</title>
+  <link rel="icon" type="image/svg+xml" href="/icons/owo-control.svg">
   <link rel="stylesheet" href="/tokens/tokens.css">
   <link rel="stylesheet" href="/themes/themes.css">
   <link rel="stylesheet" href="/ui-kit/owo-ui.css">
@@ -1313,6 +1426,7 @@ pub fn render_index_html(surface: UiSurface, initial_theme: &str) -> String {
   <div class="owo-shell">
     <header class="owo-topbar">
       <div class="owo-topbar-title">
+        <img class="owo-brand-icon" src="/icons/owo-control.svg" alt="OwO Control" width="24" height="24">
         <span class="owo-display">OwO Control</span>
         <span id="owo-transport-pill" class="owo-pill owo-pill--idle">local</span>
       </div>
