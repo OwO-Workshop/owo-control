@@ -11,11 +11,12 @@ use owo_ipc::{
 };
 use serde_json::{Value, json};
 
-use crate::approval::verify_and_consume_vial_write_approval;
+use crate::approval::verify_and_consume_hardware_approval;
 use crate::error::BrokerError;
 use crate::protocol::{
     build_avatar_set_command, build_card_clear_command, build_card_show_command,
-    build_device_info_command, build_foley_play_command, build_rgb_set_command,
+    build_device_info_command, build_espflash_command, build_factory_wipe_command,
+    build_foley_play_command, build_rgb_set_command,
 };
 use crate::serial::HardwareTransport;
 use crate::vial::{
@@ -27,10 +28,29 @@ use crate::vial::{
 /// Service identifier registered in `~/.config/owo/services/hardware.json`.
 pub const HARDWARE_SERVICE_NAME: &str = "hardware";
 
-/// Permanently blocked destructive/flashing actions that `owo-hw-broker` NEVER executes.
-/// Vial reads are allowed directly; Vial keymap/macro/EEPROM writes are approval-gated.
+/// Returns `true` for canonical Pillar 5 approval-gated hardware actions that require a verified
+/// Concept C Micro-Approval Card (`owo ui approve`) before execution.
+#[must_use]
+pub fn is_approval_gated_hardware_action(raw_name: &str) -> bool {
+    let action = raw_name.strip_prefix("owo_hardware_").unwrap_or(raw_name);
+    matches!(
+        action,
+        "system_factory_wipe"
+            | "espflash"
+            | "vial_set_keymap"
+            | "vial_set_macro_buffer"
+            | "vial_reset_eeprom"
+    )
+}
+
+/// Permanently blocked non-allowlisted destructive/flashing actions that `owo-hw-broker` NEVER
+/// executes. Canonical Pillar 5 actions (`system_factory_wipe`, `espflash`, and Vial writes) are
+/// approval-gated via Concept C Micro-Approval Cards rather than blanket-forbidden.
 #[must_use]
 pub fn is_forbidden_hardware_action(raw_name: &str) -> bool {
+    if is_approval_gated_hardware_action(raw_name) {
+        return false;
+    }
     let lower = raw_name.to_ascii_lowercase();
     lower.contains("factory_wipe")
         || lower.contains("wipe")
@@ -42,16 +62,12 @@ pub fn is_forbidden_hardware_action(raw_name: &str) -> bool {
         || lower.contains("asset.delete")
 }
 
-struct VialState<H: VialHidTransport> {
-    transport: H,
-    consumed_approvals: HashMap<String, u64>,
-}
-
 /// Thread-safe, zero-network Service RPC v1 hardware broker multiplexing concurrent clients
 /// cleanly over OwO Terminal USB CDC (`VID 0x303A` Port 2) and OwO Pad Vial Raw HID (`0xFF60`/`0x61`).
 pub struct HardwareBroker<T: HardwareTransport, H: VialHidTransport = MacOsVialHidTransport> {
     transport: Mutex<T>,
-    vial: Mutex<VialState<H>>,
+    vial: Mutex<H>,
+    consumed_approvals: Mutex<HashMap<String, u64>>,
     vial_timeout: Duration,
     approvals_dir: Option<PathBuf>,
     started_at: Instant,
@@ -86,10 +102,8 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
     ) -> Self {
         Self {
             transport: Mutex::new(transport),
-            vial: Mutex::new(VialState {
-                transport: vial,
-                consumed_approvals: HashMap::new(),
-            }),
+            vial: Mutex::new(vial),
+            consumed_approvals: Mutex::new(HashMap::new()),
             vial_timeout,
             approvals_dir,
             started_at: Instant::now(),
@@ -157,6 +171,11 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
             | "clear_card"
             | "get_terminal_status" => self.dispatch_terminal_cdc(action, &params.arguments)?,
 
+            // OwO Terminal privileged destructive/flashing tools (high-risk approval-gated)
+            "system_factory_wipe" | "espflash" => {
+                self.dispatch_privileged_terminal_cdc(action, &params.arguments)?
+            }
+
             // OwO Pad Vial HID read-only tools (allowed directly)
             "vial_get_protocol_version"
             | "vial_get_layer_count"
@@ -198,14 +217,44 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
         guard.send_command(&wire_cmd)
     }
 
+    fn dispatch_privileged_terminal_cdc(
+        &self,
+        action: &str,
+        arguments: &Value,
+    ) -> Result<Value, BrokerError> {
+        {
+            let mut consumed = self
+                .consumed_approvals
+                .lock()
+                .map_err(|_| BrokerError::LockPoisoned)?;
+            verify_and_consume_hardware_approval(
+                self.approvals_dir.as_deref(),
+                action,
+                arguments,
+                &mut consumed,
+                true,
+            )?;
+        }
+        let wire_cmd = match action {
+            "system_factory_wipe" => build_factory_wipe_command(arguments)?,
+            "espflash" => build_espflash_command(arguments)?,
+            other => return Err(BrokerError::UnknownTool(other.to_string())),
+        };
+        let mut guard = self
+            .transport
+            .lock()
+            .map_err(|_| BrokerError::LockPoisoned)?;
+        guard.send_command(&wire_cmd)
+    }
+
     fn dispatch_vial_read(&self, action: &str, arguments: &Value) -> Result<Value, BrokerError> {
         let mut guard = self.vial.lock().map_err(|_| BrokerError::LockPoisoned)?;
         let timeout = self.vial_timeout;
 
         match action {
             "vial_get_protocol_version" => {
-                let version = vial_get_protocol_version(&mut guard.transport, timeout)?;
-                let device = guard.transport.device_info();
+                let version = vial_get_protocol_version(&mut *guard, timeout)?;
+                let device = guard.device_info();
                 Ok(json!({
                     "ok": true,
                     "protocol_version": version,
@@ -213,7 +262,7 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
                 }))
             }
             "vial_get_layer_count" => {
-                let layer_count = vial_get_layer_count(&mut guard.transport, timeout)?;
+                let layer_count = vial_get_layer_count(&mut *guard, timeout)?;
                 Ok(json!({
                     "ok": true,
                     "layer_count": layer_count,
@@ -225,7 +274,7 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
                 {
                     let offset = parse_optional_u16(arguments, "offset")?.unwrap_or(0);
                     let size = parse_required_u16(arguments, "size")?;
-                    let data = vial_get_keymap_buffer(&mut guard.transport, offset, size, timeout)?;
+                    let data = vial_get_keymap_buffer(&mut *guard, offset, size, timeout)?;
                     Ok(json!({
                         "ok": true,
                         "offset": offset,
@@ -236,7 +285,7 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
                     let layer = parse_required_u8(arguments, "layer")?;
                     let row = parse_required_u8(arguments, "row")?;
                     let col = parse_required_u8(arguments, "col")?;
-                    let keycode = vial_get_keycode(&mut guard.transport, layer, row, col, timeout)?;
+                    let keycode = vial_get_keycode(&mut *guard, layer, row, col, timeout)?;
                     Ok(json!({
                         "ok": true,
                         "layer": layer,
@@ -250,7 +299,7 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
                 let offset = parse_optional_u16(arguments, "offset")?.unwrap_or(0);
                 let size = parse_optional_u16(arguments, "size")?;
                 let (buffer_size, data) =
-                    vial_get_macro_buffer(&mut guard.transport, offset, size, timeout)?;
+                    vial_get_macro_buffer(&mut *guard, offset, size, timeout)?;
                 Ok(json!({
                     "ok": true,
                     "buffer_size": buffer_size,
@@ -263,14 +312,21 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
     }
 
     fn dispatch_vial_write(&self, action: &str, arguments: &Value) -> Result<Value, BrokerError> {
+        {
+            let mut consumed = self
+                .consumed_approvals
+                .lock()
+                .map_err(|_| BrokerError::LockPoisoned)?;
+            verify_and_consume_hardware_approval(
+                self.approvals_dir.as_deref(),
+                action,
+                arguments,
+                &mut consumed,
+                false,
+            )?;
+        }
         let mut guard = self.vial.lock().map_err(|_| BrokerError::LockPoisoned)?;
         let timeout = self.vial_timeout;
-        verify_and_consume_vial_write_approval(
-            self.approvals_dir.as_deref(),
-            action,
-            arguments,
-            &mut guard.consumed_approvals,
-        )?;
 
         match action {
             "vial_set_keymap" => {
@@ -278,8 +334,7 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
                 let row = parse_required_u8(arguments, "row")?;
                 let col = parse_required_u8(arguments, "col")?;
                 let keycode = parse_required_u16(arguments, "keycode")?;
-                let applied =
-                    vial_set_keycode(&mut guard.transport, layer, row, col, keycode, timeout)?;
+                let applied = vial_set_keycode(&mut *guard, layer, row, col, keycode, timeout)?;
                 Ok(json!({
                     "ok": true,
                     "layer": layer,
@@ -291,7 +346,7 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
             "vial_set_macro_buffer" => {
                 let offset = parse_optional_u16(arguments, "offset")?.unwrap_or(0);
                 let data = parse_byte_array(arguments, "data")?;
-                let written = vial_set_macro_buffer(&mut guard.transport, offset, &data, timeout)?;
+                let written = vial_set_macro_buffer(&mut *guard, offset, &data, timeout)?;
                 Ok(json!({
                     "ok": true,
                     "offset": offset,
@@ -308,7 +363,7 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
                         "vial_reset_eeprom requires confirm == \"RESET_EEPROM\"".into(),
                     ));
                 }
-                vial_reset_eeprom(&mut guard.transport, timeout)?;
+                vial_reset_eeprom(&mut *guard, timeout)?;
                 Ok(json!({
                     "ok": true,
                     "eeprom_reset": true,
@@ -373,7 +428,9 @@ fn parse_byte_array(args: &Value, key: &str) -> Result<Vec<u8>, BrokerError> {
 }
 
 /// Returns the canonical `owo_hardware_*` Service RPC v1 tool definitions:
-/// 6 OwO Terminal CDC tools + 4 read-only Vial HID tools + 3 approval-gated Vial HID write tools.
+/// 6 everyday OwO Terminal CDC tools + 4 read-only Vial HID tools + 3 approval-gated Vial HID
+/// write tools + 2 high-risk approval-gated destructive Terminal tools (`system_factory_wipe`,
+/// `espflash`).
 #[must_use]
 pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
     vec![
@@ -569,6 +626,36 @@ pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
             read_only: false,
             destructive: false,
         },
+        ServiceToolDef {
+            name: "owo_hardware_system_factory_wipe".into(),
+            description: "Factory-wipe OwO Terminal NVS/preferences to firmware defaults (Pillar 5 prompt-user only: requires confirm == \"FACTORY_WIPE\" and high-risk Micro-Approval Card via owo ui approve).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "confirm": { "type": "string", "const": "FACTORY_WIPE" }
+                },
+                "required": ["confirm"],
+                "additionalProperties": false
+            }),
+            read_only: false,
+            destructive: true,
+        },
+        ServiceToolDef {
+            name: "owo_hardware_espflash".into(),
+            description: "Enter OwO Terminal ESP32-S3 ROM bootloader for espflash firmware flashing (Pillar 5 prompt-user only: requires confirm == \"ESPFLASH\" and high-risk Micro-Approval Card via owo ui approve).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "confirm": { "type": "string", "const": "ESPFLASH" },
+                    "firmware_sha256": { "type": "string", "pattern": "^[0-9A-Fa-f]{64}$" },
+                    "port": { "type": "string", "minLength": 1, "maxLength": 256 }
+                },
+                "required": ["confirm"],
+                "additionalProperties": false
+            }),
+            read_only: false,
+            destructive: true,
+        },
     ]
 }
 
@@ -591,10 +678,7 @@ impl<T: HardwareTransport, H: VialHidTransport> ServiceHandler for HardwareBroke
         };
         let (vial_connected, vial_device) = {
             let guard = self.vial.lock().map_err(|_| IpcError::LockPoisoned)?;
-            (
-                guard.transport.is_connected(),
-                guard.transport.device_info(),
-            )
+            (guard.is_connected(), guard.device_info())
         };
         let status = if connected || vial_connected {
             HealthStatus::Ok

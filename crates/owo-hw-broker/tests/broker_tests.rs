@@ -121,7 +121,7 @@ fn port_discovery_selects_vid_303a_and_excludes_cp2102n_10c4() {
 #[test]
 fn broker_exposes_safe_terminal_and_vial_tools_and_blocks_destructive_actions() {
     let tools = safe_hardware_tools();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 15);
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(
         names,
@@ -139,19 +139,32 @@ fn broker_exposes_safe_terminal_and_vial_tools_and_blocks_destructive_actions() 
             "owo_hardware_vial_set_keymap",
             "owo_hardware_vial_set_macro_buffer",
             "owo_hardware_vial_reset_eeprom",
+            "owo_hardware_system_factory_wipe",
+            "owo_hardware_espflash",
         ]
     );
-    assert!(tools.iter().all(|t| !t.destructive));
+    let destructive_names: Vec<&str> = tools
+        .iter()
+        .filter(|t| t.destructive)
+        .map(|t| t.name.as_str())
+        .collect();
+    assert_eq!(
+        destructive_names,
+        vec!["owo_hardware_system_factory_wipe", "owo_hardware_espflash"]
+    );
 
+    // Non-canonical raw wipe/flash/bootloader aliases remain forbidden; canonical Pillar 5
+    // tools (`system_factory_wipe`, `espflash`, Vial writes) are approval-gated instead.
     for forbidden in [
         "factory_wipe",
         "system.factory_wipe",
         "owo_hardware_factory_wipe",
-        "espflash",
         "firmware_flash",
         "flash",
         "owo_hardware_flash",
         "bootloader_reset",
+        "config.set",
+        "asset.delete",
     ] {
         assert!(
             is_forbidden_hardware_action(forbidden),
@@ -159,16 +172,19 @@ fn broker_exposes_safe_terminal_and_vial_tools_and_blocks_destructive_actions() 
         );
     }
 
-    // Vial tools are no longer blanket-forbidden (reads allowed; writes approval-gated).
-    for allowed_surface in [
+    for approval_gated_surface in [
         "owo_hardware_vial_get_keymap",
         "owo_hardware_vial_set_keymap",
         "owo_hardware_vial_set_macro_buffer",
         "owo_hardware_vial_reset_eeprom",
+        "owo_hardware_system_factory_wipe",
+        "system_factory_wipe",
+        "owo_hardware_espflash",
+        "espflash",
     ] {
         assert!(
-            !is_forbidden_hardware_action(allowed_surface),
-            "expected {allowed_surface} not to be blanket-forbidden"
+            !is_forbidden_hardware_action(approval_gated_surface),
+            "expected {approval_gated_surface} not to be blanket-forbidden"
         );
     }
 }
@@ -218,11 +234,25 @@ fn broker_multiplexes_concurrent_clients_cleanly_over_0600_unix_socket()
         assert!(ping.ok);
         assert_eq!(ping.service, "hardware");
         let desc = client.describe()?;
-        assert_eq!(desc.tools.len(), 13);
+        assert_eq!(desc.tools.len(), 15);
         let wiped = client.call_tool("system.factory_wipe", json!({"confirm": "FACTORY_WIPE"}));
-        assert!(wiped.is_err(), "factory_wipe must be permanently refused");
+        assert!(wiped.is_err(), "raw system.factory_wipe must be refused");
+        let unapproved_wipe = client.call_tool(
+            "owo_hardware_system_factory_wipe",
+            json!({"confirm": "FACTORY_WIPE"}),
+        );
+        assert!(
+            unapproved_wipe.is_err(),
+            "unapproved owo_hardware_system_factory_wipe must be refused"
+        );
+        let unapproved_flash =
+            client.call_tool("owo_hardware_espflash", json!({"confirm": "ESPFLASH"}));
+        assert!(
+            unapproved_flash.is_err(),
+            "unapproved owo_hardware_espflash must be refused"
+        );
         let flashed = client.call_tool("owo_hardware_flash", json!({"firmware": "bad.bin"}));
-        assert!(flashed.is_err(), "flash must be permanently refused");
+        assert!(flashed.is_err(), "non-canonical flash must be refused");
     }
 
     // Spawn 6 concurrent clients issuing 10 mixed commands each (60 commands total) with zero contention.
@@ -282,6 +312,196 @@ fn broker_multiplexes_concurrent_clients_cleanly_over_0600_unix_socket()
     assert_eq!(reason, BrokerExitReason::ShutdownRequested);
     assert!(!sock_path.exists());
 
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn factory_wipe_and_espflash_require_high_risk_approval_and_confirm()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_hw_broker::MockVialHidTransport;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let root = short_test_dir("p5hw")?;
+    let cfg_dir = root.join("cfg");
+    let sock_dir = root.join("hw");
+    let approvals_dir = root.join("approvals");
+    for d in [&cfg_dir, &sock_dir, &approvals_dir] {
+        fs::create_dir_all(d)?;
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700))?;
+    }
+
+    let sock_path = sock_dir.join("control.sock");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let broker = Arc::new(HardwareBroker::with_vial(
+        MockHardwareTransport::default(),
+        MockVialHidTransport::default(),
+        Duration::from_millis(500),
+        Some(approvals_dir.clone()),
+    ));
+    let server_cfg = BrokerServerConfig::new(sock_path.clone(), cfg_dir, None);
+    let server_thread = thread::spawn({
+        let broker = Arc::clone(&broker);
+        let shutdown = Arc::clone(&shutdown);
+        move || serve_broker_until(&server_cfg, broker, shutdown)
+    });
+    wait_for_socket(&sock_path)?;
+
+    let write_card = |id: &str,
+                      status: &str,
+                      expires: u64,
+                      high_risk: bool,
+                      tool: &str,
+                      args: &Value|
+     -> Result<(), Box<dyn std::error::Error>> {
+        let card = json!({
+            "id": id,
+            "status": status,
+            "title": format!("High-Risk Hardware Action: {tool}"),
+            "badge": "svc:hardware",
+            "summary": "test",
+            "scope": format!("service=hardware · tool={tool} · high_risk={high_risk}"),
+            "diff_lines": [],
+            "danger": high_risk,
+            "high_risk": high_risk,
+            "action": {
+                "kind": "service_call",
+                "service": "hardware",
+                "tool": tool,
+                "args_summary": "{}",
+                "arguments": args,
+            },
+            "created_at_secs": 1,
+            "expires_at_secs": expires,
+            "result_message": null,
+        });
+        let p = approvals_dir.join(format!("{id}.json"));
+        fs::write(&p, serde_json::to_vec_pretty(&card)?)?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    };
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let future = now + 300;
+
+    let mut client = RpcClient::connect(&sock_path, Duration::from_secs(2))?;
+
+    // 1. Unapproved system_factory_wipe -> rejected!
+    let wipe_args = json!({"confirm": "FACTORY_WIPE"});
+    let Err(err) = client.call_tool("owo_hardware_system_factory_wipe", wipe_args.clone()) else {
+        return Err("unapproved system_factory_wipe must fail".into());
+    };
+    assert!(err.to_string().contains("approval required"), "{err}");
+
+    // 2. Approved card WITHOUT high_risk/danger flag -> rejected fail-closed!
+    write_card(
+        "apr_1111222233334444",
+        "approved",
+        future,
+        false,
+        "system_factory_wipe",
+        &wipe_args,
+    )?;
+    let Err(non_hr) = client.call_tool("owo_hardware_system_factory_wipe", wipe_args.clone())
+    else {
+        return Err("non-high-risk card must be rejected for system_factory_wipe".into());
+    };
+    assert!(non_hr.to_string().contains("approval required"), "{non_hr}");
+
+    // 3. Pending high-risk card WITHOUT .approvals.lock held -> rejected!
+    write_card(
+        "apr_1111222233334444",
+        "pending",
+        future,
+        true,
+        "system_factory_wipe",
+        &wipe_args,
+    )?;
+    assert!(
+        client
+            .call_tool("owo_hardware_system_factory_wipe", wipe_args.clone())
+            .is_err()
+    );
+
+    // 4. Approved high-risk card with valid confirm -> succeeds once, replay rejected!
+    write_card(
+        "apr_1111222233334444",
+        "approved",
+        future,
+        true,
+        "system_factory_wipe",
+        &wipe_args,
+    )?;
+    let wipe_res = client.call_tool("owo_hardware_system_factory_wipe", wipe_args.clone())?;
+    assert!(!wipe_res.is_error);
+    let wipe_body: Value = serde_json::from_str(&wipe_res.content[0].text)?;
+    assert_eq!(wipe_body["ok"], json!(true));
+    assert_eq!(wipe_body["cmd"], json!("system.factory_wipe"));
+    assert_eq!(wipe_body["factory_wiped"], json!(true));
+
+    // Replay of same card ID -> rejected!
+    assert!(
+        client
+            .call_tool("owo_hardware_system_factory_wipe", wipe_args)
+            .is_err()
+    );
+
+    // 5. espflash: unapproved rejected, invalid confirm rejected even if approved, valid succeeds!
+    let bad_flash_args = json!({"confirm": "WRONG"});
+    write_card(
+        "apr_aaaabbbbccccdddd",
+        "approved",
+        future,
+        true,
+        "espflash",
+        &bad_flash_args,
+    )?;
+    assert!(
+        client
+            .call_tool("owo_hardware_espflash", bad_flash_args)
+            .is_err()
+    );
+
+    let flash_args = json!({
+        "confirm": "ESPFLASH",
+        "firmware_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    });
+    assert!(
+        client
+            .call_tool("owo_hardware_espflash", flash_args.clone())
+            .is_err()
+    );
+    write_card(
+        "apr_5555666677778888",
+        "approved",
+        future,
+        true,
+        "espflash",
+        &flash_args,
+    )?;
+    let flash_res = client.call_tool("owo_hardware_espflash", flash_args.clone())?;
+    assert!(!flash_res.is_error);
+    let flash_body: Value = serde_json::from_str(&flash_res.content[0].text)?;
+    assert_eq!(flash_body["ok"], json!(true));
+    assert_eq!(flash_body["cmd"], json!("system.bootloader"));
+    assert_eq!(flash_body["mode"], json!("espflash"));
+    assert_eq!(flash_body["bootloader_ready"], json!(true));
+
+    // Replay of espflash card -> rejected!
+    assert!(
+        client
+            .call_tool("owo_hardware_espflash", flash_args)
+            .is_err()
+    );
+
+    drop(client);
+    shutdown.store(true, Ordering::Release);
+    assert_eq!(
+        server_thread.join().map_err(|_| "server panicked")??,
+        BrokerExitReason::ShutdownRequested
+    );
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }

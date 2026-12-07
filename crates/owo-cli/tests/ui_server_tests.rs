@@ -2275,3 +2275,134 @@ dock = true
 
     Ok(())
 }
+
+#[test]
+fn service_proxy_forces_high_risk_approval_for_hardware_factory_wipe_and_espflash_even_under_allow()
+-> Result<(), Box<dyn Error>> {
+    struct FakeHardwareForProxy {
+        calls: Arc<AtomicUsize>,
+    }
+    impl ServiceHandler for FakeHardwareForProxy {
+        fn ping(&self, _peer: &PeerCredentials) -> Result<PingResult, owo_ipc::IpcError> {
+            Ok(PingResult {
+                ok: true,
+                service: "hardware".into(),
+                version: "0.1.0".into(),
+                pid: std::process::id(),
+            })
+        }
+        fn health(&self, _peer: &PeerCredentials) -> Result<HealthResult, owo_ipc::IpcError> {
+            Ok(HealthResult {
+                status: HealthStatus::Ok,
+                service: "hardware".into(),
+                version: "0.1.0".into(),
+                uptime_secs: 1,
+                details: json!({}),
+            })
+        }
+        fn describe(
+            &self,
+            _peer: &PeerCredentials,
+        ) -> Result<ServiceDescribeResult, owo_ipc::IpcError> {
+            Ok(ServiceDescribeResult {
+                service: "hardware".into(),
+                version: "0.1.0".into(),
+                protocol_version: SERVICE_RPC_VERSION,
+                tools: vec![
+                    ServiceToolDef {
+                        name: "owo_hardware_system_factory_wipe".into(),
+                        description: "Factory wipe".into(),
+                        input_schema: json!({"type": "object"}),
+                        read_only: false,
+                        destructive: true,
+                    },
+                    ServiceToolDef {
+                        name: "owo_hardware_espflash".into(),
+                        description: "Bootloader flash".into(),
+                        input_schema: json!({"type": "object"}),
+                        read_only: false,
+                        destructive: true,
+                    },
+                ],
+            })
+        }
+        fn call_tool(
+            &self,
+            _peer: &PeerCredentials,
+            params: ToolCallParams,
+        ) -> Result<ToolCallResult, owo_ipc::IpcError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolCallResult {
+                content: vec![ToolContent::text(format!("executed:{}", params.name))],
+                is_error: false,
+            })
+        }
+    }
+
+    let env = ShortEnv::new("p5ui")?;
+    write_test_mcp_policy(
+        &env,
+        "schema_version = 1\ndefault_action = \"off\"\n[services.hardware]\nmode = \"allow\"\n",
+    )?;
+    let sock = env.runtime_dir.join("hardware.sock");
+    register_test_service_descriptor(&env, "hardware", &sock)?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let listener = UnixIpcListener::bind(&sock)?;
+    let handler = FakeHardwareForProxy {
+        calls: Arc::clone(&calls),
+    };
+    let server = thread::spawn(move || {
+        // 1. stage wipe (describe)
+        // 2. stage espflash (describe)
+        // 3. approve wipe (describe + call_tool)
+        for _ in 0..3 {
+            if let Ok((stream, peer)) = listener.accept_verified() {
+                let _ = serve_rpc_connection(stream, &peer, &handler);
+            }
+        }
+    });
+
+    let state = env.ui_state();
+
+    // Even under mode = "allow", system_factory_wipe and espflash MUST stage high-risk cards!
+    let wipe_staged = state.dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "hardware".into(),
+            tool: "system_factory_wipe".into(),
+        },
+        br#"{"confirm":"FACTORY_WIPE"}"#,
+    );
+    assert_eq!(wipe_staged.status, 200, "{}", wipe_staged.body);
+    assert_eq!(wipe_staged.body["status"], json!("prompt_user_required"));
+    assert_eq!(wipe_staged.body["approval"]["high_risk"], json!(true));
+    assert_eq!(wipe_staged.body["approval"]["danger"], json!(true));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let flash_staged = state.dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "hardware".into(),
+            tool: "espflash".into(),
+        },
+        br#"{"confirm":"ESPFLASH"}"#,
+    );
+    assert_eq!(flash_staged.status, 200, "{}", flash_staged.body);
+    assert_eq!(flash_staged.body["status"], json!("prompt_user_required"));
+    assert_eq!(flash_staged.body["approval"]["high_risk"], json!(true));
+    assert_eq!(flash_staged.body["approval"]["danger"], json!(true));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // Explicit approval executes the staged hardware call.
+    let card_id = wipe_staged.body["approval"]["id"]
+        .as_str()
+        .ok_or("missing wipe approval id")?;
+    let approved = state.dispatch_api(
+        ApiEndpoint::ApproveConfirm,
+        &serde_json::to_vec(&json!({"id": card_id, "decision": "approve"}))?,
+    );
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    assert_eq!(approved.body["approval"]["status"], json!("approved"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let _ = server.join();
+    Ok(())
+}

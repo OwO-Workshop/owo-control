@@ -22,7 +22,7 @@ use crate::discovery::{SOCKET_PROBE_TIMEOUT, collect_service_sockets, default_ap
 use crate::status::build_status_report;
 use crate::ui_approvals::{
     ALLOWED_COMPONENTS, ALLOWED_POLICY_MODES, ALLOWED_POLICY_SERVICES, ApprovalCard, ApprovalKind,
-    ApprovalStore,
+    ApprovalStore, summarize_service_args,
 };
 use crate::ui_assets::{CANONICAL_THEME_PRESETS, normalize_theme_preset};
 use crate::ui_guard::UiSurface;
@@ -61,7 +61,9 @@ enum ToolBackend {
     ExternalUnix {
         socket_path: PathBuf,
         remote_action: String,
+        action: String,
         max_window_bytes: Option<usize>,
+        stage_approval: bool,
     },
 }
 
@@ -278,6 +280,7 @@ impl McpGateway {
             );
         };
 
+        let mut audit_decision = "allow";
         let result = match &tool.backend {
             ToolBackend::BuiltinControl { action, tier } => {
                 self.exec_builtin_control(action, *tier, &effective, &arguments)
@@ -287,16 +290,34 @@ impl McpGateway {
             }
             ToolBackend::BuiltinHarness(action) => self.exec_builtin_harness(action, &arguments),
             ToolBackend::ExternalUnix {
+                action,
+                stage_approval: true,
+                ..
+            } => {
+                audit_decision = "prompt_user";
+                let approvals = ApprovalStore::new(self.opts.runtime_dir.join("approvals"))
+                    .with_config_dir(self.opts.config_dir.clone());
+                approvals
+                    .stage(ApprovalKind::ServiceCall {
+                        service: tool.service.clone(),
+                        tool: action.clone(),
+                        args_summary: summarize_service_args(&arguments),
+                        arguments: arguments.clone(),
+                    })
+                    .and_then(|card| staged_approval_reply(&card))
+            }
+            ToolBackend::ExternalUnix {
                 socket_path,
                 remote_action,
                 max_window_bytes,
+                stage_approval: false,
                 ..
             } => self.exec_external_unix(socket_path, remote_action, &arguments, *max_window_bytes),
         };
 
         match result {
             Ok(call_res) => {
-                self.write_audit(&effective, name, &tool.service, "allow", arg_bytes);
+                self.write_audit(&effective, name, &tool.service, audit_decision, arg_bytes);
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -389,6 +410,14 @@ impl McpGateway {
             if !tier.is_enabled() {
                 continue;
             }
+            // Fail-closed Pillar 5 invariant: hardware auto-apply flags must remain false.
+            if svc == "hardware"
+                && policy.services.hardware.as_ref().is_some_and(|h| {
+                    h.allow_factory_wipe || h.allow_firmware_flash || h.allow_vial_eeprom_write
+                })
+            {
+                continue;
+            }
             let Ok(mut client) = RpcClient::connect(&sock_path, SOCKET_PROBE_TIMEOUT) else {
                 continue;
             };
@@ -432,6 +461,8 @@ impl McpGateway {
                     continue;
                 }
 
+                let stage_approval = svc == "hardware"
+                    && is_privileged_hardware_action(&action, raw_tool.destructive);
                 tools.insert(
                     wire_name.clone(),
                     ResolvedTool {
@@ -445,7 +476,9 @@ impl McpGateway {
                         backend: ToolBackend::ExternalUnix {
                             socket_path: sock_path.clone(),
                             remote_action: raw_tool.name,
+                            action,
                             max_window_bytes: speak_cap,
+                            stage_approval,
                         },
                     },
                 );
@@ -1033,6 +1066,23 @@ pub fn normalize_wire_tool_name(service: &str, raw_name: &str) -> Option<(String
     Some((wire, action.to_string()))
 }
 
+/// Returns `true` for Pillar 5 privileged hardware actions (`system_factory_wipe`, `espflash`,
+/// `firmware_flash`, `bootloader`, Vial EEPROM/keymap/macro writes, or any destructive hardware
+/// tool) that must ALWAYS resolve to `prompt-user` high-risk Concept C Micro-Approval Cards
+/// even when `[services.hardware].mode = "allow"`.
+#[must_use]
+pub fn is_privileged_hardware_action(action: &str, destructive: bool) -> bool {
+    let lower = action.to_ascii_lowercase();
+    destructive
+        || lower.contains("factory_wipe")
+        || lower.contains("espflash")
+        || lower.contains("firmware_flash")
+        || lower.contains("bootloader")
+        || lower.contains("vial_eeprom")
+        || lower.starts_with("vial_set_")
+        || lower == "vial_reset_eeprom"
+}
+
 /// Non-overridable per-service hard denials matching `mcp-policy.schema.json`.
 #[must_use]
 pub fn is_hard_denied(
@@ -1051,14 +1101,7 @@ pub fn is_hard_denied(
     }
 
     match service {
-        "hardware" => {
-            destructive
-                || action.contains("factory_wipe")
-                || action.contains("espflash")
-                || action.contains("firmware_flash")
-                || action.contains("bootloader")
-                || action.contains("vial_eeprom")
-        }
+        "hardware" => action.contains("config_set") || action.contains("asset_delete"),
         "speak" => {
             destructive
                 || action.contains("raw_audio")

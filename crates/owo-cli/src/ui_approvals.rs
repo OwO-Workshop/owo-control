@@ -21,6 +21,7 @@ use owo_config::{
 use serde::{Deserialize, Serialize};
 
 use crate::discovery::is_valid_service_name;
+use crate::mcp::is_privileged_hardware_action;
 use crate::touch_id::{LocalAuthPresenceVerifier, PresenceVerifier};
 use crate::ui_assets::normalize_theme_preset;
 use crate::ui_guard::is_valid_tool_name;
@@ -796,19 +797,43 @@ fn validate_and_describe(
             // Always derive args_summary from the actual arguments to prevent UI-redressing.
             let summary_clean = summarize_service_args(&arguments);
             let escaped_summary = escape_diff_value(&summary_clean);
+            let is_high_risk_hw =
+                svc == "hardware" && is_privileged_hardware_action(&tool_clean, false);
+            let (title, summary, scope, diff_lines) = if is_high_risk_hw {
+                (
+                    format!("High-Risk Hardware Action: {tool_clean}"),
+                    "High-risk destructive/privileged hardware action (Touch ID / human confirmation required; never silently auto-applied)."
+                        .into(),
+                    format!("service={svc} · tool={tool_clean} · high_risk=true"),
+                    vec![
+                        format!("@@ /api/svc/{svc}/{tool_clean} @@"),
+                        "+ risk = \"HIGH_RISK (Pillar 5 prompt-user)\"".into(),
+                        format!("+ service = \"{svc}\""),
+                        format!("+ tool = \"{tool_clean}\""),
+                        format!("+ args = {escaped_summary}"),
+                    ],
+                )
+            } else {
+                (
+                    format!("Call {svc}.{tool_clean}"),
+                    format!(
+                        "Human confirmation required before forwarding Service RPC '{tool_clean}' to OwO service '{svc}'."
+                    ),
+                    format!("service={svc} · tool={tool_clean}"),
+                    vec![
+                        format!("@@ /api/svc/{svc}/{tool_clean} @@"),
+                        format!("+ service = \"{svc}\""),
+                        format!("+ tool = \"{tool_clean}\""),
+                        format!("+ args = {escaped_summary}"),
+                    ],
+                )
+            };
             Ok((
-                format!("Call {svc}.{tool_clean}"),
+                title,
                 format!("svc:{svc}"),
-                format!(
-                    "Human confirmation required before forwarding Service RPC '{tool_clean}' to OwO service '{svc}'."
-                ),
-                format!("service={svc} · tool={tool_clean}"),
-                vec![
-                    format!("@@ /api/svc/{svc}/{tool_clean} @@"),
-                    format!("+ service = \"{svc}\""),
-                    format!("+ tool = \"{tool_clean}\""),
-                    format!("+ args = {escaped_summary}"),
-                ],
+                summary,
+                scope,
+                diff_lines,
                 true,
                 ApprovalKind::ServiceCall {
                     service: svc,

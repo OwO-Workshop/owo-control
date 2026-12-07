@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::discovery::collect_service_sockets;
-use crate::mcp::{is_hard_denied, normalize_wire_tool_name};
+use crate::mcp::{is_hard_denied, is_privileged_hardware_action, normalize_wire_tool_name};
 use crate::mcp_doctor::run_doctor;
 use crate::status::build_status_report;
 use crate::touch_id::touch_id_enabled_from_env;
@@ -260,24 +260,28 @@ impl UiAppState {
                 Err(reply) => return reply,
             };
 
+        let must_prompt_user = matches!(tier, PolicyTier::PromptUser)
+            || (service == "hardware" && is_privileged_hardware_action(tool, raw_tool.destructive));
+
+        if must_prompt_user {
+            let kind = ApprovalKind::ServiceCall {
+                service: service.to_string(),
+                tool: tool.to_string(),
+                args_summary: summarize_service_args(&arguments),
+                arguments,
+            };
+            return match self.approvals.stage(kind) {
+                Ok(card) => ApiReply::ok(json!({
+                    "ok": false,
+                    "status": "prompt_user_required",
+                    "approval_required": true,
+                    "approval": card,
+                })),
+                Err(err) => ApiReply::err(400, err),
+            };
+        }
+
         match tier {
-            PolicyTier::PromptUser => {
-                let kind = ApprovalKind::ServiceCall {
-                    service: service.to_string(),
-                    tool: tool.to_string(),
-                    args_summary: summarize_service_args(&arguments),
-                    arguments,
-                };
-                match self.approvals.stage(kind) {
-                    Ok(card) => ApiReply::ok(json!({
-                        "ok": false,
-                        "status": "prompt_user_required",
-                        "approval_required": true,
-                        "approval": card,
-                    })),
-                    Err(err) => ApiReply::err(400, err),
-                }
-            }
             PolicyTier::Allow | PolicyTier::ReadOnly => {
                 match self.invoke_checked_tool(
                     service,
@@ -291,7 +295,7 @@ impl UiAppState {
                     Err(reply) => reply,
                 }
             }
-            PolicyTier::Off => ApiReply::forbidden(format!(
+            PolicyTier::PromptUser | PolicyTier::Off => ApiReply::forbidden(format!(
                 "service '{service}' is disabled by mcp-policy.toml"
             )),
         }
@@ -326,6 +330,20 @@ impl UiAppState {
             return Err(ApiReply::forbidden(format!(
                 "service '{service}' is disabled by mcp-policy.toml"
             )));
+        }
+        if service == "hardware"
+            && effective
+                .mcp_policy
+                .services
+                .hardware
+                .as_ref()
+                .is_some_and(|h| {
+                    h.allow_factory_wipe || h.allow_firmware_flash || h.allow_vial_eeprom_write
+                })
+        {
+            return Err(ApiReply::forbidden(
+                "hardware policy violates fail-closed Pillar 5 invariants (allow_factory_wipe, allow_firmware_flash, and allow_vial_eeprom_write must be false)",
+            ));
         }
 
         Ok((socket_path.clone(), tier, effective))
