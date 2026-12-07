@@ -12,9 +12,13 @@ pub mod serial;
 pub mod server;
 pub mod vial;
 
-pub use approval::{default_approvals_dir, verify_and_consume_vial_write_approval};
+pub use approval::{
+    default_approvals_dir, verify_and_consume_hardware_approval,
+    verify_and_consume_vial_write_approval,
+};
 pub use broker::{
-    HARDWARE_SERVICE_NAME, HardwareBroker, is_forbidden_hardware_action, safe_hardware_tools,
+    HARDWARE_SERVICE_NAME, HardwareBroker, is_approval_gated_hardware_action,
+    is_forbidden_hardware_action, safe_hardware_tools,
 };
 pub use error::BrokerError;
 pub use launchd::{

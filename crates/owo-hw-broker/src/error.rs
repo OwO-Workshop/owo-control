@@ -20,11 +20,11 @@ pub enum BrokerError {
     InvalidArg(String),
 
     #[error(
-        "forbidden hardware action '{0}': destructive/flashing actions are permanently blocked"
+        "forbidden hardware action '{0}': non-allowlisted destructive action is permanently blocked"
     )]
     ForbiddenAction(String),
 
-    #[error("approval required for hardware write '{0}': confirm via owo ui approve")]
+    #[error("approval required for privileged hardware action '{0}': confirm via owo ui approve")]
     ApprovalRequired(String),
 
     #[error("unknown hardware tool '{0}'")]

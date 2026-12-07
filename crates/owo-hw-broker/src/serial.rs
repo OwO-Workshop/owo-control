@@ -731,6 +731,45 @@ impl MockHardwareTransport {
                 "foley_plays": self.foley_plays,
                 "frames_processed": self.frames_processed
             }),
+            "system.factory_wipe" => {
+                if req.get("confirm").and_then(Value::as_str) != Some("FACTORY_WIPE") {
+                    return json!({
+                        "ok": false,
+                        "cmd": "system.factory_wipe",
+                        "code": 11,
+                        "err": "ERR_CONFIRMATION_REQUIRED"
+                    });
+                }
+                self.active_avatar = "idle".into();
+                self.card_active = false;
+                self.rgb_mode = "follow_avatar".into();
+                self.rgb_color = "#C8A86B".into();
+                self.rgb_brightness = 60;
+                self.foley_plays = 0;
+                json!({
+                    "ok": true,
+                    "cmd": "system.factory_wipe",
+                    "code": 0,
+                    "factory_wiped": true
+                })
+            }
+            "system.bootloader" => {
+                if req.get("confirm").and_then(Value::as_str) != Some("ESPFLASH") {
+                    return json!({
+                        "ok": false,
+                        "cmd": "system.bootloader",
+                        "code": 11,
+                        "err": "ERR_CONFIRMATION_REQUIRED"
+                    });
+                }
+                json!({
+                    "ok": true,
+                    "cmd": "system.bootloader",
+                    "mode": "espflash",
+                    "code": 0,
+                    "bootloader_ready": true
+                })
+            }
             other => json!({
                 "ok": false,
                 "cmd": other,

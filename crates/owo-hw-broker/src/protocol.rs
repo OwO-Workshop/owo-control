@@ -677,3 +677,63 @@ pub fn build_card_clear_command() -> Value {
 pub fn build_device_info_command() -> Value {
     json!({ "cmd": "device.info" })
 }
+
+/// Builds a validated `system.factory_wipe` Wire Protocol v1 command JSON.
+/// Requires exact `confirm == "FACTORY_WIPE"` (`ERR_CONFIRMATION_REQUIRED` guard).
+pub fn build_factory_wipe_command(args: &Value) -> Result<Value, BrokerError> {
+    let confirm = args.get("confirm").and_then(Value::as_str).unwrap_or("");
+    if confirm != "FACTORY_WIPE" {
+        return Err(BrokerError::InvalidArg(
+            "system_factory_wipe requires confirm == \"FACTORY_WIPE\"".into(),
+        ));
+    }
+    Ok(json!({
+        "cmd": "system.factory_wipe",
+        "confirm": "FACTORY_WIPE",
+    }))
+}
+
+/// Builds a validated `system.bootloader` (`espflash` recovery / firmware flash) Wire Protocol v1
+/// command JSON. Requires exact `confirm == "ESPFLASH"`, with optional pinned `firmware_sha256`
+/// (64 ASCII hex chars) and optional validated serial `port`.
+pub fn build_espflash_command(args: &Value) -> Result<Value, BrokerError> {
+    let confirm = args.get("confirm").and_then(Value::as_str).unwrap_or("");
+    if confirm != "ESPFLASH" {
+        return Err(BrokerError::InvalidArg(
+            "espflash requires confirm == \"ESPFLASH\"".into(),
+        ));
+    }
+    let mut obj = Map::new();
+    obj.insert("cmd".into(), Value::String("system.bootloader".into()));
+    obj.insert("mode".into(), Value::String("espflash".into()));
+    obj.insert("confirm".into(), Value::String("ESPFLASH".into()));
+
+    if let Some(sha_val) = args.get("firmware_sha256")
+        && !sha_val.is_null()
+    {
+        let sha = sha_val.as_str().ok_or_else(|| {
+            BrokerError::InvalidArg("'firmware_sha256' must be a 64-char hex string".into())
+        })?;
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(BrokerError::InvalidArg(
+                "'firmware_sha256' must be exactly 64 ASCII hex characters".into(),
+            ));
+        }
+        obj.insert(
+            "firmware_sha256".into(),
+            Value::String(sha.to_ascii_lowercase()),
+        );
+    }
+
+    if let Some(port_val) = args.get("port")
+        && !port_val.is_null()
+    {
+        let port = port_val
+            .as_str()
+            .ok_or_else(|| BrokerError::InvalidArg("'port' must be an absolute path".into()))?;
+        validate_serial_port_path(port)?;
+        obj.insert("port".into(), Value::String(port.into()));
+    }
+
+    Ok(Value::Object(obj))
+}

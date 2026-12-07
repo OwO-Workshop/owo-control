@@ -259,8 +259,9 @@ fn mcp_initialize_policy_filtering_hard_denials_and_mock_unix_routing() -> Resul
     write_atomic_secure(&services_dir.join("hardware.json"), &desc_json)?;
 
     let hw_handle = thread::spawn(move || {
-        // Expect 3 connections (tools/list describe, tools/call describe, tools/call exec).
-        for _ in 0..3 {
+        // Expect 4 connections (tools/list describe, tools/call #3 describe + exec, tools/call #4 describe).
+        // tools/call #4 (system_factory_wipe) stages a Micro-Approval Card and NEVER calls the socket!
+        for _ in 0..4 {
             if let Ok((stream, peer)) = hw_listener.accept_verified() {
                 let _ = serve_rpc_connection(stream, &peer, &MockHwService);
             }
@@ -335,9 +336,9 @@ redact_arguments = true
         && (n.contains("set") || n.contains("write") || n.contains("delete"))));
     // Speak defaults strictly off (zero owo_speak_* tools even though socket exists!)
     assert!(!names.iter().any(|n| n.starts_with("owo_speak_")));
-    // Hard-denied hardware tools stripped!
-    assert!(!names.contains(&"owo_hardware_system_factory_wipe"));
-    assert!(!names.contains(&"owo_hardware_espflash"));
+    // Pillar 5 parity: destructive hardware tools are exposed as prompt-user (never silently executed!).
+    assert!(names.contains(&"owo_hardware_system_factory_wipe"));
+    assert!(names.contains(&"owo_hardware_espflash"));
 
     // 3. tools/call routed over verified 0600 AF_UNIX socket
     assert_eq!(responses[2]["result"]["isError"], json!(false));
@@ -346,8 +347,21 @@ redact_arguments = true
         json!("avatar_set:working")
     );
 
-    // 4. Hard-denied tool call rejected with JSON-RPC error
-    assert!(responses[3]["error"].is_object());
+    // 4. Privileged hardware call stages a high-risk Concept C Micro-Approval Card instead of executing!
+    assert_eq!(responses[3]["result"]["isError"], json!(false));
+    let staged_text = responses[3]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing staged approval text")?;
+    let staged_json: Value = serde_json::from_str(staged_text)?;
+    assert_eq!(staged_json["status"], json!("prompt_user_required"));
+    assert_eq!(staged_json["card"]["high_risk"], json!(true));
+    assert_eq!(staged_json["card"]["danger"], json!(true));
+    assert_eq!(staged_json["card"]["action"]["kind"], json!("service_call"));
+    assert_eq!(staged_json["card"]["action"]["service"], json!("hardware"));
+    assert_eq!(
+        staged_json["card"]["action"]["tool"],
+        json!("system_factory_wipe")
+    );
 
     // Verify redacted audit log written with 0600 permissions & no raw argument values leaked.
     let audit_body = fs::read_to_string(&audit_log)?;
@@ -2282,15 +2296,15 @@ enabled = false
     assert!(!maker_tools.iter().any(|t| t.starts_with("owo_hardware_")));
     assert!(!maker_tools.iter().any(|t| t.starts_with("owo_speak_")));
 
-    // 3. `hardware` profile: hardware only (hard denials still stripped).
+    // 3. `hardware` profile: hardware only (including Pillar 5 prompt-user destructive actions).
     let hw_tools = list_tools("hardware")?;
     assert!(hw_tools.iter().any(|t| t == "owo_hardware_set_avatar"));
     assert!(
-        !hw_tools
+        hw_tools
             .iter()
             .any(|t| t == "owo_hardware_system_factory_wipe")
     );
-    assert!(!hw_tools.iter().any(|t| t == "owo_hardware_espflash"));
+    assert!(hw_tools.iter().any(|t| t == "owo_hardware_espflash"));
     assert!(hw_tools.iter().all(|t| t.starts_with("owo_hardware_")));
 
     // 4. Unknown profile fails closed to an empty tool set.
@@ -2326,5 +2340,277 @@ enabled = false
         h.join()
             .map_err(|_| format!("mock {name} server panicked"))??;
     }
+    Ok(())
+}
+
+#[test]
+fn hardware_pillar5_factory_wipe_and_espflash_always_stage_high_risk_approval_and_fail_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_cli::touch_id::PresenceVerifier;
+    use owo_cli::ui_api::UiAppState;
+    use owo_cli::ui_guard::ApiEndpoint;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct TogglePresence {
+        allow: Arc<AtomicBool>,
+    }
+    impl PresenceVerifier for TogglePresence {
+        fn verify_human_presence(&self, _reason: &str) -> Result<(), String> {
+            if self.allow.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err("Touch ID cancelled by user".into())
+            }
+        }
+    }
+
+    struct CountingHwService {
+        wipe_calls: Arc<AtomicUsize>,
+        flash_calls: Arc<AtomicUsize>,
+    }
+    impl ServiceHandler for CountingHwService {
+        fn ping(&self, _peer: &PeerCredentials) -> Result<PingResult, owo_ipc::IpcError> {
+            Ok(PingResult {
+                ok: true,
+                service: "hardware".into(),
+                version: "0.1.0".into(),
+                pid: std::process::id(),
+            })
+        }
+        fn health(&self, _peer: &PeerCredentials) -> Result<HealthResult, owo_ipc::IpcError> {
+            Ok(HealthResult {
+                status: HealthStatus::Ok,
+                service: "hardware".into(),
+                version: "0.1.0".into(),
+                uptime_secs: 1,
+                details: json!({}),
+            })
+        }
+        fn describe(
+            &self,
+            _peer: &PeerCredentials,
+        ) -> Result<ServiceDescribeResult, owo_ipc::IpcError> {
+            Ok(ServiceDescribeResult {
+                service: "hardware".into(),
+                version: "0.1.0".into(),
+                protocol_version: SERVICE_RPC_VERSION,
+                tools: vec![
+                    ServiceToolDef {
+                        name: "set_avatar_state".into(),
+                        description: "Set avatar".into(),
+                        input_schema: json!({"type": "object"}),
+                        read_only: false,
+                        destructive: false,
+                    },
+                    ServiceToolDef {
+                        name: "system_factory_wipe".into(),
+                        description: "Factory wipe".into(),
+                        input_schema: json!({"type": "object"}),
+                        read_only: false,
+                        destructive: true,
+                    },
+                    ServiceToolDef {
+                        name: "espflash".into(),
+                        description: "Enter bootloader for espflash".into(),
+                        input_schema: json!({"type": "object"}),
+                        read_only: false,
+                        destructive: true,
+                    },
+                ],
+            })
+        }
+        fn call_tool(
+            &self,
+            _peer: &PeerCredentials,
+            params: ToolCallParams,
+        ) -> Result<ToolCallResult, owo_ipc::IpcError> {
+            match params.name.as_str() {
+                "system_factory_wipe" => {
+                    self.wipe_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(ToolCallResult {
+                        content: vec![ToolContent::text("wiped:FACTORY_WIPE")],
+                        is_error: false,
+                    })
+                }
+                "espflash" => {
+                    self.flash_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(ToolCallResult {
+                        content: vec![ToolContent::text("espflash:ESPFLASH")],
+                        is_error: false,
+                    })
+                }
+                other => Ok(ToolCallResult {
+                    content: vec![ToolContent::text(format!("ok:{other}"))],
+                    is_error: false,
+                }),
+            }
+        }
+    }
+
+    let env = ShortEnv::new("p5hw")?;
+    let hw_sock = env.runtime_dir.join("hw.sock");
+    let services_dir = env.config_dir.join("services");
+    fs::create_dir_all(&services_dir)?;
+    fs::set_permissions(&services_dir, fs::Permissions::from_mode(0o700))?;
+    write_atomic_secure(
+        &services_dir.join("hardware.json"),
+        serde_json::to_vec(&json!({
+            "service": "hardware",
+            "socket_path": hw_sock.to_string_lossy()
+        }))?
+        .as_slice(),
+    )?;
+
+    let wipe_calls = Arc::new(AtomicUsize::new(0));
+    let flash_calls = Arc::new(AtomicUsize::new(0));
+    let hw_listener = UnixIpcListener::bind(&hw_sock)?;
+    let svc = CountingHwService {
+        wipe_calls: Arc::clone(&wipe_calls),
+        flash_calls: Arc::clone(&flash_calls),
+    };
+    let hw_handle = thread::spawn(move || {
+        // 1. tools/call wipe (describe)
+        // 2. tools/call espflash (describe)
+        // 3. ApproveConfirm wipe (describe + call_tool)
+        // 4. ApproveConfirm espflash (describe + call_tool)
+        // 5. read-only tools/list (describe)
+        for _ in 0..5 {
+            if let Ok((stream, peer)) = hw_listener.accept_verified() {
+                let _ = serve_rpc_connection(stream, &peer, &svc);
+            }
+        }
+    });
+
+    // 1. Policy with hardware.mode = "allow" + allow_factory_wipe = false + allow_firmware_flash = false
+    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    write_atomic_secure(
+        &policy_path,
+        br#"
+schema_version = 1
+default_action = "off"
+
+[services.hardware]
+mode = "allow"
+allow_factory_wipe = false
+allow_firmware_flash = false
+"#,
+    )?;
+
+    let gw = McpGateway::new(McpOptions {
+        config_dir: env.config_dir.clone(),
+        runtime_dir: env.runtime_dir.clone(),
+        services_filter: vec!["hardware".into()],
+        profile: None,
+        watch_kqueue: false,
+    });
+
+    // Agent calls factory_wipe and espflash via MCP: BOTH must stage high-risk cards and NEVER execute!
+    let responses = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "owo_hardware_system_factory_wipe", "arguments": {"confirm": "FACTORY_WIPE"}}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "owo_hardware_espflash", "arguments": {"confirm": "ESPFLASH"}}}),
+        ],
+    )?;
+    assert_eq!(wipe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(flash_calls.load(Ordering::SeqCst), 0);
+
+    let wipe_staged: Value = serde_json::from_str(
+        responses[0]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing wipe staged")?,
+    )?;
+    let flash_staged: Value = serde_json::from_str(
+        responses[1]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing flash staged")?,
+    )?;
+    assert_eq!(wipe_staged["status"], json!("prompt_user_required"));
+    assert_eq!(wipe_staged["card"]["high_risk"], json!(true));
+    assert_eq!(wipe_staged["card"]["danger"], json!(true));
+    assert_eq!(flash_staged["status"], json!("prompt_user_required"));
+    assert_eq!(flash_staged["card"]["high_risk"], json!(true));
+    assert_eq!(flash_staged["card"]["danger"], json!(true));
+
+    let wipe_id = wipe_staged["approval_id"]
+        .as_str()
+        .ok_or("missing wipe approval_id")?;
+    let flash_id = flash_staged["approval_id"]
+        .as_str()
+        .ok_or("missing flash approval_id")?;
+
+    // 2. Touch ID presence check gates human approval of high-risk hardware cards!
+    let allow_touch_id = Arc::new(AtomicBool::new(false));
+    let mut ui_state = UiAppState::new(env.config_dir.clone(), env.runtime_dir.clone(), Vec::new());
+    ui_state.approvals = ui_state
+        .approvals
+        .with_touch_id(true)
+        .with_presence_verifier(Arc::new(TogglePresence {
+            allow: Arc::clone(&allow_touch_id),
+        }));
+
+    let denied_touch = ui_state.dispatch_api(
+        ApiEndpoint::ApproveConfirm,
+        &serde_json::to_vec(&json!({"id": wipe_id, "decision": "approve"}))?,
+    );
+    assert_eq!(denied_touch.status, 403, "{}", denied_touch.body);
+    assert_eq!(wipe_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Once Touch ID succeeds, human approval forwards execution to the hardware broker!
+    allow_touch_id.store(true, Ordering::SeqCst);
+    let approved_wipe = ui_state.dispatch_api(
+        ApiEndpoint::ApproveConfirm,
+        &serde_json::to_vec(&json!({"id": wipe_id, "decision": "approve"}))?,
+    );
+    assert_eq!(approved_wipe.status, 200, "{}", approved_wipe.body);
+    assert_eq!(wipe_calls.load(Ordering::SeqCst), 1);
+
+    let approved_flash = ui_state.dispatch_api(
+        ApiEndpoint::ApproveConfirm,
+        &serde_json::to_vec(&json!({"id": flash_id, "decision": "approve"}))?,
+    );
+    assert_eq!(approved_flash.status, 200, "{}", approved_flash.body);
+    assert_eq!(flash_calls.load(Ordering::SeqCst), 1);
+
+    // 4. Under read-only mode, destructive hardware actions are stripped completely.
+    write_atomic_secure(
+        &policy_path,
+        b"schema_version = 1\ndefault_action = \"off\"\n[services.hardware]\nmode = \"read-only\"\n",
+    )?;
+    let ro_resp = run_mcp_session(
+        &gw,
+        &[json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})],
+    )?;
+    let ro_tools: Vec<&str> = ro_resp[0]["result"]["tools"]
+        .as_array()
+        .ok_or("expected tools array")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(!ro_tools.contains(&"owo_hardware_system_factory_wipe"));
+    assert!(!ro_tools.contains(&"owo_hardware_espflash"));
+
+    // 5. allow_factory_wipe = true or allow_firmware_flash = true fails closed (zero tools!).
+    for bad_flag in ["allow_factory_wipe = true", "allow_firmware_flash = true"] {
+        let bad_policy = format!(
+            "schema_version = 1\ndefault_action = \"off\"\n[services.hardware]\nmode = \"allow\"\n{bad_flag}\n"
+        );
+        write_atomic_secure(&policy_path, bad_policy.as_bytes())?;
+        let bad_resp = run_mcp_session(
+            &gw,
+            &[json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})],
+        )?;
+        let bad_tools = bad_resp[0]["result"]["tools"]
+            .as_array()
+            .ok_or("expected tools array")?;
+        assert!(
+            bad_tools.is_empty(),
+            "expected fail-closed empty tool set when {bad_flag}, got {bad_tools:?}"
+        );
+    }
+
+    let _ = hw_handle.join();
     Ok(())
 }
