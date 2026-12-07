@@ -39,8 +39,8 @@ owo-config = { version = "0.1.0", path = "crates/owo-config" }
 owo-ipc = { version = "0.1.0", path = "crates/owo-ipc" }
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "s"
+lto = true
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
