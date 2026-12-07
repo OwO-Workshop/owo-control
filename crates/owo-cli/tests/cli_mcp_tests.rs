@@ -1401,3 +1401,156 @@ enabled = false
 
     Ok(())
 }
+
+#[test]
+fn mcp_mux_apps_approval_card_shows_replaced_command_and_rejects_inline_interpreters()
+-> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("mxd")?;
+    let mux_path = ConfigFile::Mux.path_in(&env.config_dir);
+    write_atomic_secure(
+        &mux_path,
+        br#"schema_version = 1
+
+[mux.apps.viewer]
+title = "Old Viewer"
+command = "/usr/local/bin/old-viewer"
+args = ["--old-flag"]
+bundle_id = "com.example.oldviewer"
+dock = true
+"#,
+    )?;
+    write_atomic_secure(
+        &ConfigFile::McpPolicy.path_in(&env.config_dir),
+        b"schema_version = 1\ndefault_action = \"off\"\n\n[services.control]\nmode = \"allow\"\n\n[audit]\nenabled = false\n",
+    )?;
+
+    let gw = McpGateway::new(McpOptions {
+        config_dir: env.config_dir.clone(),
+        runtime_dir: env.runtime_dir.clone(),
+        services_filter: Vec::new(),
+        profile: None,
+        watch_kqueue: false,
+    });
+
+    let replies = run_mcp_session(
+        &gw,
+        &[
+            // 1. Overwriting existing preset `viewer` must include the replaced command/args in diff_lines and scope.
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "owo_control_set_mux_app",
+                "arguments": {
+                    "id": "viewer",
+                    "title": "New Viewer",
+                    "command": "/usr/local/bin/new-viewer",
+                    "args": ["--new-flag"],
+                    "dock": false
+                }
+            }}),
+            // 2. Creating a brand-new preset `brandnew` must NOT include `- ` lines.
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "owo_control_set_mux_app",
+                "arguments": {
+                    "id": "brandnew",
+                    "title": "Brand New",
+                    "command": "/usr/local/bin/brandnew"
+                }
+            }}),
+            // 3. Removing existing preset `viewer` must show the command being removed.
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "owo_control_remove_mux_app",
+                "arguments": { "id": "viewer" }
+            }}),
+            // 4. python3 -c and osascript -e are rejected at stage().
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "owo_control_set_mux_app",
+                "arguments": {
+                    "id": "pybad",
+                    "title": "Py Bad",
+                    "command": "/usr/bin/python3",
+                    "args": ["-c", "import os; os.system('id')"]
+                }
+            }}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+                "name": "owo_control_set_mux_app",
+                "arguments": {
+                    "id": "osabad",
+                    "title": "Osa Bad",
+                    "command": "/usr/bin/osascript",
+                    "args": ["-e", "do shell script \"id\""]
+                }
+            }}),
+        ],
+    )?;
+
+    assert_eq!(replies[0]["result"]["isError"], json!(false));
+    let replace_json: Value = serde_json::from_str(
+        replies[0]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing replace text")?,
+    )?;
+    let replace_diff: Vec<&str> = replace_json["card"]["diff_lines"]
+        .as_array()
+        .ok_or("missing replace diff_lines")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        replace_diff.contains(&"- command = \"/usr/local/bin/old-viewer\""),
+        "expected replaced command in diff_lines: {replace_diff:?}"
+    );
+    assert!(
+        replace_diff.contains(&"- args = [\"--old-flag\"]"),
+        "expected replaced args in diff_lines: {replace_diff:?}"
+    );
+    assert!(
+        replace_diff.contains(&"+ command = \"/usr/local/bin/new-viewer\""),
+        "expected new command in diff_lines: {replace_diff:?}"
+    );
+    let replace_scope = replace_json["card"]["scope"]
+        .as_str()
+        .ok_or("missing replace scope")?;
+    assert!(
+        replace_scope.contains("/usr/local/bin/old-viewer")
+            && replace_scope.contains("/usr/local/bin/new-viewer"),
+        "expected scope to mention old and new command: {replace_scope}"
+    );
+
+    assert_eq!(replies[1]["result"]["isError"], json!(false));
+    let new_json: Value = serde_json::from_str(
+        replies[1]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing new text")?,
+    )?;
+    let new_diff: Vec<&str> = new_json["card"]["diff_lines"]
+        .as_array()
+        .ok_or("missing new diff_lines")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !new_diff.iter().any(|l| l.starts_with("- ")),
+        "brand-new preset should not have '-' diff lines: {new_diff:?}"
+    );
+
+    assert_eq!(replies[2]["result"]["isError"], json!(false));
+    let rm_json: Value = serde_json::from_str(
+        replies[2]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing rm text")?,
+    )?;
+    let rm_diff: Vec<&str> = rm_json["card"]["diff_lines"]
+        .as_array()
+        .ok_or("missing rm diff_lines")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        rm_diff.contains(&"- command = \"/usr/local/bin/old-viewer\""),
+        "expected removed command in diff_lines: {rm_diff:?}"
+    );
+
+    assert_eq!(replies[3]["result"]["isError"], json!(true));
+    assert_eq!(replies[4]["result"]["isError"], json!(true));
+
+    Ok(())
+}

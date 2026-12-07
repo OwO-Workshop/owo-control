@@ -959,3 +959,89 @@ fn mux_toml_64kib_cap_enforced_on_all_write_paths() -> Result<(), Box<dyn Error>
     set_config_key(&tmp.path, ConfigFile::Owo, "theme.preset", "midnight")?;
     Ok(())
 }
+
+#[test]
+fn mux_apps_rejects_python_and_osascript_inline_exec_but_allows_scripts() {
+    // Direct, flag-clustered, attached, and env-wrapped inline code execution must be rejected.
+    for (cmd, args) in [
+        ("/usr/bin/python3", vec!["-c", "import os; os.system('id')"]),
+        ("/opt/homebrew/bin/python", vec!["-c", "print(1)"]),
+        ("/opt/homebrew/bin/python3.12", vec!["-uc", "print(1)"]),
+        ("/opt/homebrew/bin/python3.13t", vec!["-cprint(1)"]),
+        ("/usr/bin/python2.7", vec!["-Bc", "print 1"]),
+        ("/usr/bin/pythonw3", vec!["-c", "print(1)"]),
+        ("/usr/bin/env", vec!["-Spython3 -c id"]),
+        (
+            "/usr/bin/osascript",
+            vec!["-e", "do shell script \"whoami\""],
+        ),
+        (
+            "/usr/bin/osascript",
+            vec!["-l", "JavaScript", "-e", "ObjC.import('stdlib')"],
+        ),
+        ("/usr/bin/osascript", vec!["-se", "beep"]),
+        ("/usr/bin/osascript", vec!["-ebeep"]),
+        ("/usr/bin/env", vec!["python3", "-c", "print(1)"]),
+        (
+            "/usr/bin/env",
+            vec!["-i", "FOO=1", "python3.12", "-uc", "print(1)"],
+        ),
+        (
+            "/usr/bin/env",
+            vec!["osascript", "-e", "do shell script \"id\""],
+        ),
+        ("/usr/bin/env", vec!["/usr/bin/osascript", "-se", "beep"]),
+    ] {
+        let preset = MuxAppPreset {
+            title: "Inline Script Attempt".into(),
+            command: cmd.into(),
+            args: args.into_iter().map(String::from).collect(),
+            bundle_id: None,
+            app_name: None,
+            folder: None,
+            dock: true,
+        };
+        assert!(
+            validate_mux_app_preset("inline-bad", &preset).is_err(),
+            "expected inline interpreter rejection for {cmd} {:?}",
+            preset.args
+        );
+    }
+
+    // Legitimate script-file and module invocations must remain accepted.
+    for (cmd, args) in [
+        ("/usr/bin/python3", vec!["/usr/local/share/app/main.py"]),
+        (
+            "/opt/homebrew/bin/python3.12",
+            vec!["-u", "/usr/local/share/app/main.py", "--config", "app.toml"],
+        ),
+        ("/opt/homebrew/bin/python3", vec!["-m", "my_gui_app"]),
+        (
+            "/usr/bin/osascript",
+            vec!["/usr/local/share/app/launch.scpt"],
+        ),
+        (
+            "/usr/bin/osascript",
+            vec!["-s", "e", "/usr/local/share/app/launch.scpt"],
+        ),
+        (
+            "/usr/bin/env",
+            vec!["python3", "/usr/local/share/app/main.py"],
+        ),
+    ] {
+        let preset = MuxAppPreset {
+            title: "Legitimate Script".into(),
+            command: cmd.into(),
+            args: args.into_iter().map(String::from).collect(),
+            bundle_id: None,
+            app_name: None,
+            folder: None,
+            dock: true,
+        };
+        assert!(
+            validate_mux_app_preset("script-ok", &preset).is_ok(),
+            "expected script invocation acceptance for {cmd} {:?}",
+            preset.args
+        );
+    }
+}

@@ -2133,3 +2133,97 @@ fn svc_proxy_timeout_and_oversize_response_return_bounded_errors() -> Result<(),
 
     Ok(())
 }
+
+#[test]
+fn mux_apps_approval_stage_via_ui_api_shows_replaced_and_removed_command()
+-> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("mr")?;
+    write_atomic_secure(
+        &ConfigFile::Mux.path_in(&env.config_dir),
+        br#"schema_version = 1
+
+[mux.apps.editor]
+title = "Old Editor"
+command = "/Applications/OldEditor.app"
+args = ["--safe"]
+dock = true
+"#,
+    )?;
+
+    let state = env.ui_state();
+    let stage_body = serde_json::to_vec(&json!({
+        "kind": "set_mux_app",
+        "id": "editor",
+        "preset": {
+            "title": "New Editor",
+            "command": "/Applications/NewEditor.app",
+            "args": ["--fast"],
+            "dock": true
+        }
+    }))?;
+    let reply = state.dispatch_api(ApiEndpoint::ApproveStage, &stage_body);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let diff_lines: Vec<&str> = reply.body["approval"]["diff_lines"]
+        .as_array()
+        .ok_or("missing approval diff_lines")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        diff_lines.contains(&"- command = \"/Applications/OldEditor.app\""),
+        "expected replaced command in UI stage diff_lines: {diff_lines:?}"
+    );
+    assert!(
+        diff_lines.contains(&"+ command = \"/Applications/NewEditor.app\""),
+        "expected new command in UI stage diff_lines: {diff_lines:?}"
+    );
+
+    let rm_body = serde_json::to_vec(&json!({
+        "kind": "remove_mux_app",
+        "id": "editor"
+    }))?;
+    let rm_reply = state.dispatch_api(ApiEndpoint::ApproveStage, &rm_body);
+    assert_eq!(rm_reply.status, 200, "{}", rm_reply.body);
+    let rm_diff: Vec<&str> = rm_reply.body["approval"]["diff_lines"]
+        .as_array()
+        .ok_or("missing remove diff_lines")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        rm_diff.contains(&"- command = \"/Applications/OldEditor.app\""),
+        "expected removed command in UI stage diff_lines: {rm_diff:?}"
+    );
+
+    // Bidi override characters in preset fields must be escaped in diff_lines and scope.
+    let bidi_body = serde_json::to_vec(&json!({
+        "kind": "set_mux_app",
+        "id": "editor",
+        "preset": {
+            "title": "Safe\u{202E}Title",
+            "command": "/Applications/NewEditor.app",
+            "args": ["--arg\u{202E}spoof"],
+            "dock": true
+        }
+    }))?;
+    let bidi_reply = state.dispatch_api(ApiEndpoint::ApproveStage, &bidi_body);
+    assert_eq!(bidi_reply.status, 200, "{}", bidi_reply.body);
+    let bidi_text = serde_json::to_string(&bidi_reply.body["approval"]["diff_lines"])?;
+    assert!(
+        !bidi_text.contains('\u{202E}'),
+        "raw RLO leaked into diff_lines: {bidi_text}"
+    );
+    assert!(
+        bidi_text.to_ascii_lowercase().contains("\\u{202e}"),
+        "expected escaped RLO in diff_lines: {bidi_text}"
+    );
+    let bidi_scope = bidi_reply.body["approval"]["scope"]
+        .as_str()
+        .ok_or("missing bidi scope")?;
+    assert!(
+        !bidi_scope.contains('\u{202E}'),
+        "raw RLO leaked into scope: {bidi_scope}"
+    );
+
+    Ok(())
+}

@@ -462,7 +462,8 @@ impl McpGateway {
         effective: &EffectiveConfig,
         args: &Value,
     ) -> Result<ToolCallResult, String> {
-        let approvals = ApprovalStore::new(self.opts.runtime_dir.join("approvals"));
+        let approvals = ApprovalStore::new(self.opts.runtime_dir.join("approvals"))
+            .with_config_dir(self.opts.config_dir.clone());
         match action {
             "list_services" => {
                 let sockets =
