@@ -776,11 +776,6 @@ const APP_JS: &str = r#"
     return card;
   }
 
-  function renderMuxSurface(container) {
-    container.appendChild(renderMuxAppsCard());
-    renderProductSurface(container, 'mux');
-  }
-
   function renderProductSurface(container, productId) {
     const status = state.status || {};
     const discovery = status.discovery || {};
@@ -825,6 +820,7 @@ const APP_JS: &str = r#"
     { id: 'workspace', label: 'Workspace' },
     { id: 'alerts', label: 'Alerts' },
     { id: 'hosts', label: 'Hosts' },
+    { id: 'apps', label: 'Apps' },
   ];
 
   const MUX_READS = {
@@ -1314,6 +1310,7 @@ const APP_JS: &str = r#"
         : 'get_settings failed, so no settings can be shown or edited.'));
       body.appendChild(el('code', '', err ? err.message : 'no reply'));
       container.appendChild(card);
+      container.appendChild(renderMuxAppsCard());
       renderProductSurface(container, 'mux');
       return;
     }
@@ -1339,6 +1336,9 @@ const APP_JS: &str = r#"
         break;
       case 'hosts':
         renderMuxHosts(container);
+        break;
+      case 'apps':
+        container.appendChild(renderMuxAppsCard());
         break;
       default:
         renderMuxAppearance(container, s);
