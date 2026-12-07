@@ -16,10 +16,10 @@ pub use sha256::{
 };
 pub use staging::{StagingDir, default_stage_root};
 pub use verify::{
-    EntitlementPolicy, GITHUB_ACTIONS_OIDC_ISSUER, OWO_WORKSHOP_ORG, SlsaIdentityPolicy,
-    VerificationOptions, VerificationReport, inspect_tar_archive_safety,
-    inspect_zip_archive_safety, lint_entitlements_plist, lookup_sha256sum_in_file,
-    parse_codesign_team_id, parse_sha256sums, verify_artifact, verify_codesign,
-    verify_entitlements, verify_sha256, verify_slsa_bundle, verify_slsa_bundle_str,
-    verify_slsa_bundle_str_with_identity, verify_slsa_bundle_with_identity, verify_stapler,
+    EntitlementPolicy, GITHUB_ACTIONS_OIDC_ISSUER, VerificationOptions, VerificationReport,
+    inspect_tar_archive_safety, inspect_zip_archive_safety, lint_entitlements_plist,
+    lookup_sha256sum_in_file, parse_codesign_team_id, parse_sha256sums, verify_artifact,
+    verify_codesign, verify_entitlements, verify_sha256, verify_slsa_bundle,
+    verify_slsa_bundle_str, verify_slsa_bundle_str_with_repo, verify_slsa_bundle_with_repo,
+    verify_stapler,
 };

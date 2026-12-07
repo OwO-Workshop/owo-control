@@ -166,6 +166,10 @@ fn run() -> Result<(), String> {
         }
     };
 
+    if slsa_repo.is_some() && slsa_bundle.is_none() {
+        return Err("--slsa-repo requires --slsa-bundle <path>".into());
+    }
+
     let report = run_fetch(&FetchRequest {
         source,
         digest,

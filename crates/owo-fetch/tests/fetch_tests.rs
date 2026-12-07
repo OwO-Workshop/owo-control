@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_fetch::{
     DigestSpec, EntitlementPolicy, FetchError, FetchRequest, FetchSource,
-    GITHUB_ACTIONS_OIDC_ISSUER, SlsaIdentityPolicy, ValidatedUrl, lint_entitlements_plist,
-    parse_codesign_team_id, parse_sha256sums, run_fetch, sha256_hex, verify_codesign,
-    verify_entitlements, verify_slsa_bundle_str, verify_slsa_bundle_str_with_identity,
+    GITHUB_ACTIONS_OIDC_ISSUER, ValidatedUrl, lint_entitlements_plist, parse_codesign_team_id,
+    parse_sha256sums, run_fetch, sha256_hex, verify_codesign, verify_entitlements,
+    verify_slsa_bundle_str, verify_slsa_bundle_str_with_repo,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -887,9 +887,8 @@ fn slsa_sigstore_bundle_pins_fulcio_oidc_issuer_and_repo_identity()
         Some("https://github.com/OwO-Workshop/owo-control"),
         false,
     )?;
-    let control_policy = SlsaIdentityPolicy::owo_workshop("owo-control")?;
     assert!(
-        verify_slsa_bundle_str_with_identity(&valid_v2, &expected_sha, &control_policy).is_ok()
+        verify_slsa_bundle_str_with_repo(&valid_v2, &expected_sha, Some("owo-control")).is_ok()
     );
 
     // 2. Valid Fulcio v1 issuer OID (1.3.6.1.4.1.57264.1.1) also passes.
@@ -906,7 +905,25 @@ fn slsa_sigstore_bundle_pins_fulcio_oidc_issuer_and_repo_identity()
         true,
     )?;
     assert!(
-        verify_slsa_bundle_str_with_identity(&valid_v1, &expected_sha, &control_policy).is_ok()
+        verify_slsa_bundle_str_with_repo(&valid_v1, &expected_sha, Some("owo-control")).is_ok()
+    );
+
+    // 2b. Reusable OwO-Workshop/.github workflow SAN with sourceRepositoryURI proving owo-control passes.
+    let valid_reusable = build_sigstore_bundle_with_cert_ext(
+        &root,
+        "owo-0.1.0-aarch64-apple-darwin.tar.gz",
+        &expected_sha,
+        "https://slsa.dev/provenance/v1",
+        Some(
+            "https://github.com/OwO-Workshop/.github/.github/workflows/attest-and-verify-release.yml@refs/heads/main",
+        ),
+        Some(GITHUB_ACTIONS_OIDC_ISSUER),
+        Some("https://github.com/OwO-Workshop/owo-control"),
+        false,
+    )?;
+    assert!(
+        verify_slsa_bundle_str_with_repo(&valid_reusable, &expected_sha, Some("owo-control"))
+            .is_ok()
     );
 
     // 3. Wrong OIDC issuer fails closed.
@@ -923,7 +940,7 @@ fn slsa_sigstore_bundle_pins_fulcio_oidc_issuer_and_repo_identity()
         false,
     )?;
     assert!(matches!(
-        verify_slsa_bundle_str_with_identity(&wrong_issuer, &expected_sha, &control_policy),
+        verify_slsa_bundle_str_with_repo(&wrong_issuer, &expected_sha, Some("owo-control")),
         Err(FetchError::SlsaVerificationFailed(_))
     ));
 
@@ -977,7 +994,7 @@ fn slsa_sigstore_bundle_pins_fulcio_oidc_issuer_and_repo_identity()
         false,
     )?;
     assert!(matches!(
-        verify_slsa_bundle_str_with_identity(&other_owo_repo, &expected_sha, &control_policy),
+        verify_slsa_bundle_str_with_repo(&other_owo_repo, &expected_sha, Some("owo-control")),
         Err(FetchError::SlsaVerificationFailed(_))
     ));
 
@@ -995,13 +1012,31 @@ fn slsa_sigstore_bundle_pins_fulcio_oidc_issuer_and_repo_identity()
         false,
     )?;
     assert!(matches!(
-        verify_slsa_bundle_str_with_identity(&conflicting_repo_ext, &expected_sha, &control_policy),
+        verify_slsa_bundle_str_with_repo(&conflicting_repo_ext, &expected_sha, Some("owo-control")),
+        Err(FetchError::SlsaVerificationFailed(_))
+    ));
+
+    // 7b. Specifying slsa_repo without slsa_bundle fails closed.
+    let artifact = root.join("owo-0.1.0-aarch64-apple-darwin.bin");
+    fs::write(&artifact, payload)?;
+    let repo_without_bundle = run_fetch(&FetchRequest {
+        source: FetchSource::FromFile(artifact.clone()),
+        digest: DigestSpec::Hex(expected_sha.clone()),
+        output_path: None,
+        stage_root: Some(root.join("stage-no-bundle")),
+        verify_codesign: false,
+        expected_team_id: None,
+        verify_stapler: false,
+        slsa_bundle: None,
+        slsa_repo: Some("owo-control".into()),
+        entitlement_policy: None,
+    });
+    assert!(matches!(
+        repo_without_bundle,
         Err(FetchError::SlsaVerificationFailed(_))
     ));
 
     // 8. End-to-end air-gap run_fetch rejects wrong repo identity and tampered artifact.
-    let artifact = root.join("owo-0.1.0-aarch64-apple-darwin.bin");
-    fs::write(&artifact, payload)?;
     let other_bundle = root.join("other-repo.sigstore.json");
     fs::write(&other_bundle, &other_owo_repo)?;
     let wrong_repo_err = run_fetch(&FetchRequest {

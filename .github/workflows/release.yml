@@ -118,9 +118,13 @@ jobs:
           SIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
         run: |
           set -euo pipefail
-          if [ -z "$CERT_P12_B64" ] || [ -z "$CERT_PASS" ] || [ -z "$SIGN_IDENTITY" ]; then
+          if [ -z "$CERT_P12_B64" ] && [ -z "$CERT_PASS" ] && [ -z "$SIGN_IDENTITY" ]; then
             echo "Developer ID signing secrets not configured; keeping ad-hoc signatures for pre-1.0 build."
             exit 0
+          fi
+          if [ -z "$CERT_P12_B64" ] || [ -z "$CERT_PASS" ] || [ -z "$SIGN_IDENTITY" ]; then
+            echo "ERROR: Partial Developer ID signing secrets configured; all three (APPLE_DEVELOPER_ID_CERT_P12, APPLE_DEVELOPER_ID_CERT_PASSWORD, APPLE_DEVELOPER_ID_IDENTITY) are required." >&2
+            exit 1
           fi
 
           KEYCHAIN_PATH="${RUNNER_TEMP}/owo-release.keychain-db"
@@ -251,7 +255,8 @@ jobs:
           chmod 0700 "$STAGE_DIR"
 
           tar -C "$EXTRACT_DIR" -xzf "${VERIFY_DIR}/${ARTIFACT}"
-          OWO_FETCH="${EXTRACT_DIR}/owo-${VERSION}-aarch64-apple-darwin/owo-fetch"
+          BIN_DIR="${EXTRACT_DIR}/owo-${VERSION}-aarch64-apple-darwin"
+          OWO_FETCH="${BIN_DIR}/owo-fetch"
           "$OWO_FETCH" --version
           "$OWO_FETCH" \
             --from-file "${VERIFY_DIR}/${ARTIFACT}" \
@@ -260,6 +265,14 @@ jobs:
             --slsa-repo "${GITHUB_REPOSITORY}" \
             --stage-dir "$STAGE_DIR" \
             --json
+          for bin_name in owo owo-hw-broker; do
+            BIN_SHA="$(shasum -a 256 "${BIN_DIR}/${bin_name}" | awk '{print $1}')"
+            "$OWO_FETCH" \
+              --from-file "${BIN_DIR}/${bin_name}" \
+              --sha256 "$BIN_SHA" \
+              --entitlements-policy zone-b1 \
+              --stage-dir "$STAGE_DIR"
+          done
 
   dispatch-homebrew-tap:
     name: Dispatch Verified Homebrew Tap Bump

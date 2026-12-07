@@ -74,6 +74,7 @@ pub fn run_fetch(req: &FetchRequest) -> Result<FetchReport, FetchError> {
         slsa_bundle: req.slsa_bundle.clone(),
         slsa_repo: req.slsa_repo.clone(),
         entitlement_policy: req.entitlement_policy,
+        stage_root: Some(stage_root.clone()),
     };
 
     match &req.source {
