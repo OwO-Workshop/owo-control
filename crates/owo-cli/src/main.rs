@@ -4,10 +4,13 @@ use std::process::ExitCode;
 use owo_cli::config_cmd::run_config_command;
 use owo_cli::discovery::default_app_search_dirs;
 use owo_cli::doctor::run_doctor_command;
-use owo_cli::install::{run_install_command, run_uninstall_command};
+use owo_cli::install::{InstallPaths, RealSystemOps, run_install_command, run_uninstall_command};
 use owo_cli::mcp::{McpGateway, McpOptions};
 use owo_cli::mcp_doctor::{render_doctor_text, run_doctor};
 use owo_cli::mcp_print::render_mcp_print;
+use owo_cli::setup::{
+    parse_setup_options, render_setup_text, run_setup, run_update_command, setup_usage,
+};
 use owo_cli::status::{build_status_report, render_status_text};
 use owo_cli::ui_http::run_ui_command;
 use owo_config::{default_app_support_dir, default_config_dir};
@@ -27,13 +30,15 @@ fn usage() -> &'static str {
 Usage:\n\
   owo status [--json]\n\
   owo config <get|set|profile|validate|export-env> [args...]\n\
-  owo ui [config|mux|speak|hardware|macros|maker|harness|install|approve|print][/<path>] [--detach] [--json] [--browser] [--no-open] [--idle-timeout-secs <n>]\n\
+  owo ui [config|mux|speak|hardware|macros|maker|harness|install|setup|approve|print][/<path>] [--detach] [--json] [--browser] [--no-open] [--idle-timeout-secs <n>]\n\
   owo ui serve-socket [--socket <path>] [--idle-timeout-secs <n>]\n\
   owo mcp [--service <svc>...] [--profile <dev|maker|hardware|name>]\n\
   owo mcp print [--agent <claude|codex|agy|opencode|goose|cursor|all>] [--service <svc>...] [--profile <dev|maker|hardware|name>]\n\
   owo mcp doctor [--json]\n\
+  owo setup [--suite <dev|maker|hardware>] [--install <comp>] [--update <comp>] [--remove <comp> [--purge-data]] [--ui] [--dry-run] [--yes|-y] [--json]\n\
+  owo update [<component> | --all] [--check] [--dry-run] [--from-file <bundle>.owo-pkg | --url <https-url>] [--sha256 <hex> | --sha256sums <file>] [--json]\n\
   owo install <component> (--from-file <bundle>.owo-pkg | --url <https-url>) (--sha256 <hex> | --sha256sums <file>) [options...]\n\
-  owo uninstall <component> [--purge-data] [--dry-run] [--yes|-y] [--json]\n\
+  owo uninstall (<component> | --all) [--purge-data] [--dry-run] [--yes|-y] [--json]\n\
   owo doctor [--json]\n\
   owo --version | --help\n"
 }
@@ -81,6 +86,47 @@ fn run() -> Result<(), String> {
             run_ui_command(&config_dir, &runtime_dir, &default_app_search_dirs(), rest)
         }
         "mcp" => run_mcp_subcommand(rest),
+        "setup" => {
+            let Some(opts) = parse_setup_options(rest)? else {
+                print!("{}", setup_usage());
+                return Ok(());
+            };
+            let config_dir = default_config_dir().map_err(|e| e.to_string())?;
+            let runtime_dir = default_app_support_dir().map_err(|e| e.to_string())?;
+            let app_dirs = default_app_search_dirs();
+            if opts.open_ui {
+                return run_ui_command(
+                    &config_dir,
+                    &runtime_dir,
+                    &app_dirs,
+                    &["setup".to_string()],
+                );
+            }
+            let paths = InstallPaths::from_defaults(config_dir.clone(), runtime_dir.clone())?;
+            let report = run_setup(
+                &opts,
+                &config_dir,
+                &runtime_dir,
+                &app_dirs,
+                &paths,
+                &RealSystemOps,
+            )?;
+            if opts.as_json {
+                let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                print!("{}", render_setup_text(&report, opts.print_agent_snippets));
+            }
+            Ok(())
+        }
+        "update" => {
+            let config_dir = default_config_dir().map_err(|e| e.to_string())?;
+            let runtime_dir = default_app_support_dir().map_err(|e| e.to_string())?;
+            let out =
+                run_update_command(&config_dir, &runtime_dir, &default_app_search_dirs(), rest)?;
+            print!("{out}");
+            Ok(())
+        }
         "install" => {
             let config_dir = default_config_dir().map_err(|e| e.to_string())?;
             let runtime_dir = default_app_support_dir().map_err(|e| e.to_string())?;

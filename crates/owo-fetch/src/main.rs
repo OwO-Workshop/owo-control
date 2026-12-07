@@ -2,7 +2,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use owo_fetch::{
-    DigestSpec, EntitlementPolicy, FetchRequest, FetchSource, ValidatedUrl, run_fetch,
+    DigestSpec, EntitlementPolicy, FetchRequest, FetchSource, ValidatedUrl, check_latest_release,
+    run_fetch,
 };
 
 fn main() -> ExitCode {
@@ -20,6 +21,7 @@ fn usage() -> &'static str {
 Usage:\n\
   owo-fetch --from-file <path> (--sha256 <hex> | --sha256sums <file>) [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--team-id <id>] [--verify-stapler] [--slsa-bundle <path>] [--slsa-repo <repo>] [--entitlements-policy <zone-b1|zone-b2>] [--json]\n\
   owo-fetch --url <https-url>  (--sha256 <hex> | --sha256sums <file>) [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--team-id <id>] [--verify-stapler] [--slsa-bundle <path>] [--slsa-repo <repo>] [--entitlements-policy <zone-b1|zone-b2>] [--json]\n\
+  owo-fetch check-release <component> [--json]\n\
   owo-fetch verify-url <https-url>\n\
   owo-fetch --version | --help\n"
 }
@@ -46,6 +48,25 @@ fn run() -> Result<(), String> {
                 .ok_or_else(|| "usage: owo-fetch verify-url <https-url>".to_string())?;
             let validated = ValidatedUrl::parse(raw).map_err(|e| e.to_string())?;
             println!("OK: {} (host={})", validated.as_str(), validated.host());
+            return Ok(());
+        }
+        "check-release" => {
+            let repo = args
+                .get(1)
+                .ok_or_else(|| "usage: owo-fetch check-release <component> [--json]".to_string())?;
+            let as_json = args[2..].iter().any(|a| a == "--json");
+            let report = check_latest_release(repo).map_err(|e| e.to_string())?;
+            if as_json {
+                let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!(
+                    "{}: latest={} ({})",
+                    report.repo,
+                    report.latest_tag.as_deref().unwrap_or("none"),
+                    report.release_url
+                );
+            }
             return Ok(());
         }
         _ => {}

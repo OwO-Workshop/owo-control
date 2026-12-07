@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::discovery::{SOCKET_PROBE_TIMEOUT, collect_service_sockets, default_app_search_dirs};
+use crate::install::{InstallPaths, RealSystemOps};
+use crate::setup::{UpdateOptions, build_setup_status, lookup_persona_suite, run_update};
 use crate::status::build_status_report;
 use crate::ui_approvals::{
     ALLOWED_COMPONENTS, ALLOWED_POLICY_MODES, ALLOWED_POLICY_SERVICES, ApprovalCard, ApprovalKind,
@@ -630,6 +632,107 @@ impl McpGateway {
                 })?;
                 staged_approval_reply(&card)
             }
+            "setup_status" => {
+                let suite = match args.get("suite").and_then(Value::as_str) {
+                    Some(raw) => {
+                        let found = lookup_persona_suite(raw).ok_or_else(|| {
+                            format!(
+                                "unknown Persona Suite '{raw}' (expected one of: dev, maker, hardware)"
+                            )
+                        })?;
+                        Some(found.id)
+                    }
+                    None => None,
+                };
+                let paths = InstallPaths::from_defaults(
+                    self.opts.config_dir.clone(),
+                    self.opts.runtime_dir.clone(),
+                )?;
+                let report = build_setup_status(
+                    &self.opts.config_dir,
+                    &self.opts.runtime_dir,
+                    &default_app_search_dirs(),
+                    &paths,
+                    suite,
+                );
+                let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            "check_updates" => {
+                let component = args
+                    .get("component")
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                let online = args.get("online").and_then(Value::as_bool).unwrap_or(false);
+                let paths = InstallPaths::from_defaults(
+                    self.opts.config_dir.clone(),
+                    self.opts.runtime_dir.clone(),
+                )?;
+                let opts = UpdateOptions {
+                    component,
+                    all: args.get("component").is_none(),
+                    check_only: true,
+                    dry_run: !online,
+                    ..UpdateOptions::default()
+                };
+                let report = run_update(
+                    &opts,
+                    &self.opts.config_dir,
+                    &self.opts.runtime_dir,
+                    &default_app_search_dirs(),
+                    &paths,
+                    &RealSystemOps,
+                )?;
+                let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            "apply_update" => {
+                let component = args
+                    .get("component")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string argument 'component'".to_string())?;
+                let version = args
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                let from_file = args
+                    .get("from_file")
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                let url = args.get("url").and_then(Value::as_str).map(String::from);
+                let sha256 = args.get("sha256").and_then(Value::as_str).map(String::from);
+                // NEVER silently apply updates via MCP: always stage Concept C Micro-Approval Card!
+                let card = approvals.stage(ApprovalKind::ApplyUpdate {
+                    component: component.to_string(),
+                    version,
+                    from_file,
+                    url,
+                    sha256,
+                })?;
+                staged_approval_reply(&card)
+            }
+            "uninstall_component" => {
+                let component = args
+                    .get("component")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string argument 'component'".to_string())?;
+                let purge_data = args
+                    .get("purge_data")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                // NEVER silently uninstall via MCP: always stage Concept C Micro-Approval Card!
+                let card = approvals.stage(ApprovalKind::UninstallComponent {
+                    component: component.to_string(),
+                    purge_data,
+                })?;
+                staged_approval_reply(&card)
+            }
             "update_mcp_policy" => {
                 let service = args
                     .get("service")
@@ -1216,7 +1319,7 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
             service: "control".into(),
             descriptor: McpToolDescriptor {
                 name: "owo_control_open_ui".into(),
-                description: "Open a strict enum owo ui local WebView surface (config|mux|speak|hardware|macros|maker|harness|install|approve|print) inside OwO Mux or return the standalone CLI command.".into(),
+                description: "Open a strict enum owo ui local WebView surface (config|mux|speak|hardware|macros|maker|harness|install|setup|approve|print) inside OwO Mux or return the standalone CLI command.".into(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -1271,6 +1374,54 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
                 tier,
             },
         },
+        ResolvedTool {
+            wire_name: "owo_control_setup_status".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_setup_status".into(),
+                description: "Inspect OwO setup readiness, installed components, Zone B3 signatures, Persona Suites, TCC delegation, and ADR-0004 coding-agent MCP status (read-only).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "suite": {
+                            "type": "string",
+                            "enum": ["dev", "maker", "hardware"]
+                        }
+                    },
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "setup_status",
+                tier,
+            },
+        },
+        ResolvedTool {
+            wire_name: "owo_control_check_updates".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_check_updates".into(),
+                description: "Check available updates for OwO components (read-only; offline dry-run by default unless online=true explicitly opts into Zone B2 owo-fetch).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "component": {
+                            "type": "string",
+                            "enum": ALLOWED_COMPONENTS
+                        },
+                        "online": {
+                            "type": "boolean",
+                            "description": "Explicitly opt in to Zone B2 owo-fetch release lookup (default false)."
+                        }
+                    },
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "check_updates",
+                tier,
+            },
+        },
     ];
 
     if matches!(tier, PolicyTier::PromptUser | PolicyTier::Allow) {
@@ -1317,6 +1468,71 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
             },
             backend: ToolBackend::BuiltinControl {
                 action: "install_component",
+                tier,
+            },
+        });
+        tools.push(ResolvedTool {
+            wire_name: "owo_control_apply_update".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_apply_update".into(),
+                description: "Stage a human-confirmed Concept C Micro-Approval Card to apply a verified Zone B2/B3 update for an OwO component (never silently auto-applies).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "component": {
+                            "type": "string",
+                            "enum": ALLOWED_COMPONENTS
+                        },
+                        "version": { "type": "string" },
+                        "from_file": { "type": "string" },
+                        "url": { "type": "string" },
+                        "sha256": { "type": "string" }
+                    },
+                    "required": ["component"],
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "apply_update",
+                tier,
+            },
+        });
+        tools.push(ResolvedTool {
+            wire_name: "owo_control_uninstall_component".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_uninstall_component".into(),
+                description: "Stage a human-confirmed Concept C Micro-Approval Card for Tier-1 or Tier-2 (--purge-data) removal of an OwO component (never silently uninstalls).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "component": {
+                            "type": "string",
+                            "enum": [
+                                "owo-mux",
+                                "owo-speak",
+                                "owo-hardware",
+                                "owo-macros",
+                                "owo-print",
+                                "owo-maker",
+                                "owo-harness",
+                                "owo-control",
+                                "owo-mcp",
+                                "all"
+                            ]
+                        },
+                        "purge_data": {
+                            "type": "boolean",
+                            "description": "When true, stages a high-risk Tier-2 crypto-shred + data purge card (default false)."
+                        }
+                    },
+                    "required": ["component"],
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "uninstall_component",
                 tier,
             },
         });

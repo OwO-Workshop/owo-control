@@ -459,6 +459,7 @@ const APP_JS: &str = r#"
     { id: 'maker', label: 'OwO Maker', icon: '/icons/owo-maker.svg', subtitle: 'Local CAD, ECAD, Blender & offline DFM toolchain' },
     { id: 'harness', label: 'OwO Harness', icon: '/icons/owo-harness.svg', subtitle: 'Zone A workspace ($OWO_HOME) & read-only skills' },
     { id: 'install', label: 'Installer', icon: '/icons/owo-line.svg', subtitle: 'Modular 3-Zone component installation (Micro-Approval gated)' },
+    { id: 'setup', label: 'Setup Wizard', icon: '/icons/owo-line.svg', subtitle: 'Guided Apple Silicon onboarding, Persona Suites & lifecycle toggles' },
     { id: 'approve', label: 'Approvals', icon: '/icons/owo-control.svg', subtitle: 'Concept C Micro-Approval Cards for trust-boundary actions' },
     { id: 'print', label: 'OwO Print', icon: '/icons/owo-print.svg', subtitle: 'Local LAN slicer, printer telemetry & safety-gated print jobs' },
   ];
@@ -484,6 +485,8 @@ const APP_JS: &str = r#"
     editingMuxAppId: null,
     doctor: null,
     approvals: [],
+    setupStatus: null,
+    selectedSuite: 'dev',
   };
 
   function hydrateFragmentToken() {
@@ -634,13 +637,14 @@ const APP_JS: &str = r#"
   }
 
   async function refreshAll() {
-    const [themeRes, statusRes, configRes, muxAppsRes, doctorRes, approveRes] = await Promise.all([
+    const [themeRes, statusRes, configRes, muxAppsRes, doctorRes, approveRes, setupRes] = await Promise.all([
       window.OwOUI.call('/api/theme'),
       window.OwOUI.call('/api/status'),
       window.OwOUI.call('/api/config'),
       window.OwOUI.call('/api/mux/apps'),
       window.OwOUI.call('/api/mcp/doctor'),
       window.OwOUI.call('/api/approve/list'),
+      window.OwOUI.call('/api/setup/status'),
     ]);
 
     if (themeRes && Array.isArray(themeRes.presets)) {
@@ -657,6 +661,7 @@ const APP_JS: &str = r#"
     }
     state.doctor = doctorRes;
     state.approvals = approveRes && Array.isArray(approveRes.approvals) ? approveRes.approvals : [];
+    state.setupStatus = setupRes || null;
     mux.loaded = false;
     printState.loaded = false;
     speakLive.approvalRequired = false;
@@ -761,7 +766,67 @@ const APP_JS: &str = r#"
 
     body.appendChild(form);
     container.appendChild(card);
+    container.appendChild(renderAutoUpdatesCard());
     container.appendChild(renderPolicyCard());
+  }
+
+  function renderAutoUpdatesCard() {
+    const updates = (state.config && state.config.effective && state.config.effective.owo && state.config.effective.owo.updates) || {
+      auto_check: false,
+      auto_apply: false,
+    };
+    const autoCheck = Boolean(updates.auto_check);
+    const autoApply = Boolean(updates.auto_apply);
+    const { card, body } = makeCard(
+      'Opt-In Auto-Updates (OFF by Default)',
+      autoCheck || autoApply ? 'opt-in active' : 'zero-network default',
+      autoCheck || autoApply ? 'working' : 'healthy'
+    );
+    body.appendChild(
+      el(
+        'p',
+        '',
+        'Auto-updates are strictly opt-in and OFF by default in ~/.config/owo/owo.toml. Even when enabled via Micro-Approval Card, checks/downloads run exclusively through Zone B2 owo-fetch + Zone B3 offline verifier.'
+      )
+    );
+    const list = el('div', 'owo-status-list');
+    const items = [
+      { key: 'updates.auto_check', label: 'Background release checks (auto_check)', current: autoCheck },
+      { key: 'updates.auto_apply', label: 'Auto-apply verified updates (auto_apply)', current: autoApply },
+    ];
+    for (const item of items) {
+      const row = el('div', 'owo-status-row');
+      const info = el('div', 'owo-stack');
+      info.appendChild(el('strong', '', item.label));
+      info.appendChild(el('span', 'owo-muted owo-mono', `${item.key} = ${item.current}`));
+      row.appendChild(info);
+
+      const right = el('div', 'owo-row');
+      right.appendChild(el('span', pillClass(item.current ? 'working' : 'off'), item.current ? 'true' : 'false'));
+      const nextVal = !item.current;
+      const btn = el('button', 'owo-btn', nextVal ? 'Stage Enable' : 'Stage Disable');
+      btn.type = 'button';
+      btn.addEventListener('click', async () => {
+        try {
+          await window.OwOUI.call('/api/approve/stage', {
+            kind: 'config_set',
+            file: 'owo',
+            key: item.key,
+            value: String(nextVal),
+          });
+          window.OwOUI.toast(`Staged ${item.key} = ${nextVal}`, 'ok');
+          state.surface = 'approve';
+          await refreshAll();
+        } catch (err) {
+          window.OwOUI.toast(err.message, 'error');
+        }
+      });
+      right.appendChild(btn);
+      row.appendChild(right);
+      list.appendChild(row);
+    }
+    body.appendChild(list);
+    return card;
   }
 
   function renderPolicyCard() {
@@ -2172,6 +2237,182 @@ const APP_JS: &str = r#"
     container.appendChild(card);
   }
 
+  function renderSetupSurface(container) {
+    const setup = state.setupStatus || {};
+    const ready = Boolean(setup.ready);
+    const components = Array.isArray(setup.components) ? setup.components : [];
+    const suites = Array.isArray(setup.suites) ? setup.suites : [];
+    const tcc = Array.isArray(setup.tcc_permissions) ? setup.tcc_permissions : [];
+    const agents = Array.isArray(setup.agent_registrations) ? setup.agent_registrations : [];
+    const checks = Array.isArray(setup.summary_checks) ? setup.summary_checks : [];
+
+    // Step 1 & 5: Readiness Summary + Zone B3 Verification
+    const summaryCard = makeCard(
+      'Step 1 & 5 — Readiness & Zone B3 Verification',
+      ready ? 'READY' : 'ATTENTION',
+      ready ? 'healthy' : 'pending'
+    );
+    const checkList = el('div', 'owo-status-list');
+    for (const chk of checks) {
+      const row = el('div', 'owo-status-row');
+      const info = el('div', 'owo-stack');
+      info.appendChild(el('strong', '', chk.name));
+      info.appendChild(el('span', 'owo-muted', chk.detail));
+      row.appendChild(info);
+      row.appendChild(el('span', pillClass(chk.passed ? 'healthy' : 'pending'), chk.passed ? 'PASS' : 'CHECK'));
+      checkList.appendChild(row);
+    }
+    summaryCard.body.appendChild(checkList);
+    container.appendChild(summaryCard.card);
+
+    // Step 2: Persona Suite selector + Install / Update / Remove toggles
+    const suiteCard = makeCard(
+      'Step 2 — Persona Suite & Product Lifecycle (Install / Update / Remove)',
+      `suite: ${state.selectedSuite}`,
+      'working'
+    );
+    suiteCard.body.appendChild(
+      el(
+        'p',
+        '',
+        'Pick a canonical Persona Suite (dev, maker, hardware) or toggle Install, Update, or Remove per product. Every action stages a Concept C Micro-Approval Card (zero silent network downloads or removals).'
+      )
+    );
+    const suiteBar = el('div', 'owo-row');
+    for (const s of suites) {
+      const btn = el(
+        'button',
+        state.selectedSuite === s.id ? 'owo-btn owo-btn-primary' : 'owo-btn',
+        s.label
+      );
+      btn.type = 'button';
+      btn.addEventListener('click', () => {
+        state.selectedSuite = s.id;
+        renderMain();
+      });
+      suiteBar.appendChild(btn);
+    }
+    suiteCard.body.appendChild(suiteBar);
+
+    const activeSuite = suites.find((s) => s.id === state.selectedSuite);
+    if (activeSuite) {
+      suiteCard.body.appendChild(
+        el('p', 'owo-muted', `${activeSuite.description} — components: ${activeSuite.components.join(', ')}`)
+      );
+    }
+
+    const compList = el('div', 'owo-status-list');
+    for (const comp of components) {
+      const inSuite = activeSuite && Array.isArray(activeSuite.components) && activeSuite.components.includes(comp.id);
+      const row = el('div', 'owo-status-row');
+      const info = el('div', 'owo-stack');
+      const titleRow = el('div', 'owo-row');
+      titleRow.appendChild(el('strong', '', comp.id));
+      if (inSuite) {
+        titleRow.appendChild(el('span', 'owo-pill owo-pill--thinking', state.selectedSuite));
+      }
+      if (comp.homebrew_managed) {
+        titleRow.appendChild(el('span', 'owo-pill owo-pill--idle', 'brew'));
+      }
+      info.appendChild(titleRow);
+      const detail = comp.installed
+        ? `${comp.code_signed ? 'installed (signed)' : 'installed (unverified)'}${comp.version ? ` · v${comp.version}` : ''}`
+        : 'not installed';
+      info.appendChild(el('span', 'owo-muted', detail));
+      row.appendChild(info);
+
+      const actions = el('div', 'owo-row');
+      const installBtn = el('button', 'owo-btn', 'Install');
+      installBtn.type = 'button';
+      installBtn.addEventListener('click', async () => {
+        try {
+          await window.OwOUI.call('/api/approve/stage', { kind: 'install_component', component: comp.id });
+          window.OwOUI.toast(`Staged install card for ${comp.id}`, 'ok');
+          state.surface = 'approve';
+          await refreshAll();
+        } catch (err) {
+          window.OwOUI.toast(err.message, 'error');
+        }
+      });
+      const updateBtn = el('button', 'owo-btn', 'Update');
+      updateBtn.type = 'button';
+      updateBtn.addEventListener('click', async () => {
+        try {
+          await window.OwOUI.call('/api/approve/stage', { kind: 'apply_update', component: comp.id });
+          window.OwOUI.toast(`Staged update card for ${comp.id}`, 'ok');
+          state.surface = 'approve';
+          await refreshAll();
+        } catch (err) {
+          window.OwOUI.toast(err.message, 'error');
+        }
+      });
+      const removeBtn = el('button', 'owo-btn owo-btn-danger', 'Remove');
+      removeBtn.type = 'button';
+      removeBtn.addEventListener('click', async () => {
+        try {
+          await window.OwOUI.call('/api/approve/stage', {
+            kind: 'uninstall_component',
+            component: comp.id,
+            purge_data: false,
+          });
+          window.OwOUI.toast(`Staged Tier-1 uninstall card for ${comp.id}`, 'ok');
+          state.surface = 'approve';
+          await refreshAll();
+        } catch (err) {
+          window.OwOUI.toast(err.message, 'error');
+        }
+      });
+      actions.appendChild(installBtn);
+      actions.appendChild(updateBtn);
+      actions.appendChild(removeBtn);
+      row.appendChild(actions);
+      compList.appendChild(row);
+    }
+    suiteCard.body.appendChild(compList);
+    container.appendChild(suiteCard.card);
+
+    // Step 3: macOS TCC Permissions
+    const tccCard = makeCard('Step 3 — macOS TCC Permissions', 'delegated to daemons', 'read-only');
+    const tccList = el('div', 'owo-status-list');
+    for (const item of tcc) {
+      const row = el('div', 'owo-status-row');
+      const info = el('div', 'owo-stack');
+      info.appendChild(el('strong', '', `${item.permission} (${item.owning_component})`));
+      info.appendChild(el('span', 'owo-muted', item.note));
+      row.appendChild(info);
+      row.appendChild(el('span', pillClass(item.component_installed ? 'working' : 'idle'), item.status));
+      tccList.appendChild(row);
+    }
+    tccCard.body.appendChild(tccList);
+    container.appendChild(tccCard.card);
+
+    // Step 4: Coding Agent MCP Registration (ADR-0004 read-only)
+    const agentCard = makeCard('Step 4 — Coding Agent MCP Registration', 'ADR-0004 read-only', 'read-only');
+    agentCard.body.appendChild(
+      el(
+        'p',
+        '',
+        'OwO never silently mutates third-party coding-agent config files. Inspect detected harnesses below and run `owo mcp print --agent <name>` to copy exact snippets.'
+      )
+    );
+    const agentList = el('div', 'owo-status-list');
+    for (const a of agents) {
+      const row = el('div', 'owo-status-row');
+      const info = el('div', 'owo-stack');
+      info.appendChild(el('strong', '', a.agent));
+      info.appendChild(el('code', '', a.snippet_command));
+      row.appendChild(info);
+      const badge = !a.exists ? 'not present' : a.mentions_owo ? 'configured' : 'missing owo';
+      row.appendChild(el('span', pillClass(a.mentions_owo ? 'healthy' : a.exists ? 'working' : 'idle'), badge));
+      agentList.appendChild(row);
+    }
+    agentCard.body.appendChild(agentList);
+    container.appendChild(agentCard.card);
+
+    // Opt-in auto-updates card (shared with Config surface)
+    container.appendChild(renderAutoUpdatesCard());
+  }
+
   function renderApproveSurface(container) {
     const pending = state.approvals.filter((a) => a.status === 'pending');
     const resolved = state.approvals.filter((a) => a.status !== 'pending');
@@ -3175,6 +3416,9 @@ const APP_JS: &str = r#"
         break;
       case 'install':
         renderInstallSurface(main);
+        break;
+      case 'setup':
+        renderSetupSurface(main);
         break;
       case 'approve':
         renderApproveSurface(main);

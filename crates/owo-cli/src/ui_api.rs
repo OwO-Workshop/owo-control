@@ -17,8 +17,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::discovery::collect_service_sockets;
+use crate::install::InstallPaths;
 use crate::mcp::{is_hard_denied, is_privileged_hardware_action, normalize_wire_tool_name};
 use crate::mcp_doctor::run_doctor;
+use crate::setup::build_setup_status;
 use crate::status::build_status_report;
 use crate::touch_id::touch_id_enabled_from_env;
 use crate::ui_approvals::{
@@ -222,6 +224,25 @@ impl UiAppState {
                 match serde_json::to_value(report) {
                     Ok(val) => ApiReply::ok(val),
                     Err(err) => ApiReply::err(500, err.to_string()),
+                }
+            }
+            ApiEndpoint::SetupStatus => {
+                match InstallPaths::from_defaults(self.config_dir.clone(), self.runtime_dir.clone())
+                {
+                    Ok(paths) => {
+                        let report = build_setup_status(
+                            &self.config_dir,
+                            &self.runtime_dir,
+                            &self.app_search_dirs,
+                            &paths,
+                            None,
+                        );
+                        match serde_json::to_value(report) {
+                            Ok(val) => ApiReply::ok(val),
+                            Err(err) => ApiReply::err(500, err.to_string()),
+                        }
+                    }
+                    Err(err) => ApiReply::err(500, err),
                 }
             }
             ApiEndpoint::ApproveList => match self.approvals.list() {

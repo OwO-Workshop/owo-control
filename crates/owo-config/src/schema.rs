@@ -98,7 +98,18 @@ pub fn parse_and_validate_toml(
     scan_json_for_secrets(fname, &json_val)?;
 
     let schema = parsed_schema(file)?;
-    validate_against_schema(fname, schema, schema, &json_val, "$", false)?;
+    if file == ConfigFile::Owo
+        && let Some(updates_val) = json_val.get("updates")
+    {
+        validate_owo_updates_section(fname, updates_val)?;
+        let mut stripped = json_val.clone();
+        if let Some(map) = stripped.as_object_mut() {
+            map.remove("updates");
+        }
+        validate_against_schema(fname, schema, schema, &stripped, "$", false)?;
+    } else {
+        validate_against_schema(fname, schema, schema, &json_val, "$", false)?;
+    }
 
     if file == ConfigFile::Mux
         && let Some(mux_ns) = json_val.get("mux")
@@ -114,6 +125,33 @@ pub fn parse_and_validate_toml(
     }
 
     Ok((doc, json_val))
+}
+
+fn validate_owo_updates_section(file: &str, val: &Value) -> Result<(), ConfigError> {
+    let Some(map) = val.as_object() else {
+        return Err(ConfigError::SchemaViolation {
+            file: file.to_string(),
+            json_path: "$.updates".into(),
+            message: "expected type 'object'".into(),
+        });
+    };
+    for (k, v) in map {
+        if !matches!(k.as_str(), "auto_check" | "auto_apply") {
+            return Err(ConfigError::SchemaViolation {
+                file: file.to_string(),
+                json_path: format!("$.updates.{k}"),
+                message: format!("unexpected property '{k}' (additionalProperties is false)"),
+            });
+        }
+        if !v.is_boolean() {
+            return Err(ConfigError::SchemaViolation {
+                file: file.to_string(),
+                json_path: format!("$.updates.{k}"),
+                message: "expected type 'boolean'".into(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Converts a `toml_edit::DocumentMut` to `serde_json::Value`.
