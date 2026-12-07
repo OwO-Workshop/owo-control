@@ -12,4 +12,5 @@ pub mod ui_api;
 pub mod ui_approvals;
 pub mod ui_assets;
 pub mod ui_guard;
+pub mod ui_hardware_bundle;
 pub mod ui_http;

@@ -387,6 +387,13 @@ pub fn route(req: &Request<'_>, mode: TransportMode<'_>) -> Result<Route, Denial
             if let Some(surface) = path.strip_prefix('/').and_then(UiSurface::parse) {
                 return Ok(Route::Index { surface });
             }
+            if let Some(subpath) = path.strip_prefix("/hardware/")
+                && validate_subpath(subpath).is_ok()
+            {
+                return Ok(Route::Index {
+                    surface: UiSurface::Hardware,
+                });
+            }
             static_path(path).map(Route::Static).ok_or(Denial::NotFound)
         }
         Method::Post => Err(Denial::NotFound),
@@ -403,15 +410,20 @@ fn mux_tool(path: &str) -> Result<ApiEndpoint, Denial> {
         .ok_or(Denial::NotFound)
 }
 
-/// Validates a strict underscore Service RPC tool identifier (`^[a-z0-9_]{1,64}$`).
+/// Validates a strict Service RPC tool identifier: underscore or dot-separated lowercase
+/// segments (`^[a-z0-9_]+(\.[a-z0-9_]+)*$`, 1..=64 bytes).
 #[must_use]
 pub fn is_valid_tool_name(name: &str) -> bool {
     let bytes = name.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 64
-        && bytes
-            .iter()
-            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    name.split('.').all(|seg| {
+        !seg.is_empty()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    })
 }
 
 fn svc_tool(path: &str) -> Result<ApiEndpoint, Denial> {
@@ -425,9 +437,25 @@ fn svc_tool(path: &str) -> Result<ApiEndpoint, Denial> {
     {
         return Err(Denial::NotFound);
     }
+    let canonical_service = if service == "hw-broker" {
+        "hardware"
+    } else {
+        service
+    };
+    let canonical_tool = if service == "hw-broker" {
+        match tool {
+            "terminal.status" => "get_terminal_status".to_string(),
+            "terminal.set_avatar_state" => "set_avatar_state".to_string(),
+            "terminal.set_ambient_rgb" => "set_ambient_rgb".to_string(),
+            "terminal.play_foley" => "play_foley".to_string(),
+            other => other.replace('.', "_"),
+        }
+    } else {
+        tool.replace('.', "_")
+    };
     Ok(ApiEndpoint::ServiceCall {
-        service: service.to_string(),
-        tool: tool.to_string(),
+        service: canonical_service.to_string(),
+        tool: canonical_tool,
     })
 }
 

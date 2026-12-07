@@ -923,6 +923,18 @@ const APP_JS: &str = r#"
     const matching = sockets.filter((s) => s.service === productId);
     const allSockets = matching.length > 0 ? matching : sockets;
 
+    if (productId === 'hardware') {
+      const fbMode = document.documentElement.dataset.owoBundleFallback || 'missing';
+      const fbBadge = fbMode === 'invalid' ? 'integrity failed' : 'bundle missing';
+      const fbKind = fbMode === 'invalid' ? 'insecure' : 'idle';
+      const fbMsg = fbMode === 'invalid'
+        ? 'Hardware Studio bundle failed pinned version or SHA-256 integrity verification. Showing read-only local status card.'
+        : 'Hardware Studio bundle is not installed. Showing read-only local status card. Install OwO Hardware or set OWO_HARDWARE_BUNDLE_DIR to enable Pad keymap and Helper setup controls.';
+      const fbCard = makeCard('Hardware Studio Bundle (Fallback)', fbBadge, fbKind);
+      fbCard.body.appendChild(el('p', 'owo-muted', fbMsg));
+      container.appendChild(fbCard.card);
+    }
+
     const { card, body } = makeCard(`Local 0600 AF_UNIX Status (${productId})`, productId, 'read-only');
     if (allSockets.length === 0) {
       body.appendChild(el('div', 'owo-empty', 'No local sockets discovered.'));
@@ -2207,6 +2219,59 @@ const APP_JS: &str = r#"
 })();
 "#;
 
+const HARDWARE_BOOTSTRAP_JS: &str = r#"(function () {
+  'use strict';
+
+  function hydrateToken() {
+    if (!window.OwOUI || typeof window.OwOUI.setToken !== 'function') {
+      return;
+    }
+    const raw = window.location.hash || '';
+    const match = /^#t=([0-9a-f]{32,128})(?:\/(.*))?$/i.exec(raw);
+    if (!match) {
+      return;
+    }
+    window.OwOUI.setToken(match[1]);
+    const rest = match[2] ? `#${match[2]}` : '';
+    try {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search + rest);
+    } catch (_err) {
+      window.location.hash = rest;
+    }
+  }
+
+  function wireTabCloseAutoExit() {
+    if (!window.OwOUI || window.OwOUI.transport() !== 'loopback') {
+      return;
+    }
+    let byeSent = false;
+    window.addEventListener('pagehide', (event) => {
+      if (byeSent || event.persisted) {
+        return;
+      }
+      const token = window.OwOUI.getToken();
+      if (!token) {
+        return;
+      }
+      byeSent = true;
+      fetch('/api/bye', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-OwO-Token': token,
+        },
+        body: '{}',
+        credentials: 'same-origin',
+        keepalive: true,
+      }).catch(() => {});
+    });
+  }
+
+  hydrateToken();
+  wireTabCloseAutoExit();
+})();
+"#;
+
 /// Looks up a compile-time embedded static asset by validated relative path.
 #[must_use]
 pub fn embedded_asset(relative_path: &str) -> Option<EmbeddedAsset> {
@@ -2291,8 +2356,28 @@ pub fn embedded_asset(relative_path: &str) -> Option<EmbeddedAsset> {
             content_type: "application/javascript; charset=utf-8",
             bytes: APP_JS.as_bytes(),
         }),
+        "hardware-bootstrap.js" => Some(EmbeddedAsset {
+            content_type: "application/javascript; charset=utf-8",
+            bytes: HARDWARE_BOOTSTRAP_JS.as_bytes(),
+        }),
         _ => None,
     }
+}
+
+/// Renders the strict-CSP read-only fallback shell for `hardware` when the Hardware Studio
+/// bundle is missing or fails integrity verification.
+#[must_use]
+pub fn render_hardware_fallback_html(initial_theme: &str, fallback_kind: &str) -> String {
+    let safe_kind = if fallback_kind == "invalid" {
+        "invalid"
+    } else {
+        "missing"
+    };
+    render_index_html(UiSurface::Hardware, initial_theme).replacen(
+        "data-owo-surface=\"hardware\"",
+        &format!("data-owo-surface=\"hardware\" data-owo-bundle-fallback=\"{safe_kind}\""),
+        1,
+    )
 }
 
 /// Renders the strict-CSP HTML shell for `surface`.
