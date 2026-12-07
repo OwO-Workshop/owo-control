@@ -1167,7 +1167,7 @@ const APP_JS: &str = r#"
         summary: item.summary,
         scope: item.scope,
         diffLines: item.diff_lines,
-        danger: Boolean(item.danger),
+        danger: Boolean(item.danger || item.high_risk),
         approveLabel: 'Approve & Apply',
         denyLabel: 'Deny (Fail Closed)',
         container: host,

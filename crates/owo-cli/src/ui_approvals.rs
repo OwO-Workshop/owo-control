@@ -272,8 +272,8 @@ impl ApprovalStore {
         Ok(card)
     }
 
-    /// Loads one card by validated ID, enforcing ID match and marking expired pending cards as `Expired`.
-    pub fn get(&self, id: &str) -> Result<ApprovalCard, String> {
+    /// Loads one card by validated ID without writing to disk (safe to call unlocked).
+    fn load_card_readonly(&self, id: &str) -> Result<ApprovalCard, String> {
         if !is_valid_approval_id(id) {
             return Err(format!("invalid approval id '{id}'"));
         }
@@ -288,6 +288,16 @@ impl ApprovalStore {
         if card.status == ApprovalStatus::Pending && now_secs() > card.expires_at_secs {
             card.status = ApprovalStatus::Expired;
             card.result_message = Some("approval card expired (fail-closed)".into());
+        }
+        Ok(card)
+    }
+
+    /// Loads one card by validated ID, enforcing ID match and marking expired pending cards as `Expired`.
+    pub fn get(&self, id: &str) -> Result<ApprovalCard, String> {
+        let card = self.load_card_readonly(id)?;
+        if card.status == ApprovalStatus::Expired
+            && card.result_message.as_deref() == Some("approval card expired (fail-closed)")
+        {
             let _ = self.save_card(&card);
         }
         Ok(card)
@@ -337,21 +347,22 @@ impl ApprovalStore {
         decision: ApprovalDecision,
         config_dir: &Path,
     ) -> Result<ApprovalCard, String> {
-        let mut presence_verified = false;
+        let mut verified_preview: Option<ApprovalCard> = None;
         if decision == ApprovalDecision::Approve && self.require_touch_id_for_high_risk {
-            let preview = self.get(id)?;
+            let preview = self.load_card_readonly(id)?;
             if preview.status != ApprovalStatus::Pending {
                 return Err(format!(
                     "approval '{id}' is no longer pending (status: {:?})",
                     preview.status
                 ));
             }
-            if preview.is_high_risk() {
+            let (_, _, _, _, _, action_danger, _) = validate_and_describe(preview.action.clone())?;
+            if preview.is_high_risk() || action_danger {
                 let reason = format!("approve high-risk OwO action: {}", preview.title);
                 self.presence_verifier
                     .verify_human_presence(&reason)
                     .map_err(|e| format!("{PRESENCE_CHECK_FAILED_PREFIX}{e}"))?;
-                presence_verified = true;
+                verified_preview = Some(preview);
             }
         }
 
@@ -364,16 +375,6 @@ impl ApprovalStore {
             ));
         }
 
-        if decision == ApprovalDecision::Approve
-            && self.require_touch_id_for_high_risk
-            && card.is_high_risk()
-            && !presence_verified
-        {
-            return Err(format!(
-                "{PRESENCE_CHECK_FAILED_PREFIX}card became high-risk before approval"
-            ));
-        }
-
         match decision {
             ApprovalDecision::Deny => {
                 card.status = ApprovalStatus::Denied;
@@ -381,9 +382,24 @@ impl ApprovalStore {
                 self.save_card(&card)?;
             }
             ApprovalDecision::Approve => {
-                // Re-validate action against allowlists before applying.
-                let (_, _, _, _, _, _, normalized_action) =
+                // Re-validate action against allowlists and re-derive risk before applying.
+                let (_, _, _, _, _, action_danger, normalized_action) =
                     validate_and_describe(card.action.clone())?;
+                if self.require_touch_id_for_high_risk && (card.is_high_risk() || action_danger) {
+                    let Some(prev) = verified_preview else {
+                        return Err(format!(
+                            "{PRESENCE_CHECK_FAILED_PREFIX}card became high-risk before approval"
+                        ));
+                    };
+                    if card.action != prev.action
+                        || card.title != prev.title
+                        || card.created_at_secs != prev.created_at_secs
+                    {
+                        return Err(format!(
+                            "{PRESENCE_CHECK_FAILED_PREFIX}card changed during authentication"
+                        ));
+                    }
+                }
                 // Mark resolved on disk before or immediately after applying to eliminate replay on crash.
                 let outcome = apply_approved_action(&normalized_action, config_dir)?;
                 card.status = ApprovalStatus::Approved;

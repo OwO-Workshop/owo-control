@@ -51,6 +51,10 @@ int32_t owo_touch_id_verify(const char *reason_utf8, char *err_buf, size_t err_c
         }
 
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        if (sem == NULL) {
+            copy_err(err_buf, err_cap, "failed to create authentication semaphore");
+            return -1;
+        }
         __block int32_t result = -3;
         __block NSString *evalErrMsg = nil;
 

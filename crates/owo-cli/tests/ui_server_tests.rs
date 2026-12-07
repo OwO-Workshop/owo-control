@@ -56,11 +56,14 @@ impl ShortEnv {
     }
 
     fn ui_state(&self) -> UiAppState {
-        UiAppState::new(
+        let mut state = UiAppState::new(
             self.config_dir.clone(),
             self.runtime_dir.clone(),
             vec![self.apps_dir.clone()],
-        )
+        );
+        // Keep existing UI tests hermetic regardless of caller's OWO_APPROVE_TOUCH_ID env.
+        state.approvals = state.approvals.with_touch_id(false);
+        state
     }
 }
 
@@ -1126,6 +1129,33 @@ fn touch_id_presence_is_off_by_default_and_gates_high_risk_approvals_when_enable
     assert_eq!(reply.status, 403, "expected 403, got: {}", reply.body);
     assert_eq!(
         state.approvals.get(&api_card.id)?.status,
+        ApprovalStatus::Pending
+    );
+
+    // 8. Tampered card with danger=false, high_risk=false on a high-risk action still prompts Touch ID.
+    let tamper_verifier = FakePresenceVerifier::deny("tampered card still requires Touch ID");
+    let tamper_store = ApprovalStore::new(env.runtime_dir.join("approvals"))
+        .with_touch_id(true)
+        .with_presence_verifier(tamper_verifier.clone());
+    let mut tampered = tamper_store.stage(ApprovalKind::UpdateMcpPolicy {
+        service: "speak".into(),
+        mode: "allow".into(),
+    })?;
+    tampered.danger = false;
+    tampered.high_risk = false;
+    let tamper_path = env
+        .runtime_dir
+        .join("approvals")
+        .join(format!("{}.json", tampered.id));
+    write_atomic_secure(&tamper_path, &serde_json::to_vec_pretty(&tampered)?)?;
+    assert!(
+        tamper_store
+            .resolve(&tampered.id, ApprovalDecision::Approve, &env.config_dir)
+            .is_err()
+    );
+    assert_eq!(tamper_verifier.call_count(), 1);
+    assert_eq!(
+        tamper_store.get(&tampered.id)?.status,
         ApprovalStatus::Pending
     );
 

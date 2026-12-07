@@ -1,6 +1,7 @@
 //! Optional macOS `LocalAuthentication` (`LAContext` `deviceOwnerAuthentication`)
 //! human-presence check for high-risk Micro-Approval Cards.
 
+#[cfg(target_os = "macos")]
 use std::ffi::{CStr, CString, c_char};
 use std::fmt;
 
@@ -9,9 +10,11 @@ use std::fmt;
 pub const TOUCH_ID_ENV_VAR: &str = "OWO_APPROVE_TOUCH_ID";
 
 /// Maximum UTF-8 byte length for the localized authentication reason passed to macOS.
+#[cfg(target_os = "macos")]
 const MAX_REASON_BYTES: usize = 256;
 
 /// Error buffer capacity passed to `owo_touch_id_verify`.
+#[cfg(target_os = "macos")]
 const ERR_BUF_LEN: usize = 512;
 
 /// Parses an optional environment variable value for [`TOUCH_ID_ENV_VAR`] (off by default).
@@ -57,6 +60,7 @@ unsafe extern "C" {
 }
 
 /// Sanitizes and bounds the localized reason string before passing to macOS `LocalAuthentication`.
+#[cfg(target_os = "macos")]
 fn sanitize_reason(reason: &str) -> String {
     let cleaned: String = reason
         .chars()
