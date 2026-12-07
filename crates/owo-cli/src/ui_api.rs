@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 
 use crate::mcp_doctor::run_doctor;
 use crate::status::build_status_report;
-use crate::ui_approvals::{ApprovalDecision, ApprovalKind, ApprovalStore};
+use crate::touch_id::touch_id_enabled_from_env;
+use crate::ui_approvals::{
+    ApprovalDecision, ApprovalKind, ApprovalStore, PRESENCE_CHECK_FAILED_PREFIX,
+};
 use crate::ui_assets::{THEMES_JSON, normalize_theme_preset};
 use crate::ui_guard::{ApiEndpoint, MAX_JSON_DEPTH, check_json_depth};
 
@@ -91,7 +94,8 @@ impl UiAppState {
     /// Creates a new `UiAppState` with approvals stored under `<runtime_dir>/approvals`.
     #[must_use]
     pub fn new(config_dir: PathBuf, runtime_dir: PathBuf, app_search_dirs: Vec<PathBuf>) -> Self {
-        let approvals = ApprovalStore::new(runtime_dir.join("approvals"));
+        let approvals = ApprovalStore::new(runtime_dir.join("approvals"))
+            .with_touch_id(touch_id_enabled_from_env());
         Self {
             config_dir,
             runtime_dir,
@@ -292,6 +296,7 @@ impl UiAppState {
             .resolve(&req.id, req.decision, &self.config_dir)
         {
             Ok(card) => ApiReply::ok(json!({ "approval": card })),
+            Err(err) if err.starts_with(PRESENCE_CHECK_FAILED_PREFIX) => ApiReply::forbidden(err),
             Err(err) => ApiReply::err(400, err),
         }
     }

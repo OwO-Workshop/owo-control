@@ -1185,6 +1185,7 @@ const APP_JS: &str = r#"
           await refreshAll();
         } catch (err) {
           window.OwOUI.toast(err.message, 'error');
+          await refreshAll();
         }
       });
     }
