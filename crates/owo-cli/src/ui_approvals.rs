@@ -13,10 +13,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use owo_config::{
-    ConfigFile, HelperActionEntry, HelperHotkeysConfig, MuxAppPreset, ensure_secure_dir,
-    read_secure_string, remove_mux_app, set_config_key, upsert_mux_app, validate_helper_actions,
-    validate_helper_hotkeys, validate_mux_app_id, validate_mux_app_preset, write_atomic_secure,
-    write_helper_actions, write_helper_hotkeys,
+    ConfigFile, HelperActionEntry, HelperHotkeysConfig, LkgConfigStore, MuxAppPreset,
+    ensure_secure_dir, read_secure_string, remove_mux_app, set_config_key, upsert_mux_app,
+    validate_helper_actions, validate_helper_hotkeys, validate_mux_app_id, validate_mux_app_preset,
+    write_atomic_secure, write_helper_actions, write_helper_hotkeys,
 };
 use serde::{Deserialize, Serialize};
 
@@ -254,6 +254,7 @@ impl ApprovalsLock {
 #[derive(Debug, Clone)]
 pub struct ApprovalStore {
     dir: PathBuf,
+    config_dir: Option<PathBuf>,
     require_touch_id_for_high_risk: bool,
     presence_verifier: Arc<dyn PresenceVerifier>,
 }
@@ -265,9 +266,18 @@ impl ApprovalStore {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
+            config_dir: None,
             require_touch_id_for_high_risk: false,
             presence_verifier: Arc::new(LocalAuthPresenceVerifier),
         }
+    }
+
+    /// Associates a config directory (`~/.config/owo`) so staged cards can render
+    /// before/after diffs against the current on-disk config (e.g. replaced `[mux.apps.*]` presets).
+    #[must_use]
+    pub fn with_config_dir(mut self, config_dir: PathBuf) -> Self {
+        self.config_dir = Some(config_dir);
+        self
     }
 
     /// Enables or disables optional Touch ID (`LAContext` `deviceOwnerAuthentication`)
@@ -294,7 +304,7 @@ impl ApprovalStore {
     /// Stages a validated privileged action as a `Pending` `0600` Micro-Approval Card.
     pub fn stage(&self, kind: ApprovalKind) -> Result<ApprovalCard, String> {
         let (title, badge, summary, scope, diff_lines, danger, normalized_kind) =
-            validate_and_describe(kind)?;
+            validate_and_describe(kind, self.config_dir.as_deref())?;
 
         let _lock = ApprovalsLock::acquire(&self.dir)?;
         self.prune_old_cards();
@@ -440,7 +450,8 @@ impl ApprovalStore {
                     preview.status
                 ));
             }
-            let (_, _, _, _, _, action_danger, _) = validate_and_describe(preview.action.clone())?;
+            let (_, _, _, _, _, action_danger, _) =
+                validate_and_describe(preview.action.clone(), None)?;
             if preview.is_high_risk() || action_danger {
                 let reason = format!("approve high-risk OwO action: {}", preview.title);
                 self.presence_verifier
@@ -469,7 +480,7 @@ impl ApprovalStore {
             ApprovalDecision::Approve => {
                 // Re-validate action against allowlists and re-derive risk before applying.
                 let (_, _, _, _, _, action_danger, normalized_action) =
-                    validate_and_describe(card.action.clone())?;
+                    validate_and_describe(card.action.clone(), None)?;
                 if self.require_touch_id_for_high_risk && (card.is_high_risk() || action_danger) {
                     let Some(prev) = verified_preview else {
                         return Err(format!(
@@ -549,7 +560,10 @@ type CardDescriptor = (
     ApprovalKind,
 );
 
-fn validate_and_describe(kind: ApprovalKind) -> Result<CardDescriptor, String> {
+fn validate_and_describe(
+    kind: ApprovalKind,
+    config_dir: Option<&Path>,
+) -> Result<CardDescriptor, String> {
     match kind {
         ApprovalKind::InstallComponent { component } => {
             let trimmed = component.trim().to_ascii_lowercase();
@@ -699,33 +713,35 @@ fn validate_and_describe(kind: ApprovalKind) -> Result<CardDescriptor, String> {
         }
         ApprovalKind::SetMuxApp { id, preset } => {
             validate_mux_app_preset(&id, &preset).map_err(|e| e.to_string())?;
-            let mut argv = Vec::with_capacity(1 + preset.args.len());
-            argv.push(preset.command.clone());
-            argv.extend(preset.args.iter().cloned());
+            let argv = preset_argv(&preset);
+            let existing = lookup_existing_mux_app(config_dir, &id);
 
-            let mut diff_lines = vec![
-                "@@ ~/.config/owo/mux.toml @@".to_string(),
-                format!("+ [mux.apps.{id}]"),
-                format!("+ title = {:?}", preset.title),
-                format!("+ command = {:?}", preset.command),
-                format!("+ args = {:?}", preset.args),
-            ];
-            if let Some(ref bundle_id) = preset.bundle_id {
-                diff_lines.push(format!("+ bundle_id = {:?}", bundle_id));
+            let mut diff_lines = vec!["@@ ~/.config/owo/mux.toml @@".to_string()];
+            if let Some(ref old) = existing {
+                push_mux_app_diff_lines(&mut diff_lines, '-', &id, old);
             }
-            if let Some(ref app_name) = preset.app_name {
-                diff_lines.push(format!("+ app_name = {:?}", app_name));
-            }
-            if let Some(ref folder) = preset.folder {
-                diff_lines.push(format!("+ folder = {:?}", folder));
-            }
-            diff_lines.push(format!("+ dock = {}", preset.dock));
+            push_mux_app_diff_lines(&mut diff_lines, '+', &id, &preset);
+
+            let (summary, scope) = if let Some(ref old) = existing {
+                let old_argv = preset_argv(old);
+                (
+                    "Human confirmation required before replacing an executable [mux.apps.*] launcher in ~/.config/owo/mux.toml (0600).".into(),
+                    format!(
+                        "~/.config/owo/mux.toml · [mux.apps.{id}] · replaces={old_argv:?} -> argv={argv:?}"
+                    ),
+                )
+            } else {
+                (
+                    "Human confirmation required before registering an executable [mux.apps.*] launcher in ~/.config/owo/mux.toml (0600).".into(),
+                    format!("~/.config/owo/mux.toml · [mux.apps.{id}] · argv={argv:?}"),
+                )
+            };
 
             Ok((
                 format!("Set Mux App '{id}'"),
                 "mux.toml".into(),
-                "Human confirmation required before registering an executable [mux.apps.*] launcher in ~/.config/owo/mux.toml (0600).".into(),
-                format!("~/.config/owo/mux.toml · [mux.apps.{id}] · argv={argv:?}"),
+                summary,
+                scope,
                 diff_lines,
                 true,
                 ApprovalKind::SetMuxApp { id, preset },
@@ -733,15 +749,22 @@ fn validate_and_describe(kind: ApprovalKind) -> Result<CardDescriptor, String> {
         }
         ApprovalKind::RemoveMuxApp { id } => {
             validate_mux_app_id(&id).map_err(|e| e.to_string())?;
+            let existing = lookup_existing_mux_app(config_dir, &id);
+            let mut diff_lines = vec!["@@ ~/.config/owo/mux.toml @@".to_string()];
+            let scope = if let Some(ref old) = existing {
+                push_mux_app_diff_lines(&mut diff_lines, '-', &id, old);
+                let old_argv = preset_argv(old);
+                format!("~/.config/owo/mux.toml · remove [mux.apps.{id}] · argv={old_argv:?}")
+            } else {
+                diff_lines.push(format!("- [mux.apps.{id}]"));
+                format!("~/.config/owo/mux.toml · remove [mux.apps.{id}]")
+            };
             Ok((
                 format!("Remove Mux App '{id}'"),
                 "mux.toml".into(),
                 "Human confirmation required before removing a [mux.apps.*] launcher from ~/.config/owo/mux.toml (0600).".into(),
-                format!("~/.config/owo/mux.toml · remove [mux.apps.{id}]"),
-                vec![
-                    "@@ ~/.config/owo/mux.toml @@".into(),
-                    format!("- [mux.apps.{id}]"),
-                ],
+                scope,
+                diff_lines,
                 true,
                 ApprovalKind::RemoveMuxApp { id },
             ))
@@ -897,4 +920,40 @@ fn now_secs() -> u64 {
 fn is_mux_apps_key(file: ConfigFile, key: &str) -> bool {
     let key = key.trim();
     file == ConfigFile::Mux && (key == "mux" || key.starts_with("mux."))
+}
+
+fn preset_argv(preset: &MuxAppPreset) -> Vec<String> {
+    let mut argv = Vec::with_capacity(1 + preset.args.len());
+    argv.push(preset.command.clone());
+    argv.extend(preset.args.iter().cloned());
+    argv
+}
+
+fn lookup_existing_mux_app(config_dir: Option<&Path>, id: &str) -> Option<MuxAppPreset> {
+    let dir = config_dir?;
+    let lkg = LkgConfigStore::new(dir, None);
+    let eff = lkg.current().ok()?;
+    eff.mux.as_ref()?.apps().get(id).cloned()
+}
+
+fn push_mux_app_diff_lines(
+    diff_lines: &mut Vec<String>,
+    prefix: char,
+    id: &str,
+    preset: &MuxAppPreset,
+) {
+    diff_lines.push(format!("{prefix} [mux.apps.{id}]"));
+    diff_lines.push(format!("{prefix} title = {:?}", preset.title));
+    diff_lines.push(format!("{prefix} command = {:?}", preset.command));
+    diff_lines.push(format!("{prefix} args = {:?}", preset.args));
+    if let Some(ref bundle_id) = preset.bundle_id {
+        diff_lines.push(format!("{prefix} bundle_id = {:?}", bundle_id));
+    }
+    if let Some(ref app_name) = preset.app_name {
+        diff_lines.push(format!("{prefix} app_name = {:?}", app_name));
+    }
+    if let Some(ref folder) = preset.folder {
+        diff_lines.push(format!("{prefix} folder = {:?}", folder));
+    }
+    diff_lines.push(format!("{prefix} dock = {}", preset.dock));
 }

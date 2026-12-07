@@ -140,6 +140,7 @@ impl UiAppState {
     #[must_use]
     pub fn new(config_dir: PathBuf, runtime_dir: PathBuf, app_search_dirs: Vec<PathBuf>) -> Self {
         let approvals = ApprovalStore::new(runtime_dir.join("approvals"))
+            .with_config_dir(config_dir.clone())
             .with_touch_id(touch_id_enabled_from_env());
         Self {
             config_dir,

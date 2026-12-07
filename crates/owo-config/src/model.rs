@@ -514,15 +514,50 @@ fn is_shell_binary(name: &str) -> bool {
     )
 }
 
-fn is_shell_exec_flag(arg: &str) -> bool {
-    if arg == "--command" || arg.starts_with("--command=") {
-        return true;
+fn is_python_binary(name: &str) -> bool {
+    matches!(name, "python" | "python2" | "python3")
+        || name
+            .strip_prefix("python3.")
+            .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit() || b == b't'))
+        || name
+            .strip_prefix("python2.")
+            .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn has_short_exec_flag(arg: &str, flag: u8) -> bool {
+    let Some(rest) = arg.strip_prefix('-') else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('-') {
+        return false;
     }
-    arg.starts_with('-')
-        && !arg.starts_with("--")
-        && arg.len() >= 2
-        && arg[1..].bytes().all(|b| b.is_ascii_alphabetic())
-        && arg[1..].contains('c')
+    // Walk leading ASCII alphabetic short-flag chars; stop once `flag` is seen (covers `-c`, `-uc`, `-c<code>`, `-e`, `-se`, `-e<code>`).
+    for b in rest.bytes() {
+        if b == flag {
+            return true;
+        }
+        if !b.is_ascii_alphabetic() {
+            return false;
+        }
+    }
+    false
+}
+
+fn is_shell_exec_flag(arg: &str) -> bool {
+    arg == "--command" || arg.starts_with("--command=") || has_short_exec_flag(arg, b'c')
+}
+
+fn inline_exec_violation(base: &str, args: &[String]) -> Option<String> {
+    if is_shell_binary(base) && args.iter().any(|a| is_shell_exec_flag(a)) {
+        return Some(format!("shell invocation ({base} -c/--command)"));
+    }
+    if is_python_binary(base) && args.iter().any(|a| has_short_exec_flag(a, b'c')) {
+        return Some(format!("inline interpreter invocation ({base} -c)"));
+    }
+    if base == "osascript" && args.iter().any(|a| has_short_exec_flag(a, b'e')) {
+        return Some("inline interpreter invocation (osascript -e)".into());
+    }
+    None
 }
 
 fn reject_shell_command_invocation(
@@ -532,17 +567,17 @@ fn reject_shell_command_invocation(
 ) -> Result<(), ConfigError> {
     let base = cmd.rsplit('/').next().unwrap_or(cmd).to_ascii_lowercase();
 
-    if is_shell_binary(&base) && args.iter().any(|a| is_shell_exec_flag(a)) {
+    if let Some(reason) = inline_exec_violation(&base, args) {
         return Err(ConfigError::SchemaViolation {
             file: "mux.toml".into(),
             json_path: json_path.into(),
             message: format!(
-                "shell invocation ({base} -c/--command) is disallowed in [mux.apps.*]; specify executable + argv directly"
+                "{reason} is disallowed in [mux.apps.*]; specify executable + argv directly"
             ),
         });
     }
 
-    // Fail closed on env: any -S/--split-string, or any shell followed later by -c/--command,
+    // Fail closed on env: any -S/--split-string, or any denied shell/interpreter inline exec
     // anywhere in argv (covers value-taking flags like -P/-u, flag clusters, and nested env).
     if base == "env" {
         let split_string = args.iter().any(|a| {
@@ -560,18 +595,15 @@ fn reject_shell_command_invocation(
                 message: "env -S/--split-string is disallowed in [mux.apps.*]".into(),
             });
         }
-        let wrapped_shell = args.iter().enumerate().find_map(|(idx, a)| {
+        let wrapped = args.iter().enumerate().find_map(|(idx, a)| {
             let target_base = a.rsplit('/').next().unwrap_or(a).to_ascii_lowercase();
-            (is_shell_binary(&target_base) && args[idx + 1..].iter().any(|r| is_shell_exec_flag(r)))
-                .then_some(target_base)
+            inline_exec_violation(&target_base, &args[idx + 1..])
         });
-        if let Some(target_base) = wrapped_shell {
+        if let Some(reason) = wrapped {
             return Err(ConfigError::SchemaViolation {
                 file: "mux.toml".into(),
                 json_path: json_path.into(),
-                message: format!(
-                    "env-wrapped shell invocation ({target_base} -c/--command) is disallowed in [mux.apps.*]"
-                ),
+                message: format!("env-wrapped {reason} is disallowed in [mux.apps.*]"),
             });
         }
     }
