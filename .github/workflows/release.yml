@@ -158,9 +158,10 @@ jobs:
           set -euo pipefail
           STAGE="dist/owo-${VERSION}-aarch64-apple-darwin"
           rm -rf dist
-          mkdir -p "$STAGE"
+          mkdir -p "$STAGE/scripts"
           cp target/release/owo target/release/owo-fetch target/release/owo-hw-broker LICENSE README.md "$STAGE/"
-          chmod 0755 "$STAGE/owo" "$STAGE/owo-fetch" "$STAGE/owo-hw-broker"
+          cp scripts/uninstall.sh "$STAGE/scripts/uninstall.sh"
+          chmod 0755 "$STAGE/owo" "$STAGE/owo-fetch" "$STAGE/owo-hw-broker" "$STAGE/scripts/uninstall.sh"
           tar -C dist -czf "dist/${ARTIFACT}" "owo-${VERSION}-aarch64-apple-darwin"
           rm -rf "$STAGE"
 
@@ -258,6 +259,12 @@ jobs:
 
           tar -C "$EXTRACT_DIR" -xzf "${VERIFY_DIR}/${ARTIFACT}"
           BIN_DIR="${EXTRACT_DIR}/owo-${VERSION}-aarch64-apple-darwin"
+          test -x "${BIN_DIR}/scripts/uninstall.sh"
+          /bin/bash -n "${BIN_DIR}/scripts/uninstall.sh"
+          UNINSTALL_VERIFY_HOME="${RUNNER_TEMP}/verify-uninstall-home"
+          mkdir -p "$UNINSTALL_VERIFY_HOME"
+          HOME="$UNINSTALL_VERIFY_HOME" /bin/bash "${BIN_DIR}/scripts/uninstall.sh" --dry-run >/dev/null
+          HOME="$UNINSTALL_VERIFY_HOME" /bin/bash "${BIN_DIR}/scripts/uninstall.sh" --purge-data --dry-run >/dev/null
           OWO_FETCH="${BIN_DIR}/owo-fetch"
           "$OWO_FETCH" --version
           "$OWO_FETCH" \
