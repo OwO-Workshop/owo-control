@@ -312,7 +312,7 @@ fn speak_config_set_canonical_v1_keys_writes_0600_toml_and_surfaces_in_get_confi
 fn speak_rpc_actions_and_permissions_enforce_allow_prompt_user_and_off_policies()
 -> Result<(), Box<dyn Error>> {
     let env = SpeakTestEnv::new("rpc")?;
-    let (calls, svc_handle) = spawn_fake_speak_service(&env.runtime_dir, 14)?;
+    let (calls, svc_handle) = spawn_fake_speak_service(&env.runtime_dir, 11)?;
 
     let ui_sock = env.runtime_dir.join("ui.sock");
     let server = UiUnixServer::bind(&ui_sock, env.ui_state(), Duration::from_secs(10))?;
@@ -412,7 +412,9 @@ fn speak_rpc_actions_and_permissions_enforce_allow_prompt_user_and_off_policies(
     ui_handle
         .join()
         .map_err(|_| "ui server thread panicked")??;
-    drop(svc_handle);
+    svc_handle
+        .join()
+        .map_err(|_| "speak service thread panicked")?;
     Ok(())
 }
 

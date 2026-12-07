@@ -679,7 +679,9 @@ const APP_JS: &str = r#"
     speakControl.permLoaded = false;
     speakControl.permApprovalRequired = false;
     speakControl.permPolicyDenied = false;
+    speakControl.permError = null;
     speakControl.actionApprovalRequired = false;
+    speakControl.actionMessage = null;
 
     const transportEl = document.getElementById('owo-transport-pill');
     if (transportEl) {
@@ -2502,7 +2504,8 @@ const APP_JS: &str = r#"
         speakControl.permPolicyDenied = true;
         speakControl.permError = err.message || 'OwO Speak service is disabled by mcp-policy.toml.';
       } else {
-        speakControl.permError = 'OwO Speak control.sock unavailable for permissions check.';
+        speakControl.permError =
+          (err && err.message) || 'OwO Speak control.sock unavailable for permissions check.';
       }
       renderSpeakPermissionsCard();
     } finally {
@@ -2547,7 +2550,10 @@ const APP_JS: &str = r#"
         renderSpeakPermissionsCard();
         return;
       }
+      speakControl.permApprovalRequired = false;
+      speakControl.permError = null;
       window.OwOUI.toast(`Opened System Settings for ${label}`, 'ok');
+      renderSpeakPermissionsCard();
     } catch (err) {
       window.OwOUI.toast(err.message || `Failed to open ${label} settings`, 'error');
     }
