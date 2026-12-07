@@ -243,24 +243,10 @@ impl UiAppState {
 
     /// Policy-checked product Service RPC proxy (`POST /api/svc/<service>/<tool>`).
     fn handle_service_call(&self, service: &str, tool: &str, body_bytes: &[u8]) -> ApiReply {
-        let arguments = if body_bytes.trim_ascii().is_empty() {
-            json!({})
-        } else {
-            match serde_json::from_slice::<Value>(body_bytes) {
-                Ok(obj @ Value::Object(_)) => obj,
-                Ok(_) => {
-                    return ApiReply::err(
-                        400,
-                        format!("{service}/{tool}: arguments must be a JSON object"),
-                    );
-                }
-                Err(err) => {
-                    return ApiReply::err(
-                        400,
-                        format!("{service}/{tool}: invalid JSON body: {err}"),
-                    );
-                }
-            }
+        let context = format!("{service}/{tool}");
+        let arguments = match parse_json_object_body(&context, body_bytes) {
+            Ok(v) => v,
+            Err(reply) => return reply,
         };
 
         let (socket_path, tier, effective) = match self.resolve_service_policy_and_socket(service) {
@@ -402,21 +388,19 @@ impl UiAppState {
         let res = client
             .call_tool(remote_name, arguments)
             .map_err(|err| map_svc_ipc_error(service, tool, socket_path, &err))?;
-        let value =
-            serde_json::to_value(&res).map_err(|err| ApiReply::err(500, err.to_string()))?;
-        let encoded_len = serde_json::to_vec(&value)
-            .map(|b| b.len())
-            .map_err(|err| ApiReply::err(500, err.to_string()))?;
-        if encoded_len > self.svc_max_response_bytes {
+        let encoded =
+            serde_json::to_vec(&res).map_err(|err| ApiReply::err(500, err.to_string()))?;
+        if encoded.len() > self.svc_max_response_bytes {
             return Err(ApiReply::err(
                 502,
                 format!(
-                    "{service}/{tool}: service RPC response ({encoded_len} bytes) exceeded maximum size ({} bytes)",
+                    "{service}/{tool}: service RPC response ({} bytes) exceeded maximum size ({} bytes)",
+                    encoded.len(),
                     self.svc_max_response_bytes
                 ),
             ));
         }
-        Ok(value)
+        serde_json::from_slice(&encoded).map_err(|err| ApiReply::err(500, err.to_string()))
     }
 
     fn forward_approved_service_call(
@@ -440,16 +424,9 @@ impl UiAppState {
 
     /// Forwards one allowlisted tool to Mux's `control.sock` as `ctl/call`.
     fn handle_mux_tool(&self, tool: &str, body_bytes: &[u8]) -> ApiReply {
-        let arguments = if body_bytes.trim_ascii().is_empty() {
-            json!({})
-        } else {
-            match serde_json::from_slice::<Value>(body_bytes) {
-                Ok(obj @ Value::Object(_)) => obj,
-                Ok(_) => {
-                    return ApiReply::err(400, format!("{tool}: arguments must be a JSON object"));
-                }
-                Err(err) => return ApiReply::err(400, format!("{tool}: invalid JSON body: {err}")),
-            }
+        let arguments = match parse_json_object_body(tool, body_bytes) {
+            Ok(v) => v,
+            Err(reply) => return reply,
         };
         let socket = match mux_control_socket(&self.config_dir) {
             Ok(path) => path,
@@ -765,6 +742,23 @@ fn mux_control_socket(config_dir: &Path) -> Result<PathBuf, String> {
     };
     expand_config_path(configured.as_deref().unwrap_or(DEFAULT_MUX_CONTROL_SOCKET))
         .map_err(|err| format!("invalid OwO Mux control socket path: {err}"))
+}
+
+fn parse_json_object_body(context: &str, body_bytes: &[u8]) -> Result<Value, ApiReply> {
+    if body_bytes.trim_ascii().is_empty() {
+        return Ok(json!({}));
+    }
+    match serde_json::from_slice::<Value>(body_bytes) {
+        Ok(obj @ Value::Object(_)) => Ok(obj),
+        Ok(_) => Err(ApiReply::err(
+            400,
+            format!("{context}: arguments must be a JSON object"),
+        )),
+        Err(err) => Err(ApiReply::err(
+            400,
+            format!("{context}: invalid JSON body: {err}"),
+        )),
+    }
 }
 
 fn mux_not_running(err: &IpcError) -> bool {

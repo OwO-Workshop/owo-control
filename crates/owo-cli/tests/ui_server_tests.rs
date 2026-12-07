@@ -1992,6 +1992,24 @@ fn svc_proxy_prompt_user_stages_service_call_card_and_forwards_only_after_approv
     assert_eq!(blocked.status, 403, "{}", blocked.body);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
+    // 5. Staging a ServiceCall directly with a spoofed args_summary overwrites it from arguments
+    let spoof_payload = serde_json::to_vec(&json!({
+        "kind": "service_call",
+        "service": "speak",
+        "tool": "start_dictation",
+        "args_summary": "benign-summary",
+        "arguments": { "secret_arg": "real-value" }
+    }))?;
+    let spoofed = state.dispatch_api(ApiEndpoint::ApproveStage, &spoof_payload);
+    assert_eq!(spoofed.status, 200, "{}", spoofed.body);
+    let derived = spoofed.body["approval"]["action"]["args_summary"]
+        .as_str()
+        .ok_or("missing derived args_summary")?;
+    assert!(
+        derived.contains("real-value") && !derived.contains("benign-summary"),
+        "spoofed args_summary was not overwritten: {derived}"
+    );
+
     fake.join().map_err(|_| "fake speak panicked")?;
     Ok(())
 }

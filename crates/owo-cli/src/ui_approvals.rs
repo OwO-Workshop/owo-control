@@ -113,6 +113,7 @@ pub enum ApprovalKind {
     ServiceCall {
         service: String,
         tool: String,
+        #[serde(default)]
         args_summary: String,
         #[serde(default = "default_empty_json_object")]
         arguments: serde_json::Value,
@@ -748,7 +749,7 @@ fn validate_and_describe(kind: ApprovalKind) -> Result<CardDescriptor, String> {
         ApprovalKind::ServiceCall {
             service,
             tool,
-            args_summary,
+            args_summary: _,
             arguments,
         } => {
             let svc = service.trim().to_string();
@@ -764,11 +765,8 @@ fn validate_and_describe(kind: ApprovalKind) -> Result<CardDescriptor, String> {
             if !arguments.is_object() {
                 return Err("service call arguments must be a JSON object".into());
             }
-            let summary_clean = if args_summary.trim().is_empty() {
-                summarize_service_args(&arguments)
-            } else {
-                truncate_utf8(args_summary.trim(), MAX_ARGS_SUMMARY_BYTES)
-            };
+            // Always derive args_summary from the actual arguments to prevent UI-redressing.
+            let summary_clean = summarize_service_args(&arguments);
             let escaped_summary = escape_diff_value(&summary_clean);
             Ok((
                 format!("Call {svc}.{tool_clean}"),
