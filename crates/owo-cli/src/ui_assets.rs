@@ -500,9 +500,6 @@ const APP_JS: &str = r#"
         btn.appendChild(el('span', 'owo-pill owo-pill--working', String(pendingCount)));
       }
       btn.addEventListener('click', () => {
-        if (state.surface === 'speak' && item.id !== 'speak') {
-          stopSpeakPolling();
-        }
         state.surface = item.id;
         document.documentElement.dataset.owoSurface = item.id;
         renderNav();
@@ -537,6 +534,8 @@ const APP_JS: &str = r#"
     state.doctor = doctorRes;
     state.approvals = approveRes && Array.isArray(approveRes.approvals) ? approveRes.approvals : [];
     mux.loaded = false;
+    speakLive.approvalRequired = false;
+    speakLive.policyDenied = false;
 
     const transportEl = document.getElementById('owo-transport-pill');
     if (transportEl) {
@@ -1501,6 +1500,7 @@ const APP_JS: &str = r#"
     inFlight: false,
     mode: 'idle',
     recordId: null,
+    lastRecordId: null,
     lastSeq: 0,
     finals: [],
     partials: new Map(),
@@ -1588,20 +1588,34 @@ const APP_JS: &str = r#"
 
   function applySpeakSnapshot(payload) {
     if (!payload || typeof payload !== 'object') {
-      return;
+      return false;
     }
+    let changed = false;
     const nextMode = payload.mode === 'meeting' || payload.mode === 'dictation' ? payload.mode : 'idle';
     const nextRecordId = typeof payload.record_id === 'string' && payload.record_id.length > 0 ? payload.record_id : null;
-    if (payload.reset === true || (nextRecordId && speakLive.recordId && nextRecordId !== speakLive.recordId)) {
+    if (
+      payload.reset === true ||
+      (nextRecordId && speakLive.lastRecordId && nextRecordId !== speakLive.lastRecordId)
+    ) {
       speakLive.finals = [];
       speakLive.partials.clear();
       speakLive.flaggedSeqs.clear();
       speakLive.lastSeq = 0;
+      changed = true;
     }
-    speakLive.mode = nextMode;
-    speakLive.recordId = nextRecordId;
+    if (speakLive.mode !== nextMode) {
+      speakLive.mode = nextMode;
+      changed = true;
+    }
+    if (speakLive.recordId !== nextRecordId) {
+      speakLive.recordId = nextRecordId;
+      changed = true;
+    }
+    if (nextRecordId) {
+      speakLive.lastRecordId = nextRecordId;
+    }
 
-    if (Array.isArray(payload.entries)) {
+    if (Array.isArray(payload.entries) && payload.entries.length > 0) {
       for (const rawEntry of payload.entries) {
         if (!rawEntry || typeof rawEntry !== 'object') {
           continue;
@@ -1621,6 +1635,7 @@ const APP_JS: &str = r#"
           const prevPartial = speakLive.partials.get(entry.speaker);
           if (prevPartial && prevPartial.seq <= entry.seq) {
             speakLive.partials.delete(entry.speaker);
+            speakLive.flaggedSeqs.delete(prevPartial.seq);
           }
           const idx = speakLive.finals.findIndex((item) => item.seq === entry.seq);
           if (idx >= 0) {
@@ -1628,22 +1643,32 @@ const APP_JS: &str = r#"
           } else {
             speakLive.finals.push(entry);
           }
+          changed = true;
         } else {
           const prevPartial = speakLive.partials.get(entry.speaker);
           if (!prevPartial || entry.seq >= prevPartial.seq) {
             speakLive.partials.set(entry.speaker, entry);
+            changed = true;
           }
         }
       }
       speakLive.finals.sort((a, b) => a.seq - b.seq);
       if (speakLive.finals.length > MAX_LIVE_TRANSCRIPT_TURNS) {
-        speakLive.finals.splice(0, speakLive.finals.length - MAX_LIVE_TRANSCRIPT_TURNS);
+        const evicted = speakLive.finals.splice(0, speakLive.finals.length - MAX_LIVE_TRANSCRIPT_TURNS);
+        for (const item of evicted) {
+          speakLive.flaggedSeqs.delete(item.seq);
+        }
       }
     }
 
-    if (nextMode === 'idle') {
+    if (nextMode === 'idle' && speakLive.partials.size > 0) {
+      for (const partial of speakLive.partials.values()) {
+        speakLive.flaggedSeqs.delete(partial.seq);
+      }
       speakLive.partials.clear();
+      changed = true;
     }
+    return changed;
   }
 
   function stopSpeakPolling() {
@@ -1671,6 +1696,7 @@ const APP_JS: &str = r#"
     speakLive.inFlight = true;
     let nextDelay = SPEAK_POLL_ACTIVE_MS;
     try {
+      const prevError = speakLive.errorMessage;
       const raw = await window.OwOUI.call('/api/svc/speak/live_snapshot', { after_seq: speakLive.lastSeq });
       if (raw && raw.approval_required) {
         speakLive.approvalRequired = true;
@@ -1679,11 +1705,26 @@ const APP_JS: &str = r#"
         renderSpeakLiveCard();
         return;
       }
+      if (raw && raw.is_error === true) {
+        const errText =
+          Array.isArray(raw.content) && raw.content[0] && typeof raw.content[0].text === 'string'
+            ? raw.content[0].text
+            : 'OwO Speak live_snapshot returned an error.';
+        speakLive.errorMessage = errText;
+        nextDelay = SPEAK_POLL_BACKOFF_MS;
+        if (prevError !== speakLive.errorMessage) {
+          renderSpeakLiveCard();
+        }
+        return;
+      }
       const snap = unwrapServicePayload(raw);
       speakLive.errorMessage = null;
-      applySpeakSnapshot(snap);
-      renderSpeakLiveCard();
+      const changed = applySpeakSnapshot(snap);
+      if (changed || prevError !== null) {
+        renderSpeakLiveCard();
+      }
     } catch (err) {
+      const prevError = speakLive.errorMessage;
       if (err && err.status === 403) {
         speakLive.policyDenied = true;
         speakLive.errorMessage = err.message || 'OwO Speak service is disabled by mcp-policy.toml.';
@@ -1693,7 +1734,9 @@ const APP_JS: &str = r#"
       }
       speakLive.errorMessage = 'Waiting for OwO Speak live transcript on control.sock...';
       nextDelay = SPEAK_POLL_BACKOFF_MS;
-      renderSpeakLiveCard();
+      if (prevError !== speakLive.errorMessage) {
+        renderSpeakLiveCard();
+      }
     } finally {
       speakLive.inFlight = false;
       if (state.surface === 'speak' && !speakLive.approvalRequired && !speakLive.policyDenied) {
@@ -1791,6 +1834,7 @@ const APP_JS: &str = r#"
       const notice = el('div', 'owo-status-row');
       notice.appendChild(el('span', 'owo-muted', speakLive.errorMessage));
       if (speakLive.approvalRequired) {
+        const noticeActions = el('div', 'owo-row');
         const approveBtn = el('button', 'owo-btn owo-btn-primary owo-btn-sm', 'Review Approval');
         approveBtn.type = 'button';
         approveBtn.addEventListener('click', () => {
@@ -1800,7 +1844,16 @@ const APP_JS: &str = r#"
           renderNav();
           refreshAll();
         });
-        notice.appendChild(approveBtn);
+        noticeActions.appendChild(approveBtn);
+        const retryBtn = el('button', 'owo-btn owo-btn-sm', 'Retry');
+        retryBtn.type = 'button';
+        retryBtn.addEventListener('click', () => {
+          speakLive.approvalRequired = false;
+          speakLive.errorMessage = null;
+          pollSpeakLive();
+        });
+        noticeActions.appendChild(retryBtn);
+        notice.appendChild(noticeActions);
       } else if (speakLive.policyDenied) {
         const retryBtn = el('button', 'owo-btn owo-btn-sm', 'Retry');
         retryBtn.type = 'button';

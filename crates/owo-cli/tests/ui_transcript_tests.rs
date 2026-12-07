@@ -597,6 +597,50 @@ const windowObj = {
             is_error: false,
           };
         }
+        if (pollStep === 3) {
+          // Empty delta while still in same meeting -> must NOT tear down viewport DOM.
+          return {
+            content: [{
+              type: 'text',
+              text: JSON.stringify({
+                mode: 'meeting',
+                record_id: 'mtg-42',
+                entries: [],
+              }),
+            }],
+            is_error: false,
+          };
+        }
+        if (pollStep === 4) {
+          // Session ends -> idle with null record_id.
+          return {
+            content: [{
+              type: 'text',
+              text: JSON.stringify({
+                mode: 'idle',
+                record_id: null,
+                entries: [],
+              }),
+            }],
+            is_error: false,
+          };
+        }
+        if (pollStep === 5) {
+          // New meeting starts -> must reset prior finals & flaggedSeqs.
+          return {
+            content: [{
+              type: 'text',
+              text: JSON.stringify({
+                mode: 'meeting',
+                record_id: 'mtg-43',
+                entries: [
+                  { seq: 1, timestamp_ms: 1733500100000, speaker: 'Me', text: 'Second meeting.', is_final: true },
+                ],
+              }),
+            }],
+            is_error: false,
+          };
+        }
         return {
           ok: false,
           status: 'prompt_user_required',
@@ -704,15 +748,42 @@ await flush();
 assert.equal(copiedTexts.length, 1);
 assert.equal(copiedTexts[0].includes('Me: Hello team, welcome.'), true);
 
-// 6. Third poll returns approval_required: true -> poller MUST stop immediately (no spam!).
+// 6. Third poll returns empty entries -> viewport DOM MUST NOT be rebuilt.
 assert.equal(timers.size, 1);
-const [secondTimerId, secondTimer] = timers.entries().next().value;
-timers.delete(secondTimerId);
-secondTimer.fn();
+const [t3Id, t3] = timers.entries().next().value;
+timers.delete(t3Id);
+t3.fn();
 await flush();
 assert.equal(liveCalls.length, 3);
 assert.equal(liveCalls[2].after_seq, 6);
+assert.equal(
+  main.findAll((e) => e.classList.contains('owo-transcript-viewport'))[0],
+  viewport,
+  'no-op poll must not tear down viewport DOM'
+);
+
+// 7. Fourth poll goes idle (record_id: null), fifth starts mtg-43 -> resets prior turns.
+const [t4Id, t4] = timers.entries().next().value;
+timers.delete(t4Id);
+t4.fn();
+await flush();
+const [t5Id, t5] = timers.entries().next().value;
+timers.delete(t5Id);
+t5.fn();
+await flush();
+turns = main.findAll((e) => e.classList.contains('owo-transcript-turn'));
+assert.equal(turns.length, 1, 'new meeting after idle must reset prior meeting turns');
+assert.equal(turns[0].findAll((e) => e.classList.contains('owo-transcript-text'))[0].textContent, 'Second meeting.');
+
+// 8. Sixth poll returns approval_required: true -> poller stops and Retry button resumes.
+assert.equal(timers.size, 1);
+const [t6Id, t6] = timers.entries().next().value;
+timers.delete(t6Id);
+t6.fn();
+await flush();
 assert.equal(timers.size, 0, 'poller must stop on approval_required to prevent card spam');
+const retryBtn = main.findAll((e) => e.tagName === 'BUTTON' && e.textContent === 'Retry')[0];
+assert.ok(retryBtn, 'expected Retry button alongside Review Approval');
 
 console.log('ALL_TRANSCRIPT_JS_TESTS_PASSED');
 "#;
