@@ -515,12 +515,18 @@ fn is_shell_binary(name: &str) -> bool {
 }
 
 fn is_python_binary(name: &str) -> bool {
-    matches!(name, "python" | "python2" | "python3")
-        || name
-            .strip_prefix("python3.")
+    let base = name
+        .strip_prefix("pythonw")
+        .or_else(|| name.strip_prefix("python"));
+    let Some(rest) = base else {
+        return false;
+    };
+    matches!(rest, "" | "2" | "3")
+        || rest
+            .strip_prefix("3.")
             .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit() || b == b't'))
-        || name
-            .strip_prefix("python2.")
+        || rest
+            .strip_prefix("2.")
             .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -583,10 +589,7 @@ fn reject_shell_command_invocation(
         let split_string = args.iter().any(|a| {
             a == "--split-string"
                 || a.starts_with("--split-string=")
-                || (a.starts_with('-')
-                    && !a.starts_with("--")
-                    && a[1..].bytes().all(|b| b.is_ascii_alphabetic())
-                    && a[1..].contains('S'))
+                || has_short_exec_flag(a, b'S')
         });
         if split_string {
             return Err(ConfigError::SchemaViolation {

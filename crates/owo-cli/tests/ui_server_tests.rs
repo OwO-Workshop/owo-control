@@ -2195,5 +2195,35 @@ dock = true
         "expected removed command in UI stage diff_lines: {rm_diff:?}"
     );
 
+    // Bidi override characters in preset fields must be escaped in diff_lines and scope.
+    let bidi_body = serde_json::to_vec(&json!({
+        "kind": "set_mux_app",
+        "id": "editor",
+        "preset": {
+            "title": "Safe\u{202E}Title",
+            "command": "/Applications/NewEditor.app",
+            "args": ["--arg\u{202E}spoof"],
+            "dock": true
+        }
+    }))?;
+    let bidi_reply = state.dispatch_api(ApiEndpoint::ApproveStage, &bidi_body);
+    assert_eq!(bidi_reply.status, 200, "{}", bidi_reply.body);
+    let bidi_text = serde_json::to_string(&bidi_reply.body["approval"]["diff_lines"])?;
+    assert!(
+        !bidi_text.contains('\u{202E}'),
+        "raw RLO leaked into diff_lines: {bidi_text}"
+    );
+    assert!(
+        bidi_text.to_ascii_lowercase().contains("\\u{202e}"),
+        "expected escaped RLO in diff_lines: {bidi_text}"
+    );
+    let bidi_scope = bidi_reply.body["approval"]["scope"]
+        .as_str()
+        .ok_or("missing bidi scope")?;
+    assert!(
+        !bidi_scope.contains('\u{202E}'),
+        "raw RLO leaked into scope: {bidi_scope}"
+    );
+
     Ok(())
 }

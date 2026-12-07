@@ -969,6 +969,8 @@ fn mux_apps_rejects_python_and_osascript_inline_exec_but_allows_scripts() {
         ("/opt/homebrew/bin/python3.12", vec!["-uc", "print(1)"]),
         ("/opt/homebrew/bin/python3.13t", vec!["-cprint(1)"]),
         ("/usr/bin/python2.7", vec!["-Bc", "print 1"]),
+        ("/usr/bin/pythonw3", vec!["-c", "print(1)"]),
+        ("/usr/bin/env", vec!["-Spython3 -c id"]),
         (
             "/usr/bin/osascript",
             vec!["-e", "do shell script \"whoami\""],

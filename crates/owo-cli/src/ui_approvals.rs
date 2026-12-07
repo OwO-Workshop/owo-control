@@ -723,17 +723,19 @@ fn validate_and_describe(
             push_mux_app_diff_lines(&mut diff_lines, '+', &id, &preset);
 
             let (summary, scope) = if let Some(ref old) = existing {
-                let old_argv = preset_argv(old);
+                let old_argv = escape_diff_value(&format!("{:?}", preset_argv(old)));
+                let new_argv = escape_diff_value(&format!("{argv:?}"));
                 (
                     "Human confirmation required before replacing an executable [mux.apps.*] launcher in ~/.config/owo/mux.toml (0600).".into(),
                     format!(
-                        "~/.config/owo/mux.toml · [mux.apps.{id}] · replaces={old_argv:?} -> argv={argv:?}"
+                        "~/.config/owo/mux.toml · [mux.apps.{id}] · replaces={old_argv} -> argv={new_argv}"
                     ),
                 )
             } else {
+                let new_argv = escape_diff_value(&format!("{argv:?}"));
                 (
                     "Human confirmation required before registering an executable [mux.apps.*] launcher in ~/.config/owo/mux.toml (0600).".into(),
-                    format!("~/.config/owo/mux.toml · [mux.apps.{id}] · argv={argv:?}"),
+                    format!("~/.config/owo/mux.toml · [mux.apps.{id}] · argv={new_argv}"),
                 )
             };
 
@@ -753,8 +755,8 @@ fn validate_and_describe(
             let mut diff_lines = vec!["@@ ~/.config/owo/mux.toml @@".to_string()];
             let scope = if let Some(ref old) = existing {
                 push_mux_app_diff_lines(&mut diff_lines, '-', &id, old);
-                let old_argv = preset_argv(old);
-                format!("~/.config/owo/mux.toml · remove [mux.apps.{id}] · argv={old_argv:?}")
+                let old_argv = escape_diff_value(&format!("{:?}", preset_argv(old)));
+                format!("~/.config/owo/mux.toml · remove [mux.apps.{id}] · argv={old_argv}")
             } else {
                 diff_lines.push(format!("- [mux.apps.{id}]"));
                 format!("~/.config/owo/mux.toml · remove [mux.apps.{id}]")
@@ -943,17 +945,35 @@ fn push_mux_app_diff_lines(
     preset: &MuxAppPreset,
 ) {
     diff_lines.push(format!("{prefix} [mux.apps.{id}]"));
-    diff_lines.push(format!("{prefix} title = {:?}", preset.title));
-    diff_lines.push(format!("{prefix} command = {:?}", preset.command));
-    diff_lines.push(format!("{prefix} args = {:?}", preset.args));
+    diff_lines.push(format!(
+        "{prefix} title = {}",
+        escape_diff_value(&format!("{:?}", preset.title))
+    ));
+    diff_lines.push(format!(
+        "{prefix} command = {}",
+        escape_diff_value(&format!("{:?}", preset.command))
+    ));
+    diff_lines.push(format!(
+        "{prefix} args = {}",
+        escape_diff_value(&format!("{:?}", preset.args))
+    ));
     if let Some(ref bundle_id) = preset.bundle_id {
-        diff_lines.push(format!("{prefix} bundle_id = {:?}", bundle_id));
+        diff_lines.push(format!(
+            "{prefix} bundle_id = {}",
+            escape_diff_value(&format!("{bundle_id:?}"))
+        ));
     }
     if let Some(ref app_name) = preset.app_name {
-        diff_lines.push(format!("{prefix} app_name = {:?}", app_name));
+        diff_lines.push(format!(
+            "{prefix} app_name = {}",
+            escape_diff_value(&format!("{app_name:?}"))
+        ));
     }
     if let Some(ref folder) = preset.folder {
-        diff_lines.push(format!("{prefix} folder = {:?}", folder));
+        diff_lines.push(format!(
+            "{prefix} folder = {}",
+            escape_diff_value(&format!("{folder:?}"))
+        ));
     }
     diff_lines.push(format!("{prefix} dock = {}", preset.dock));
 }
