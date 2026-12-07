@@ -20,8 +20,10 @@ use owo_config::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::discovery::is_valid_service_name;
 use crate::touch_id::{LocalAuthPresenceVerifier, PresenceVerifier};
 use crate::ui_assets::normalize_theme_preset;
+use crate::ui_guard::is_valid_tool_name;
 
 /// Error prefix returned when the optional Touch ID / device-owner human-presence check fails
 /// or is cancelled (the approval card remains `Pending`).
@@ -54,6 +56,31 @@ pub const ALLOWED_POLICY_SERVICES: [&str; 7] = [
 /// Strict allowlist of MCP policy tiers.
 pub const ALLOWED_POLICY_MODES: [&str; 4] = ["off", "read-only", "prompt-user", "allow"];
 
+/// Maximum byte length of a `ServiceCall` argument summary shown on a Micro-Approval Card.
+const MAX_ARGS_SUMMARY_BYTES: usize = 512;
+
+fn default_empty_json_object() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+/// Formats a compact, length-bounded summary of JSON arguments for a `ServiceCall` approval card.
+#[must_use]
+pub fn summarize_service_args(args: &serde_json::Value) -> String {
+    let raw = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
+    truncate_utf8(&raw, MAX_ARGS_SUMMARY_BYTES)
+}
+
+fn truncate_utf8(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &raw[..end])
+}
+
 /// Privileged action staged for human Micro-Approval Card confirmation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -83,6 +110,21 @@ pub enum ApprovalKind {
     RemoveMuxApp {
         id: String,
     },
+    ServiceCall {
+        service: String,
+        tool: String,
+        #[serde(default)]
+        args_summary: String,
+        #[serde(default = "default_empty_json_object")]
+        arguments: serde_json::Value,
+    },
+}
+
+/// Outcome of resolving a Micro-Approval Card, including any forwarded Service RPC result.
+#[derive(Debug, Clone)]
+pub struct ApprovalResolution {
+    pub card: ApprovalCard,
+    pub service_result: Option<serde_json::Value>,
 }
 
 /// Lifecycle state of a Micro-Approval Card.
@@ -364,6 +406,31 @@ impl ApprovalStore {
         decision: ApprovalDecision,
         config_dir: &Path,
     ) -> Result<ApprovalCard, String> {
+        let resolution = self.resolve_with_service_caller(
+            id,
+            decision,
+            config_dir,
+            |service, tool, _| {
+                Err(format!(
+                    "cannot forward approved service call '{service}/{tool}' without UI runtime context"
+                ))
+            },
+        )?;
+        Ok(resolution.card)
+    }
+
+    /// Applies or denies a `Pending` Micro-Approval Card, forwarding approved [`ApprovalKind::ServiceCall`]
+    /// cards through `call_service` only after human confirmation and lock/Touch ID checks pass.
+    pub fn resolve_with_service_caller<F>(
+        &self,
+        id: &str,
+        decision: ApprovalDecision,
+        config_dir: &Path,
+        call_service: F,
+    ) -> Result<ApprovalResolution, String>
+    where
+        F: FnOnce(&str, &str, &serde_json::Value) -> Result<serde_json::Value, String>,
+    {
         let mut verified_preview: Option<ApprovalCard> = None;
         if decision == ApprovalDecision::Approve && self.require_touch_id_for_high_risk {
             let preview = self.load_card_readonly(id)?;
@@ -392,6 +459,7 @@ impl ApprovalStore {
             ));
         }
 
+        let mut service_result = None;
         match decision {
             ApprovalDecision::Deny => {
                 card.status = ApprovalStatus::Denied;
@@ -417,14 +485,28 @@ impl ApprovalStore {
                         ));
                     }
                 }
-                // Mark resolved on disk before or immediately after applying to eliminate replay on crash.
-                let outcome = apply_approved_action(&normalized_action, config_dir)?;
+                let outcome = match &normalized_action {
+                    ApprovalKind::ServiceCall {
+                        service,
+                        tool,
+                        arguments,
+                        ..
+                    } => {
+                        let res = call_service(service, tool, arguments)?;
+                        service_result = Some(res);
+                        format!("forwarded service RPC {service}/{tool}")
+                    }
+                    other => apply_approved_action(other, config_dir)?,
+                };
                 card.status = ApprovalStatus::Approved;
                 card.result_message = Some(outcome);
                 self.save_card(&card)?;
             }
         }
-        Ok(card)
+        Ok(ApprovalResolution {
+            card,
+            service_result,
+        })
     }
 
     fn prune_old_cards(&self) {
@@ -664,6 +746,50 @@ fn validate_and_describe(kind: ApprovalKind) -> Result<CardDescriptor, String> {
                 ApprovalKind::RemoveMuxApp { id },
             ))
         }
+        ApprovalKind::ServiceCall {
+            service,
+            tool,
+            args_summary: _,
+            arguments,
+        } => {
+            let svc = service.trim().to_string();
+            let tool_clean = tool.trim().to_string();
+            if !is_valid_service_name(&svc)
+                || matches!(svc.as_str(), "control" | "config" | "harness")
+            {
+                return Err(format!("invalid or built-in OwO service '{service}'"));
+            }
+            if !is_valid_tool_name(&tool_clean) {
+                return Err(format!("invalid OwO service tool '{tool}'"));
+            }
+            if !arguments.is_object() {
+                return Err("service call arguments must be a JSON object".into());
+            }
+            // Always derive args_summary from the actual arguments to prevent UI-redressing.
+            let summary_clean = summarize_service_args(&arguments);
+            let escaped_summary = escape_diff_value(&summary_clean);
+            Ok((
+                format!("Call {svc}.{tool_clean}"),
+                format!("svc:{svc}"),
+                format!(
+                    "Human confirmation required before forwarding Service RPC '{tool_clean}' to OwO service '{svc}'."
+                ),
+                format!("service={svc} · tool={tool_clean}"),
+                vec![
+                    format!("@@ /api/svc/{svc}/{tool_clean} @@"),
+                    format!("+ service = \"{svc}\""),
+                    format!("+ tool = \"{tool_clean}\""),
+                    format!("+ args = {escaped_summary}"),
+                ],
+                true,
+                ApprovalKind::ServiceCall {
+                    service: svc,
+                    tool: tool_clean,
+                    args_summary: summary_clean,
+                    arguments,
+                },
+            ))
+        }
     }
 }
 
@@ -733,6 +859,9 @@ fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<Str
                 "removed [mux.apps.{id}] from ~/.config/owo/mux.toml"
             ))
         }
+        ApprovalKind::ServiceCall { service, tool, .. } => Err(format!(
+            "service call '{service}/{tool}' must be resolved via resolve_with_service_caller"
+        )),
     }
 }
 

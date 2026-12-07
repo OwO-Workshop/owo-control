@@ -26,6 +26,9 @@ pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src '
 /// Route prefix forwarding one OwO Mux settings tool to Mux's `control.sock` as `ctl/call`.
 pub const MUX_TOOL_PREFIX: &str = "/api/svc/mux/";
 
+/// Route prefix forwarding a policy-checked product Service RPC v1 call (`POST /api/svc/<service>/<tool>`).
+pub const SVC_TOOL_PREFIX: &str = "/api/svc/";
+
 /// OwO Mux control tools the `mux` surface may call; Mux re-validates every argument.
 pub const MUX_SETTINGS_TOOLS: [&str; 12] = [
     "get_settings",
@@ -221,7 +224,7 @@ pub struct Request<'a> {
 }
 
 /// Validated API endpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiEndpoint {
     Status,
     ConfigGet,
@@ -238,6 +241,11 @@ pub enum ApiEndpoint {
     Bye,
     /// One allowlisted OwO Mux control tool from [`MUX_SETTINGS_TOOLS`].
     MuxTool(&'static str),
+    /// Policy-checked product Service RPC proxy call (`POST /api/svc/<service>/<tool>`).
+    ServiceCall {
+        service: String,
+        tool: String,
+    },
 }
 
 /// Validated route returned by [`route`].
@@ -354,6 +362,7 @@ pub fn route(req: &Request<'_>, mode: TransportMode<'_>) -> Result<Route, Denial
             (Method::Post, "/api/approve/confirm") => (ApiEndpoint::ApproveConfirm, true),
             (Method::Post, "/api/bye") => (ApiEndpoint::Bye, true),
             (Method::Post, _) if path.starts_with(MUX_TOOL_PREFIX) => (mux_tool(path)?, true),
+            (Method::Post, _) if path.starts_with(SVC_TOOL_PREFIX) => (svc_tool(path)?, true),
             (Method::Get | Method::Post, _) => return Err(Denial::NotFound),
             (Method::Other, _) => return Err(Denial::MethodNotAllowed),
         };
@@ -392,6 +401,34 @@ fn mux_tool(path: &str) -> Result<ApiEndpoint, Denial> {
         .find(|tool| **tool == name)
         .map(|tool| ApiEndpoint::MuxTool(tool))
         .ok_or(Denial::NotFound)
+}
+
+/// Validates a strict underscore Service RPC tool identifier (`^[a-z0-9_]{1,64}$`).
+#[must_use]
+pub fn is_valid_tool_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn svc_tool(path: &str) -> Result<ApiEndpoint, Denial> {
+    let rest = path.get(SVC_TOOL_PREFIX.len()..).unwrap_or_default();
+    let Some((service, tool)) = rest.split_once('/') else {
+        return Err(Denial::NotFound);
+    };
+    if tool.contains('/')
+        || !crate::discovery::is_valid_service_name(service)
+        || !is_valid_tool_name(tool)
+    {
+        return Err(Denial::NotFound);
+    }
+    Ok(ApiEndpoint::ServiceCall {
+        service: service.to_string(),
+        tool: tool.to_string(),
+    })
 }
 
 /// Validates Host (anti-DNS-rebinding) and Origin headers according to active transport.
