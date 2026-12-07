@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use owo_config::default_config_dir;
+use owo_config::{current_euid, default_config_dir};
 use owo_hw_broker::{
     BrokerServerConfig, HardwareBroker, LAUNCH_AGENT_LABEL, LaunchAgentPaths, MacOsSerialTransport,
     MacOsVialHidTransport, OWO_PAD_DEFAULT_PID, OWO_PAD_DEFAULT_VID, SystemLaunchctlRunner,
-    VIAL_USAGE, VIAL_USAGE_PAGE, VialDeviceFilter, current_uid, default_approvals_dir,
+    VIAL_USAGE, VIAL_USAGE_PAGE, VialDeviceFilter, default_approvals_dir,
     default_broker_socket_path, enumerate_serial_ports, enumerate_vial_devices,
     install_launch_agent, render_launch_agent_plist, select_terminal_serial_ports,
     serve_broker_until, uninstall_launch_agent,
@@ -91,7 +91,7 @@ fn run_install_agent(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("failed to resolve current executable: {e}"))?,
     };
     let paths = LaunchAgentPaths::from_env().map_err(|e| e.to_string())?;
-    let uid = current_uid();
+    let uid = current_euid();
 
     if dry_run {
         let xml = render_launch_agent_plist(&binary_path, &paths).map_err(|e| e.to_string())?;
@@ -127,7 +127,7 @@ fn run_uninstall_agent(args: &[String]) -> Result<(), String> {
     }
 
     let paths = LaunchAgentPaths::from_env().map_err(|e| e.to_string())?;
-    let uid = current_uid();
+    let uid = current_euid();
     if dry_run {
         println!("# Command: /bin/launchctl bootout gui/{uid}/{LAUNCH_AGENT_LABEL}");
         println!("# Remove: {}", paths.plist_path.display());

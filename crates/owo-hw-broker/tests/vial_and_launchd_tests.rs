@@ -16,7 +16,7 @@ use owo_hw_broker::{
     OWO_PAD_DEFAULT_PID, OWO_PAD_DEFAULT_VID, VIAL_HID_REPORT_LEN, VIAL_MAX_BUFFER_BYTES,
     VIAL_USAGE, VIAL_USAGE_PAGE, VialDeviceFilter, VialDeviceInfo, install_launch_agent,
     render_launch_agent_plist, serve_broker_until, transact_vial_report, uninstall_launch_agent,
-    vial_get_keycode, vial_get_macro_buffer, vial_set_macro_buffer, xml_escape,
+    vial_get_keycode, vial_get_macro_buffer, vial_set_macro_buffer,
 };
 use owo_ipc::RpcClient;
 use serde_json::{Value, json};
@@ -296,9 +296,15 @@ fn vial_writes_require_approval_and_succeed_once_approved_including_macro_and_ee
         assert_eq!(libc::flock(fd, libc::LOCK_EX), 0);
         File::from_raw_fd(fd)
     };
-    let wrote = parse_tool_json(&client.call_tool("owo_hardware_vial_set_keymap", set_args)?)?;
+    let wrote =
+        parse_tool_json(&client.call_tool("owo_hardware_vial_set_keymap", set_args.clone())?)?;
     assert_eq!(wrote["ok"], json!(true));
     assert_eq!(wrote["keycode"], json!(0x006B));
+    // Replaying the same consumed card ID must fail even while lock is held!
+    let Err(replay_err) = client.call_tool("owo_hardware_vial_set_keymap", set_args) else {
+        return Err("replaying a consumed approval card must be rejected".into());
+    };
+    assert!(replay_err.to_string().contains("approval required"));
     // SAFETY: `lock_file.as_raw_fd()` is valid; release lock before continuing.
     unsafe {
         let _ = libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
@@ -489,8 +495,9 @@ fn launch_agent_install_generates_valid_plist_bootstraps_and_uninstall_removes_i
     // Non-absolute binary path is rejected
     assert!(render_launch_agent_plist(Path::new("owo-hw-broker"), &paths).is_err());
 
-    // XML escaping protects special characters
-    assert_eq!(xml_escape("a&b<c>\"'"), "a&amp;b&lt;c&gt;&quot;&apos;");
+    // XML escaping protects special characters in rendered plist
+    let special_xml = render_launch_agent_plist(Path::new("/tmp/a&b<c>\"'"), &paths)?;
+    assert!(special_xml.contains("/tmp/a&amp;b&lt;c&gt;&quot;&apos;"));
 
     // Install writes plist, creates 0700 log dir, and calls bootout + bootstrap
     let installed = install_launch_agent(&bin, &paths, 501, &runner)?;
@@ -506,8 +513,8 @@ fn launch_agent_install_generates_valid_plist_bootstraps_and_uninstall_removes_i
     assert!(xml.contains(LAUNCH_AGENT_LABEL));
     assert!(xml.contains("<key>KeepAlive</key>"));
     assert!(xml.contains("<true/>"));
-    assert!(xml.contains(&paths.stdout_log.to_string_lossy().to_string()));
-    assert!(xml.contains(&paths.stderr_log.to_string_lossy().to_string()));
+    assert!(xml.contains("hw-broker.out.log"));
+    assert!(xml.contains("hw-broker.err.log"));
 
     // Validate generated XML plist with macOS `plutil -lint`
     let lint = Command::new("/usr/bin/plutil")

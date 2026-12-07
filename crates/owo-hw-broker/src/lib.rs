@@ -12,15 +12,14 @@ pub mod serial;
 pub mod server;
 pub mod vial;
 
-pub use approval::{default_approvals_dir, verify_vial_write_approval};
+pub use approval::{default_approvals_dir, verify_and_consume_vial_write_approval};
 pub use broker::{
     HARDWARE_SERVICE_NAME, HardwareBroker, is_forbidden_hardware_action, safe_hardware_tools,
 };
 pub use error::BrokerError;
 pub use launchd::{
-    LAUNCH_AGENT_LABEL, LAUNCH_AGENT_PLIST_TEMPLATE, LaunchAgentPaths, LaunchctlRunner,
-    SystemLaunchctlRunner, current_uid, install_launch_agent, render_launch_agent_plist,
-    uninstall_launch_agent, xml_escape,
+    LAUNCH_AGENT_LABEL, LaunchAgentPaths, LaunchctlRunner, SystemLaunchctlRunner,
+    install_launch_agent, render_launch_agent_plist, uninstall_launch_agent,
 };
 pub use protocol::{
     DecodedWireFrame, OWO_PROTOCOL_MAX_COBS_BYTES, OWO_PROTOCOL_MAX_RAW_FRAME_BYTES,
@@ -36,14 +35,9 @@ pub use serial::{
 pub use server::{BrokerExitReason, BrokerServerConfig, serve_broker_until};
 pub use vial::{
     MacOsVialHidTransport, MockVialHidTransport, OWO_PAD_DEFAULT_PID, OWO_PAD_DEFAULT_VID,
-    VIA_CMD_DYNAMIC_KEYMAP_GET_BUFFER, VIA_CMD_DYNAMIC_KEYMAP_GET_KEYCODE,
-    VIA_CMD_DYNAMIC_KEYMAP_GET_LAYER_COUNT, VIA_CMD_DYNAMIC_KEYMAP_MACRO_GET_BUFFER,
-    VIA_CMD_DYNAMIC_KEYMAP_MACRO_GET_BUFFER_SIZE, VIA_CMD_DYNAMIC_KEYMAP_MACRO_SET_BUFFER,
-    VIA_CMD_DYNAMIC_KEYMAP_SET_KEYCODE, VIA_CMD_EEPROM_RESET, VIA_CMD_GET_PROTOCOL_VERSION,
-    VIAL_DEFAULT_TIMEOUT_MS, VIAL_HID_REPORT_LEN, VIAL_MACRO_CHUNK_MAX_BYTES,
-    VIAL_MAX_BUFFER_BYTES, VIAL_USAGE, VIAL_USAGE_PAGE, VialDeviceFilter, VialDeviceInfo,
-    VialHidTransport, enumerate_vial_devices, transact_vial_report, vial_get_keycode,
-    vial_get_keymap_buffer, vial_get_layer_count, vial_get_macro_buffer,
-    vial_get_macro_buffer_size, vial_get_protocol_version, vial_reset_eeprom, vial_set_keycode,
+    VIAL_DEFAULT_TIMEOUT_MS, VIAL_HID_REPORT_LEN, VIAL_MAX_BUFFER_BYTES, VIAL_USAGE,
+    VIAL_USAGE_PAGE, VialDeviceFilter, VialDeviceInfo, VialHidTransport, enumerate_vial_devices,
+    transact_vial_report, vial_get_keycode, vial_get_keymap_buffer, vial_get_layer_count,
+    vial_get_macro_buffer, vial_get_protocol_version, vial_reset_eeprom, vial_set_keycode,
     vial_set_macro_buffer,
 };

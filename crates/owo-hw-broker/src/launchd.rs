@@ -4,11 +4,11 @@
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_config::ensure_secure_dir;
 
@@ -18,8 +18,10 @@ use crate::error::BrokerError;
 pub const LAUNCH_AGENT_LABEL: &str = "dev.constdecimalserrno.owo-hw-broker";
 
 /// Checked-in LaunchAgent plist template bundled at compile time.
-pub const LAUNCH_AGENT_PLIST_TEMPLATE: &str =
+const LAUNCH_AGENT_PLIST_TEMPLATE: &str =
     include_str!("../../../launchd/dev.constdecimalserrno.owo-hw-broker.plist");
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Resolved host paths for the user's `owo-hw-broker` LaunchAgent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,8 +29,6 @@ pub struct LaunchAgentPaths {
     pub launch_agents_dir: PathBuf,
     pub plist_path: PathBuf,
     pub log_dir: PathBuf,
-    pub stdout_log: PathBuf,
-    pub stderr_log: PathBuf,
 }
 
 impl LaunchAgentPaths {
@@ -38,14 +38,10 @@ impl LaunchAgentPaths {
         let launch_agents_dir = home_dir.join("Library").join("LaunchAgents");
         let plist_path = launch_agents_dir.join(format!("{LAUNCH_AGENT_LABEL}.plist"));
         let log_dir = home_dir.join("Library").join("Logs").join("owo");
-        let stdout_log = log_dir.join("hw-broker.out.log");
-        let stderr_log = log_dir.join("hw-broker.err.log");
         Self {
             launch_agents_dir,
             plist_path,
             log_dir,
-            stdout_log,
-            stderr_log,
         }
     }
 
@@ -61,9 +57,7 @@ impl LaunchAgentPaths {
     }
 }
 
-/// Escapes XML special characters for safe embedding inside a `<string>` plist element.
-#[must_use]
-pub fn xml_escape(raw: &str) -> String {
+fn xml_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -130,13 +124,6 @@ impl LaunchctlRunner for SystemLaunchctlRunner {
     }
 }
 
-/// Returns the current effective Unix UID for `launchctl gui/<uid>` domain targeting.
-#[must_use]
-pub fn current_uid() -> u32 {
-    // SAFETY: `libc::geteuid` is thread-safe and infallible.
-    unsafe { libc::geteuid() }
-}
-
 fn ensure_launch_agents_dir(dir: &Path) -> Result<(), BrokerError> {
     if let Ok(meta) = fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -167,7 +154,11 @@ fn write_plist_atomic(plist_path: &Path, contents: &str) -> Result<(), BrokerErr
     let parent = plist_path.parent().ok_or_else(|| {
         BrokerError::InvalidArg(format!("invalid plist path: {}", plist_path.display()))
     })?;
-    let tmp_path = parent.join(format!(".{LAUNCH_AGENT_LABEL}.{}.tmp", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".{LAUNCH_AGENT_LABEL}.{}.{seq}.tmp",
+        std::process::id()
+    ));
     let c_tmp = CString::new(tmp_path.as_os_str().as_bytes())
         .map_err(|_| BrokerError::InvalidArg("plist temp path contains NUL byte".into()))?;
     // SAFETY: `c_tmp` is a valid NUL-terminated C string; `O_CREAT | O_EXCL | O_NOFOLLOW` refuses symlinks.
@@ -186,6 +177,16 @@ fn write_plist_atomic(plist_path: &Path, contents: &str) -> Result<(), BrokerErr
     }
     // SAFETY: `raw_fd` is a newly opened, valid file descriptor owned by `file`.
     let mut file = unsafe { File::from_raw_fd(raw_fd) };
+    // SAFETY: `file.as_raw_fd()` is valid; enforce 0644 regardless of process umask.
+    let chmod_rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o644) };
+    if chmod_rc != 0 {
+        let source = std::io::Error::last_os_error();
+        let _ = fs::remove_file(&tmp_path);
+        return Err(BrokerError::Io {
+            path: tmp_path,
+            source,
+        });
+    }
     if let Err(source) = file
         .write_all(contents.as_bytes())
         .and_then(|()| file.sync_all())
@@ -196,7 +197,6 @@ fn write_plist_atomic(plist_path: &Path, contents: &str) -> Result<(), BrokerErr
             source,
         });
     }
-    let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644));
     fs::rename(&tmp_path, plist_path).map_err(|source| {
         let _ = fs::remove_file(&tmp_path);
         BrokerError::Io {

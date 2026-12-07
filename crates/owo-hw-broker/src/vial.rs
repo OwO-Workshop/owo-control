@@ -26,7 +26,7 @@ pub const VIAL_USAGE: u16 = 0x61;
 pub const VIAL_HID_REPORT_LEN: usize = 32;
 
 /// Maximum payload bytes carried in one VIA macro/keymap buffer chunk (`32 - 4` header bytes).
-pub const VIAL_MACRO_CHUNK_MAX_BYTES: usize = 28;
+const VIAL_MACRO_CHUNK_MAX_BYTES: usize = 28;
 
 /// Hard upper bound on macro or keymap buffer bytes read or written in a single RPC call.
 pub const VIAL_MAX_BUFFER_BYTES: usize = 1024;
@@ -35,15 +35,15 @@ pub const VIAL_MAX_BUFFER_BYTES: usize = 1024;
 pub const VIAL_DEFAULT_TIMEOUT_MS: u64 = 1500;
 
 /// VIA Raw HID command IDs (QMK/Vial protocol).
-pub const VIA_CMD_GET_PROTOCOL_VERSION: u8 = 0x01;
-pub const VIA_CMD_DYNAMIC_KEYMAP_GET_KEYCODE: u8 = 0x04;
-pub const VIA_CMD_DYNAMIC_KEYMAP_SET_KEYCODE: u8 = 0x05;
-pub const VIA_CMD_EEPROM_RESET: u8 = 0x0A;
-pub const VIA_CMD_DYNAMIC_KEYMAP_MACRO_GET_BUFFER_SIZE: u8 = 0x0D;
-pub const VIA_CMD_DYNAMIC_KEYMAP_MACRO_GET_BUFFER: u8 = 0x0E;
-pub const VIA_CMD_DYNAMIC_KEYMAP_MACRO_SET_BUFFER: u8 = 0x0F;
-pub const VIA_CMD_DYNAMIC_KEYMAP_GET_LAYER_COUNT: u8 = 0x11;
-pub const VIA_CMD_DYNAMIC_KEYMAP_GET_BUFFER: u8 = 0x12;
+const VIA_CMD_GET_PROTOCOL_VERSION: u8 = 0x01;
+const VIA_CMD_DYNAMIC_KEYMAP_GET_KEYCODE: u8 = 0x04;
+const VIA_CMD_DYNAMIC_KEYMAP_SET_KEYCODE: u8 = 0x05;
+const VIA_CMD_EEPROM_RESET: u8 = 0x0A;
+const VIA_CMD_DYNAMIC_KEYMAP_MACRO_GET_BUFFER_SIZE: u8 = 0x0D;
+const VIA_CMD_DYNAMIC_KEYMAP_MACRO_GET_BUFFER: u8 = 0x0E;
+const VIA_CMD_DYNAMIC_KEYMAP_MACRO_SET_BUFFER: u8 = 0x0F;
+const VIA_CMD_DYNAMIC_KEYMAP_GET_LAYER_COUNT: u8 = 0x11;
+const VIA_CMD_DYNAMIC_KEYMAP_GET_BUFFER: u8 = 0x12;
 
 /// USB VID/PID and HID Usage Page/Usage filter matching an OwO Pad Vial interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,9 +102,6 @@ pub trait VialHidTransport: Send {
 
     /// Sends one Raw HID output report and waits up to `timeout` for the matching input report.
     fn transact(&mut self, request: &[u8], timeout: Duration) -> Result<Vec<u8>, BrokerError>;
-
-    /// Drops any cached device handle cleanly.
-    fn disconnect(&mut self);
 }
 
 /// Sends a bounded 32-byte VIA/Vial report and validates response length and command echo.
@@ -181,6 +178,45 @@ pub fn vial_get_keycode(
     Ok(u16::from_be_bytes([rep[4], rep[5]]))
 }
 
+fn read_chunked_buffer(
+    transport: &mut dyn VialHidTransport,
+    cmd: u8,
+    offset: u16,
+    size: u16,
+    timeout: Duration,
+    label: &str,
+) -> Result<Vec<u8>, BrokerError> {
+    let total = usize::from(size);
+    if total > VIAL_MAX_BUFFER_BYTES {
+        return Err(BrokerError::VialPacketTooLarge {
+            actual: total,
+            max: VIAL_MAX_BUFFER_BYTES,
+        });
+    }
+    if u32::from(offset) + u32::from(size) > u32::from(u16::MAX) {
+        return Err(BrokerError::InvalidArg(format!(
+            "offset + size exceeds 16-bit {label} space"
+        )));
+    }
+
+    let mut out = Vec::with_capacity(total);
+    let mut cursor = 0usize;
+    while cursor < total {
+        let chunk_len = (total - cursor).min(VIAL_MACRO_CHUNK_MAX_BYTES);
+        let chunk_offset = offset.saturating_add(cursor as u16);
+        let [off_hi, off_lo] = chunk_offset.to_be_bytes();
+        let mut req = [0u8; VIAL_HID_REPORT_LEN];
+        req[0] = cmd;
+        req[1] = off_hi;
+        req[2] = off_lo;
+        req[3] = chunk_len as u8;
+        let rep = transact_vial_report(transport, &req, timeout)?;
+        out.extend_from_slice(&rep[4..4 + chunk_len]);
+        cursor += chunk_len;
+    }
+    Ok(out)
+}
+
 /// Reads a bounded slice of the dynamic keymap buffer (`0x12`) in <= 28-byte chunks.
 pub fn vial_get_keymap_buffer(
     transport: &mut dyn VialHidTransport,
@@ -191,35 +227,14 @@ pub fn vial_get_keymap_buffer(
     if size == 0 {
         return Err(BrokerError::InvalidArg("size must be >= 1".into()));
     }
-    let total = usize::from(size);
-    if total > VIAL_MAX_BUFFER_BYTES {
-        return Err(BrokerError::VialPacketTooLarge {
-            actual: total,
-            max: VIAL_MAX_BUFFER_BYTES,
-        });
-    }
-    if u32::from(offset) + u32::from(size) > u32::from(u16::MAX) {
-        return Err(BrokerError::InvalidArg(
-            "offset + size exceeds 16-bit keymap buffer space".into(),
-        ));
-    }
-
-    let mut out = Vec::with_capacity(total);
-    let mut cursor = 0usize;
-    while cursor < total {
-        let chunk_len = (total - cursor).min(VIAL_MACRO_CHUNK_MAX_BYTES);
-        let chunk_offset = offset.saturating_add(cursor as u16);
-        let [off_hi, off_lo] = chunk_offset.to_be_bytes();
-        let mut req = [0u8; VIAL_HID_REPORT_LEN];
-        req[0] = VIA_CMD_DYNAMIC_KEYMAP_GET_BUFFER;
-        req[1] = off_hi;
-        req[2] = off_lo;
-        req[3] = chunk_len as u8;
-        let rep = transact_vial_report(transport, &req, timeout)?;
-        out.extend_from_slice(&rep[4..4 + chunk_len]);
-        cursor += chunk_len;
-    }
-    Ok(out)
+    read_chunked_buffer(
+        transport,
+        VIA_CMD_DYNAMIC_KEYMAP_GET_BUFFER,
+        offset,
+        size,
+        timeout,
+        "keymap buffer",
+    )
 }
 
 /// Writes a single keycode at `(layer, row, col)` (`0x05`).
@@ -243,8 +258,7 @@ pub fn vial_set_keycode(
     Ok(u16::from_be_bytes([rep[4], rep[5]]))
 }
 
-/// Reads the device's macro buffer capacity in bytes (`0x0D`).
-pub fn vial_get_macro_buffer_size(
+fn vial_get_macro_buffer_size(
     transport: &mut dyn VialHidTransport,
     timeout: Duration,
 ) -> Result<u16, BrokerError> {
@@ -269,34 +283,14 @@ pub fn vial_get_macro_buffer(
             .saturating_sub(offset)
             .min(VIAL_MAX_BUFFER_BYTES as u16),
     };
-    let total = usize::from(size);
-    if total > VIAL_MAX_BUFFER_BYTES {
-        return Err(BrokerError::VialPacketTooLarge {
-            actual: total,
-            max: VIAL_MAX_BUFFER_BYTES,
-        });
-    }
-    if u32::from(offset) + u32::from(size) > u32::from(u16::MAX) {
-        return Err(BrokerError::InvalidArg(
-            "offset + size exceeds 16-bit macro buffer space".into(),
-        ));
-    }
-
-    let mut out = Vec::with_capacity(total);
-    let mut cursor = 0usize;
-    while cursor < total {
-        let chunk_len = (total - cursor).min(VIAL_MACRO_CHUNK_MAX_BYTES);
-        let chunk_offset = offset.saturating_add(cursor as u16);
-        let [off_hi, off_lo] = chunk_offset.to_be_bytes();
-        let mut req = [0u8; VIAL_HID_REPORT_LEN];
-        req[0] = VIA_CMD_DYNAMIC_KEYMAP_MACRO_GET_BUFFER;
-        req[1] = off_hi;
-        req[2] = off_lo;
-        req[3] = chunk_len as u8;
-        let rep = transact_vial_report(transport, &req, timeout)?;
-        out.extend_from_slice(&rep[4..4 + chunk_len]);
-        cursor += chunk_len;
-    }
+    let out = read_chunked_buffer(
+        transport,
+        VIA_CMD_DYNAMIC_KEYMAP_MACRO_GET_BUFFER,
+        offset,
+        size,
+        timeout,
+        "macro buffer",
+    )?;
     Ok((buffer_size, out))
 }
 
@@ -317,6 +311,12 @@ pub fn vial_set_macro_buffer(
         return Err(BrokerError::InvalidArg(
             "offset + data.len() exceeds 16-bit macro buffer space".into(),
         ));
+    }
+    if data.is_empty() {
+        if !transport.is_connected() {
+            return Err(BrokerError::VialDisconnected("device not connected".into()));
+        }
+        return Ok(0);
     }
 
     let mut cursor = 0usize;
@@ -473,15 +473,23 @@ impl Drop for OwnedCf {
     }
 }
 
-struct OwnedHidManager(IOHIDManagerRef);
+const CF_RUN_LOOP_RUN_FINISHED: i32 = 1;
+const CF_RUN_LOOP_RUN_TIMED_OUT: i32 = 4;
+
+struct OwnedHidManager {
+    raw: IOHIDManagerRef,
+    opened: bool,
+}
 
 impl Drop for OwnedHidManager {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` is an owned `IOHIDManagerRef`.
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` is an owned `IOHIDManagerRef`; only close if `IOHIDManagerOpen` succeeded.
             unsafe {
-                let _ = IOHIDManagerClose(self.0, IO_HID_OPTIONS_TYPE_NONE);
-                CFRelease(self.0.cast::<c_void>());
+                if self.opened {
+                    let _ = IOHIDManagerClose(self.raw, IO_HID_OPTIONS_TYPE_NONE);
+                }
+                CFRelease(self.raw.cast::<c_void>());
             }
         }
     }
@@ -606,7 +614,10 @@ unsafe fn open_matching_hid_manager(
                 "IOHIDManagerCreate returned null".into(),
             ));
         }
-        let owned_mgr = OwnedHidManager(mgr);
+        let mut owned_mgr = OwnedHidManager {
+            raw: mgr,
+            opened: false,
+        };
 
         let dict = CFDictionaryCreateMutable(
             ptr::null(),
@@ -638,13 +649,14 @@ unsafe fn open_matching_hid_manager(
             CFDictionarySetValue(dict, cf_k.as_ptr(), cf_v.as_ptr());
         }
 
-        IOHIDManagerSetDeviceMatching(owned_mgr.0, owned_dict.as_ptr());
-        let rc = IOHIDManagerOpen(owned_mgr.0, IO_HID_OPTIONS_TYPE_NONE);
+        IOHIDManagerSetDeviceMatching(owned_mgr.raw, owned_dict.as_ptr());
+        let rc = IOHIDManagerOpen(owned_mgr.raw, IO_HID_OPTIONS_TYPE_NONE);
         if rc != IO_RETURN_SUCCESS {
             return Err(BrokerError::VialDisconnected(format!(
                 "IOHIDManagerOpen returned 0x{rc:08x}"
             )));
         }
+        owned_mgr.opened = true;
         Ok(owned_mgr)
     }
 }
@@ -658,7 +670,7 @@ pub fn enumerate_vial_devices(filter: VialDeviceFilter) -> Vec<VialDeviceInfo> {
         let Ok(mgr) = open_matching_hid_manager(filter) else {
             return found;
         };
-        let raw_set = IOHIDManagerCopyDevices(mgr.0);
+        let raw_set = IOHIDManagerCopyDevices(mgr.raw);
         let Some(owned_set) = OwnedCf::new(raw_set) else {
             return found;
         };
@@ -704,7 +716,7 @@ extern "C" fn hid_input_report_callback(
     // and `report` is valid for `report_length` bytes as guaranteed by IOKit.
     unsafe {
         let waiter = &mut *context.cast::<InputReportWaiter>();
-        let len = (report_length as usize).min(VIAL_HID_REPORT_LEN + 1);
+        let len = (report_length as usize).min(VIAL_HID_REPORT_LEN);
         let slice = std::slice::from_raw_parts(report, len);
         if slice.first().copied() == Some(waiter.expected_cmd) {
             waiter.received = Some(slice.to_vec());
@@ -760,7 +772,7 @@ impl VialHidTransport for MacOsVialHidTransport {
         // callback is unregistered + unscheduled before stack teardown.
         unsafe {
             let mgr = open_matching_hid_manager(self.filter)?;
-            let raw_set = IOHIDManagerCopyDevices(mgr.0);
+            let raw_set = IOHIDManagerCopyDevices(mgr.raw);
             let Some(owned_set) = OwnedCf::new(raw_set) else {
                 return Err(BrokerError::VialDisconnected(
                     "no matching HID devices".into(),
@@ -826,7 +838,11 @@ impl VialHidTransport for MacOsVialHidTransport {
                     if remaining.is_zero() {
                         break;
                     }
-                    let _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, remaining.as_secs_f64(), 1);
+                    let status =
+                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, remaining.as_secs_f64(), 1);
+                    if status == CF_RUN_LOOP_RUN_FINISHED || status == CF_RUN_LOOP_RUN_TIMED_OUT {
+                        break;
+                    }
                 }
             }
 
@@ -851,8 +867,6 @@ impl VialHidTransport for MacOsVialHidTransport {
                 .ok_or(BrokerError::Timeout(timeout.as_millis() as u64))
         }
     }
-
-    fn disconnect(&mut self) {}
 }
 
 // --- In-memory fake OwO Pad HID device for tests ---
@@ -872,8 +886,6 @@ pub struct MockVialHidTransport {
     pub macro_buffer: Vec<u8>,
     pub force_timeout: bool,
     pub oversize_response: bool,
-    pub write_count: usize,
-    pub eeprom_reset_count: usize,
 }
 
 impl Default for MockVialHidTransport {
@@ -903,8 +915,6 @@ impl Default for MockVialHidTransport {
             macro_buffer: vec![0u8; 256],
             force_timeout: false,
             oversize_response: false,
-            write_count: 0,
-            eeprom_reset_count: 0,
         }
     }
 }
@@ -990,7 +1000,6 @@ impl VialHidTransport for MockVialHidTransport {
                 let idx = self.keymap_index(layer, row, col)?;
                 let kc = u16::from_be_bytes([request[4], request[5]]);
                 self.keymap[idx] = kc;
-                self.write_count += 1;
                 rep[1..6].copy_from_slice(&request[1..6]);
             }
             VIA_CMD_DYNAMIC_KEYMAP_GET_BUFFER => {
@@ -1024,14 +1033,11 @@ impl VialHidTransport for MockVialHidTransport {
                     ));
                 }
                 self.macro_buffer[offset..offset + size].copy_from_slice(&request[4..4 + size]);
-                self.write_count += 1;
                 rep[1..4].copy_from_slice(&request[1..4]);
             }
             VIA_CMD_EEPROM_RESET => {
                 self.keymap = self.default_keymap.clone();
                 self.macro_buffer.fill(0);
-                self.write_count += 1;
-                self.eeprom_reset_count += 1;
             }
             other => {
                 return Err(BrokerError::Transport(format!(
@@ -1040,9 +1046,5 @@ impl VialHidTransport for MockVialHidTransport {
             }
         }
         Ok(rep)
-    }
-
-    fn disconnect(&mut self) {
-        self.connected = false;
     }
 }

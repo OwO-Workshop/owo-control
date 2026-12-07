@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -10,7 +11,7 @@ use owo_ipc::{
 };
 use serde_json::{Value, json};
 
-use crate::approval::verify_vial_write_approval;
+use crate::approval::verify_and_consume_vial_write_approval;
 use crate::error::BrokerError;
 use crate::protocol::{
     build_avatar_set_command, build_card_clear_command, build_card_show_command,
@@ -41,11 +42,16 @@ pub fn is_forbidden_hardware_action(raw_name: &str) -> bool {
         || lower.contains("asset.delete")
 }
 
+struct VialState<H: VialHidTransport> {
+    transport: H,
+    consumed_approvals: HashMap<String, u64>,
+}
+
 /// Thread-safe, zero-network Service RPC v1 hardware broker multiplexing concurrent clients
 /// cleanly over OwO Terminal USB CDC (`VID 0x303A` Port 2) and OwO Pad Vial Raw HID (`0xFF60`/`0x61`).
 pub struct HardwareBroker<T: HardwareTransport, H: VialHidTransport = MacOsVialHidTransport> {
     transport: Mutex<T>,
-    vial: Mutex<H>,
+    vial: Mutex<VialState<H>>,
     vial_timeout: Duration,
     approvals_dir: Option<PathBuf>,
     started_at: Instant,
@@ -80,7 +86,10 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
     ) -> Self {
         Self {
             transport: Mutex::new(transport),
-            vial: Mutex::new(vial),
+            vial: Mutex::new(VialState {
+                transport: vial,
+                consumed_approvals: HashMap::new(),
+            }),
             vial_timeout,
             approvals_dir,
             started_at: Instant::now(),
@@ -88,13 +97,6 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
             active_clients: AtomicUsize::new(0),
             commands_served: AtomicU64::new(0),
         }
-    }
-
-    /// Configures the Concept C approvals directory checked before executing Vial HID writes.
-    #[must_use]
-    pub fn with_approvals_dir(mut self, approvals_dir: PathBuf) -> Self {
-        self.approvals_dir = Some(approvals_dir);
-        self
     }
 
     /// Marks activity right now (resets the idle auto-exit clock).
@@ -163,11 +165,6 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
 
             // OwO Pad Vial HID write tools (approval-gated via #14 ServiceCall approval cards)
             "vial_set_keymap" | "vial_set_macro_buffer" | "vial_reset_eeprom" => {
-                verify_vial_write_approval(
-                    self.approvals_dir.as_deref(),
-                    action,
-                    &params.arguments,
-                )?;
                 self.dispatch_vial_write(action, &params.arguments)?
             }
 
@@ -207,8 +204,8 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
 
         match action {
             "vial_get_protocol_version" => {
-                let version = vial_get_protocol_version(&mut *guard, timeout)?;
-                let device = guard.device_info();
+                let version = vial_get_protocol_version(&mut guard.transport, timeout)?;
+                let device = guard.transport.device_info();
                 Ok(json!({
                     "ok": true,
                     "protocol_version": version,
@@ -216,17 +213,19 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
                 }))
             }
             "vial_get_layer_count" => {
-                let layer_count = vial_get_layer_count(&mut *guard, timeout)?;
+                let layer_count = vial_get_layer_count(&mut guard.transport, timeout)?;
                 Ok(json!({
                     "ok": true,
                     "layer_count": layer_count,
                 }))
             }
             "vial_get_keymap" => {
-                if arguments.get("offset").is_some() || arguments.get("size").is_some() {
+                if arguments.get("offset").is_some_and(|v| !v.is_null())
+                    || arguments.get("size").is_some_and(|v| !v.is_null())
+                {
                     let offset = parse_optional_u16(arguments, "offset")?.unwrap_or(0);
                     let size = parse_required_u16(arguments, "size")?;
-                    let data = vial_get_keymap_buffer(&mut *guard, offset, size, timeout)?;
+                    let data = vial_get_keymap_buffer(&mut guard.transport, offset, size, timeout)?;
                     Ok(json!({
                         "ok": true,
                         "offset": offset,
@@ -237,7 +236,7 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
                     let layer = parse_required_u8(arguments, "layer")?;
                     let row = parse_required_u8(arguments, "row")?;
                     let col = parse_required_u8(arguments, "col")?;
-                    let keycode = vial_get_keycode(&mut *guard, layer, row, col, timeout)?;
+                    let keycode = vial_get_keycode(&mut guard.transport, layer, row, col, timeout)?;
                     Ok(json!({
                         "ok": true,
                         "layer": layer,
@@ -251,7 +250,7 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
                 let offset = parse_optional_u16(arguments, "offset")?.unwrap_or(0);
                 let size = parse_optional_u16(arguments, "size")?;
                 let (buffer_size, data) =
-                    vial_get_macro_buffer(&mut *guard, offset, size, timeout)?;
+                    vial_get_macro_buffer(&mut guard.transport, offset, size, timeout)?;
                 Ok(json!({
                     "ok": true,
                     "buffer_size": buffer_size,
@@ -266,6 +265,12 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
     fn dispatch_vial_write(&self, action: &str, arguments: &Value) -> Result<Value, BrokerError> {
         let mut guard = self.vial.lock().map_err(|_| BrokerError::LockPoisoned)?;
         let timeout = self.vial_timeout;
+        verify_and_consume_vial_write_approval(
+            self.approvals_dir.as_deref(),
+            action,
+            arguments,
+            &mut guard.consumed_approvals,
+        )?;
 
         match action {
             "vial_set_keymap" => {
@@ -273,7 +278,8 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
                 let row = parse_required_u8(arguments, "row")?;
                 let col = parse_required_u8(arguments, "col")?;
                 let keycode = parse_required_u16(arguments, "keycode")?;
-                let applied = vial_set_keycode(&mut *guard, layer, row, col, keycode, timeout)?;
+                let applied =
+                    vial_set_keycode(&mut guard.transport, layer, row, col, keycode, timeout)?;
                 Ok(json!({
                     "ok": true,
                     "layer": layer,
@@ -285,7 +291,7 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
             "vial_set_macro_buffer" => {
                 let offset = parse_optional_u16(arguments, "offset")?.unwrap_or(0);
                 let data = parse_byte_array(arguments, "data")?;
-                let written = vial_set_macro_buffer(&mut *guard, offset, &data, timeout)?;
+                let written = vial_set_macro_buffer(&mut guard.transport, offset, &data, timeout)?;
                 Ok(json!({
                     "ok": true,
                     "offset": offset,
@@ -302,7 +308,7 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
                         "vial_reset_eeprom requires confirm == \"RESET_EEPROM\"".into(),
                     ));
                 }
-                vial_reset_eeprom(&mut *guard, timeout)?;
+                vial_reset_eeprom(&mut guard.transport, timeout)?;
                 Ok(json!({
                     "ok": true,
                     "eeprom_reset": true,
@@ -323,12 +329,8 @@ fn parse_required_u8(args: &Value, key: &str) -> Result<u8, BrokerError> {
 }
 
 fn parse_required_u16(args: &Value, key: &str) -> Result<u16, BrokerError> {
-    let raw = args
-        .get(key)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| BrokerError::InvalidArg(format!("missing or invalid integer '{key}'")))?;
-    u16::try_from(raw)
-        .map_err(|_| BrokerError::InvalidArg(format!("'{key}' ({raw}) out of u16 range")))
+    parse_optional_u16(args, key)?
+        .ok_or_else(|| BrokerError::InvalidArg(format!("missing or invalid integer '{key}'")))
 }
 
 fn parse_optional_u16(args: &Value, key: &str) -> Result<Option<u16>, BrokerError> {
@@ -589,7 +591,10 @@ impl<T: HardwareTransport, H: VialHidTransport> ServiceHandler for HardwareBroke
         };
         let (vial_connected, vial_device) = {
             let guard = self.vial.lock().map_err(|_| IpcError::LockPoisoned)?;
-            (guard.is_connected(), guard.device_info())
+            (
+                guard.transport.is_connected(),
+                guard.transport.device_info(),
+            )
         };
         let status = if connected || vial_connected {
             HealthStatus::Ok
