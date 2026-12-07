@@ -345,7 +345,9 @@ impl McpGateway {
     /// - `--service` filter only intersects (narrows), never widens beyond policy.
     /// - `speak` defaults strictly to `off`.
     /// - `config` and `harness` expose strictly read-only tools (zero writes, zero execution).
-    /// - Non-overridable hard denials strip destructive hardware/speak/mux actions.
+    /// - Non-overridable hard denials strip forbidden speak/mux/maker actions, while privileged
+    ///   hardware actions (`system_factory_wipe`, `espflash`, Vial writes) always stage `prompt-user`
+    ///   high-risk Micro-Approval Cards.
     fn resolve_allowed_tools(&self) -> BTreeMap<String, ResolvedTool> {
         let mut tools = BTreeMap::new();
         let Ok(effective) = self.lkg.current() else {
