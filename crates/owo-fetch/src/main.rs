@@ -18,8 +18,8 @@ fn main() -> ExitCode {
 fn usage() -> &'static str {
     "owo-fetch — Zone B2 isolated zero-TCC downloader & Zone B3 air-gap verifier\n\n\
 Usage:\n\
-  owo-fetch --from-file <path> (--sha256 <hex> | --sha256sums <file>) [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--team-id <id>] [--verify-stapler] [--slsa-bundle <path>] [--entitlements-policy <zone-b1|zone-b2>] [--json]\n\
-  owo-fetch --url <https-url>  (--sha256 <hex> | --sha256sums <file>) [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--team-id <id>] [--verify-stapler] [--slsa-bundle <path>] [--entitlements-policy <zone-b1|zone-b2>] [--json]\n\
+  owo-fetch --from-file <path> (--sha256 <hex> | --sha256sums <file>) [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--team-id <id>] [--verify-stapler] [--slsa-bundle <path>] [--slsa-repo <repo>] [--entitlements-policy <zone-b1|zone-b2>] [--json]\n\
+  owo-fetch --url <https-url>  (--sha256 <hex> | --sha256sums <file>) [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--team-id <id>] [--verify-stapler] [--slsa-bundle <path>] [--slsa-repo <repo>] [--entitlements-policy <zone-b1|zone-b2>] [--json]\n\
   owo-fetch verify-url <https-url>\n\
   owo-fetch --version | --help\n"
 }
@@ -61,6 +61,7 @@ fn run() -> Result<(), String> {
     let mut expected_team_id: Option<String> = None;
     let mut verify_stapler = false;
     let mut slsa_bundle: Option<PathBuf> = None;
+    let mut slsa_repo: Option<String> = None;
     let mut entitlement_policy: Option<EntitlementPolicy> = None;
     let mut as_json = false;
 
@@ -119,6 +120,14 @@ fn run() -> Result<(), String> {
                         .ok_or("--slsa-bundle requires a .sigstore.json path")?,
                 ));
             }
+            "--slsa-repo" => {
+                i += 1;
+                slsa_repo = Some(
+                    args.get(i)
+                        .ok_or("--slsa-repo requires a repo name (e.g. OwO-Workshop/owo-control)")?
+                        .clone(),
+                );
+            }
             "--entitlements-policy" => {
                 i += 1;
                 let raw = args
@@ -157,6 +166,10 @@ fn run() -> Result<(), String> {
         }
     };
 
+    if slsa_repo.is_some() && slsa_bundle.is_none() {
+        return Err("--slsa-repo requires --slsa-bundle <path>".into());
+    }
+
     let report = run_fetch(&FetchRequest {
         source,
         digest,
@@ -166,6 +179,7 @@ fn run() -> Result<(), String> {
         expected_team_id,
         verify_stapler,
         slsa_bundle,
+        slsa_repo,
         entitlement_policy,
     })
     .map_err(|e| e.to_string())?;

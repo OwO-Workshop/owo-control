@@ -9,13 +9,43 @@ permissions:
   contents: read
 
 jobs:
+  # NOTE: Switch to OwO-Workshop/.github/.github/workflows/verify-version-sync.yml@main
+  # once OwO-Workshop/.github#2 lands.
+  verify-version-sync:
+    name: Verify Version Sync
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Verify workspace Cargo.toml version consistency
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re, sys, tomllib
+
+          with open("Cargo.toml", "rb") as f:
+              cargo = tomllib.load(f)
+
+          pkg_ver = cargo.get("workspace", {}).get("package", {}).get("version")
+          if not pkg_ver or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?", pkg_ver):
+              sys.exit(f"Invalid or missing [workspace.package].version: {pkg_ver!r}")
+
+          deps = cargo.get("workspace", {}).get("dependencies", {})
+          for crate_name in ("owo-config", "owo-ipc"):
+              dep = deps.get(crate_name, {})
+              dep_ver = dep.get("version") if isinstance(dep, dict) else dep
+              if dep_ver != pkg_ver:
+                  sys.exit(f"Version mismatch: [workspace.package].version={pkg_ver!r} != {crate_name}={dep_ver!r}")
+
+          print(f"OK: workspace Cargo.toml versions synced at {pkg_ver}")
+          PY
+
   verify:
     name: Verify (Apple Silicon macOS)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
       - name: Run CI checks (Rust + zero-network audit + owo ui)

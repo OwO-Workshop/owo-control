@@ -46,6 +46,7 @@ pub struct FetchRequest {
     pub expected_team_id: Option<String>,
     pub verify_stapler: bool,
     pub slsa_bundle: Option<PathBuf>,
+    pub slsa_repo: Option<String>,
     pub entitlement_policy: Option<EntitlementPolicy>,
 }
 
@@ -71,7 +72,9 @@ pub fn run_fetch(req: &FetchRequest) -> Result<FetchReport, FetchError> {
         expected_team_id: req.expected_team_id.clone(),
         check_stapler: req.verify_stapler,
         slsa_bundle: req.slsa_bundle.clone(),
+        slsa_repo: req.slsa_repo.clone(),
         entitlement_policy: req.entitlement_policy,
+        stage_root: Some(stage_root.clone()),
     };
 
     match &req.source {

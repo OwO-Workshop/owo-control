@@ -5,9 +5,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_fetch::{
-    DigestSpec, EntitlementPolicy, FetchError, FetchRequest, FetchSource, ValidatedUrl,
-    lint_entitlements_plist, parse_codesign_team_id, parse_sha256sums, run_fetch, sha256_hex,
-    verify_codesign, verify_entitlements, verify_slsa_bundle_str,
+    DigestSpec, EntitlementPolicy, FetchError, FetchRequest, FetchSource,
+    GITHUB_ACTIONS_OIDC_ISSUER, ValidatedUrl, lint_entitlements_plist, parse_codesign_team_id,
+    parse_sha256sums, run_fetch, sha256_hex, verify_codesign, verify_entitlements,
+    verify_slsa_bundle_str, verify_slsa_bundle_str_with_repo,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -170,6 +171,7 @@ fn air_gap_from_file_verifies_safe_owo_pkg_and_commits_0600()
         expected_team_id: None,
         verify_stapler: false,
         slsa_bundle: None,
+        slsa_repo: None,
         entitlement_policy: None,
     })?;
 
@@ -209,6 +211,7 @@ fn air_gap_rejects_checksum_mismatch_symlinks_and_unsafe_tar_entries()
         expected_team_id: None,
         verify_stapler: false,
         slsa_bundle: None,
+        slsa_repo: None,
         entitlement_policy: None,
     });
     assert!(matches!(err, Err(FetchError::ChecksumMismatch { .. })));
@@ -226,6 +229,7 @@ fn air_gap_rejects_checksum_mismatch_symlinks_and_unsafe_tar_entries()
         expected_team_id: None,
         verify_stapler: false,
         slsa_bundle: None,
+        slsa_repo: None,
         entitlement_policy: None,
     });
     assert!(matches!(err_link, Err(FetchError::SymlinkRefused(_))));
@@ -246,6 +250,7 @@ fn air_gap_rejects_checksum_mismatch_symlinks_and_unsafe_tar_entries()
         expected_team_id: None,
         verify_stapler: false,
         slsa_bundle: None,
+        slsa_repo: None,
         entitlement_policy: None,
     });
     assert!(matches!(err_sym, Err(FetchError::UnsafeArchive { .. })));
@@ -267,6 +272,7 @@ fn air_gap_rejects_checksum_mismatch_symlinks_and_unsafe_tar_entries()
         expected_team_id: None,
         verify_stapler: false,
         slsa_bundle: None,
+        slsa_repo: None,
         entitlement_policy: None,
     });
     assert!(matches!(err_trav, Err(FetchError::UnsafeArchive { .. })));
@@ -287,6 +293,7 @@ fn https_fetch_rejects_disallowed_url_before_network() -> Result<(), Box<dyn std
         expected_team_id: None,
         verify_stapler: false,
         slsa_bundle: None,
+        slsa_repo: None,
         entitlement_policy: None,
     });
     assert!(matches!(err, Err(FetchError::DisallowedUrl { .. })));
@@ -346,10 +353,37 @@ fn build_valid_sigstore_bundle(
     subject_sha256: &str,
     predicate_type: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let key_path = work_dir.join("ec-key.pem");
-    let cert_der_path = work_dir.join("cert.der");
-    let pae_path = work_dir.join("pae.bin");
-    let sig_path = work_dir.join("pae.sig");
+    build_sigstore_bundle_with_cert_ext(
+        work_dir,
+        subject_name,
+        subject_sha256,
+        predicate_type,
+        Some(
+            "https://github.com/OwO-Workshop/owo-control/.github/workflows/release.yml@refs/tags/v0.1.0",
+        ),
+        Some(GITHUB_ACTIONS_OIDC_ISSUER),
+        Some("https://github.com/OwO-Workshop/owo-control"),
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sigstore_bundle_with_cert_ext(
+    work_dir: &Path,
+    subject_name: &str,
+    subject_sha256: &str,
+    predicate_type: &str,
+    san_uri: Option<&str>,
+    oidc_issuer: Option<&str>,
+    source_repo_uri: Option<&str>,
+    use_v1_issuer_oid: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let key_path = work_dir.join(format!("ec-key-{seq}.pem"));
+    let ext_path = work_dir.join(format!("cert-ext-{seq}.cnf"));
+    let cert_der_path = work_dir.join(format!("cert-{seq}.der"));
+    let pae_path = work_dir.join(format!("pae-{seq}.bin"));
+    let sig_path = work_dir.join(format!("pae-{seq}.sig"));
 
     let gen_key = Command::new("/usr/bin/openssl")
         .args([
@@ -364,12 +398,41 @@ fn build_valid_sigstore_bundle(
         .status()?;
     assert!(gen_key.success(), "openssl ecparam failed");
 
+    let mut ext_lines = vec![
+        "[req]".to_string(),
+        "distinguished_name = dn".to_string(),
+        "x509_extensions = v3_ext".to_string(),
+        "prompt = no".to_string(),
+        "[dn]".to_string(),
+        "CN = owo-test-slsa".to_string(),
+        "[v3_ext]".to_string(),
+        "basicConstraints = CA:FALSE".to_string(),
+    ];
+    if let Some(uri) = san_uri {
+        ext_lines.push(format!("subjectAltName = URI:{uri}"));
+    }
+    if let Some(issuer) = oidc_issuer {
+        if use_v1_issuer_oid {
+            ext_lines.push(format!("1.3.6.1.4.1.57264.1.1 = ASN1:UTF8String:{issuer}"));
+        } else {
+            ext_lines.push(format!("1.3.6.1.4.1.57264.1.8 = ASN1:UTF8String:{issuer}"));
+        }
+    }
+    if let Some(repo_uri) = source_repo_uri {
+        ext_lines.push(format!(
+            "1.3.6.1.4.1.57264.1.12 = ASN1:UTF8String:{repo_uri}"
+        ));
+    }
+    fs::write(&ext_path, ext_lines.join("\n"))?;
+
     let gen_cert = Command::new("/usr/bin/openssl")
         .args(["req", "-new", "-x509", "-key"])
         .arg(&key_path)
+        .arg("-config")
+        .arg(&ext_path)
         .args(["-outform", "DER", "-out"])
         .arg(&cert_der_path)
-        .args(["-days", "1", "-subj", "/CN=owo-test-slsa"])
+        .args(["-days", "1"])
         .status()?;
     assert!(gen_cert.success(), "openssl req x509 failed");
 
@@ -653,6 +716,7 @@ fn entitlements_lint_enforces_zone_b1_zero_network_and_zone_b2_exception()
         expected_team_id: None,
         verify_stapler: false,
         slsa_bundle: None,
+        slsa_repo: None,
         entitlement_policy: Some(EntitlementPolicy::ZoneB2Fetcher),
     })?;
     assert_eq!(report.verification.codesign_verified, Some(true));
@@ -762,6 +826,7 @@ fn slsa_sigstore_bundle_verifies_valid_and_rejects_failure_modes()
         expected_team_id: None,
         verify_stapler: false,
         slsa_bundle: Some(bundle_path.clone()),
+        slsa_repo: Some("OwO-Workshop/owo-control".into()),
         entitlement_policy: None,
     })?;
     assert_eq!(report.verification.slsa_verified, Some(true));
@@ -776,6 +841,7 @@ fn slsa_sigstore_bundle_verifies_valid_and_rejects_failure_modes()
         expected_team_id: None,
         verify_stapler: false,
         slsa_bundle: Some(root.join("does-not-exist.sigstore.json")),
+        slsa_repo: Some("OwO-Workshop/owo-control".into()),
         entitlement_policy: None,
     });
     assert!(missing_err.is_err());
@@ -792,9 +858,225 @@ fn slsa_sigstore_bundle_verifies_valid_and_rejects_failure_modes()
         expected_team_id: None,
         verify_stapler: false,
         slsa_bundle: Some(sym_bundle),
+        slsa_repo: Some("OwO-Workshop/owo-control".into()),
         entitlement_policy: None,
     });
     assert!(matches!(sym_err, Err(FetchError::SymlinkRefused(_))));
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn slsa_sigstore_bundle_pins_fulcio_oidc_issuer_and_repo_identity()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = test_temp_dir("slsa-identity")?;
+    let payload = b"release tarball payload\n";
+    let expected_sha = sha256_hex(payload);
+
+    // 1. Valid Fulcio v2 issuer + OwO-Workshop/owo-control SAN URI passes.
+    let valid_v2 = build_sigstore_bundle_with_cert_ext(
+        &root,
+        "owo-0.1.0-aarch64-apple-darwin.tar.gz",
+        &expected_sha,
+        "https://slsa.dev/provenance/v1",
+        Some(
+            "https://github.com/OwO-Workshop/owo-control/.github/workflows/release.yml@refs/tags/v0.1.0",
+        ),
+        Some(GITHUB_ACTIONS_OIDC_ISSUER),
+        Some("https://github.com/OwO-Workshop/owo-control"),
+        false,
+    )?;
+    assert!(
+        verify_slsa_bundle_str_with_repo(&valid_v2, &expected_sha, Some("owo-control")).is_ok()
+    );
+
+    // 2. Valid Fulcio v1 issuer OID (1.3.6.1.4.1.57264.1.1) also passes.
+    let valid_v1 = build_sigstore_bundle_with_cert_ext(
+        &root,
+        "owo-0.1.0-aarch64-apple-darwin.tar.gz",
+        &expected_sha,
+        "https://slsa.dev/provenance/v1",
+        Some(
+            "https://github.com/OwO-Workshop/owo-control/.github/workflows/release.yml@refs/tags/v0.1.0",
+        ),
+        Some(GITHUB_ACTIONS_OIDC_ISSUER),
+        None,
+        true,
+    )?;
+    assert!(
+        verify_slsa_bundle_str_with_repo(&valid_v1, &expected_sha, Some("owo-control")).is_ok()
+    );
+
+    // 2b. Reusable OwO-Workshop/.github workflow SAN with sourceRepositoryURI proving owo-control passes.
+    let valid_reusable = build_sigstore_bundle_with_cert_ext(
+        &root,
+        "owo-0.1.0-aarch64-apple-darwin.tar.gz",
+        &expected_sha,
+        "https://slsa.dev/provenance/v1",
+        Some(
+            "https://github.com/OwO-Workshop/.github/.github/workflows/attest-and-verify-release.yml@refs/heads/main",
+        ),
+        Some(GITHUB_ACTIONS_OIDC_ISSUER),
+        Some("https://github.com/OwO-Workshop/owo-control"),
+        false,
+    )?;
+    assert!(
+        verify_slsa_bundle_str_with_repo(&valid_reusable, &expected_sha, Some("owo-control"))
+            .is_ok()
+    );
+
+    // 3. Wrong OIDC issuer fails closed.
+    let wrong_issuer = build_sigstore_bundle_with_cert_ext(
+        &root,
+        "owo-0.1.0-aarch64-apple-darwin.tar.gz",
+        &expected_sha,
+        "https://slsa.dev/provenance/v1",
+        Some(
+            "https://github.com/OwO-Workshop/owo-control/.github/workflows/release.yml@refs/tags/v0.1.0",
+        ),
+        Some("https://accounts.google.com"),
+        Some("https://github.com/OwO-Workshop/owo-control"),
+        false,
+    )?;
+    assert!(matches!(
+        verify_slsa_bundle_str_with_repo(&wrong_issuer, &expected_sha, Some("owo-control")),
+        Err(FetchError::SlsaVerificationFailed(_))
+    ));
+
+    // 4. Missing Fulcio OIDC issuer extension fails closed.
+    let missing_issuer = build_sigstore_bundle_with_cert_ext(
+        &root,
+        "owo-0.1.0-aarch64-apple-darwin.tar.gz",
+        &expected_sha,
+        "https://slsa.dev/provenance/v1",
+        Some(
+            "https://github.com/OwO-Workshop/owo-control/.github/workflows/release.yml@refs/tags/v0.1.0",
+        ),
+        None,
+        Some("https://github.com/OwO-Workshop/owo-control"),
+        false,
+    )?;
+    assert!(matches!(
+        verify_slsa_bundle_str(&missing_issuer, &expected_sha),
+        Err(FetchError::SlsaVerificationFailed(_))
+    ));
+
+    // 5. Wrong GitHub org fails closed even under default policy.
+    let wrong_org = build_sigstore_bundle_with_cert_ext(
+        &root,
+        "owo-0.1.0-aarch64-apple-darwin.tar.gz",
+        &expected_sha,
+        "https://slsa.dev/provenance/v1",
+        Some(
+            "https://github.com/evil-org/owo-control/.github/workflows/release.yml@refs/tags/v0.1.0",
+        ),
+        Some(GITHUB_ACTIONS_OIDC_ISSUER),
+        Some("https://github.com/evil-org/owo-control"),
+        false,
+    )?;
+    assert!(matches!(
+        verify_slsa_bundle_str(&wrong_org, &expected_sha),
+        Err(FetchError::SlsaVerificationFailed(_))
+    ));
+
+    // 6. Different OwO-Workshop repo fails closed when pinned to owo-control.
+    let other_owo_repo = build_sigstore_bundle_with_cert_ext(
+        &root,
+        "owo-0.1.0-aarch64-apple-darwin.tar.gz",
+        &expected_sha,
+        "https://slsa.dev/provenance/v1",
+        Some(
+            "https://github.com/OwO-Workshop/owo-speak/.github/workflows/release.yml@refs/tags/v0.1.0",
+        ),
+        Some(GITHUB_ACTIONS_OIDC_ISSUER),
+        Some("https://github.com/OwO-Workshop/owo-speak"),
+        false,
+    )?;
+    assert!(matches!(
+        verify_slsa_bundle_str_with_repo(&other_owo_repo, &expected_sha, Some("owo-control")),
+        Err(FetchError::SlsaVerificationFailed(_))
+    ));
+
+    // 7. Conflicting Fulcio sourceRepositoryURI extension fails closed.
+    let conflicting_repo_ext = build_sigstore_bundle_with_cert_ext(
+        &root,
+        "owo-0.1.0-aarch64-apple-darwin.tar.gz",
+        &expected_sha,
+        "https://slsa.dev/provenance/v1",
+        Some(
+            "https://github.com/OwO-Workshop/owo-control/.github/workflows/release.yml@refs/tags/v0.1.0",
+        ),
+        Some(GITHUB_ACTIONS_OIDC_ISSUER),
+        Some("https://github.com/OwO-Workshop/owo-speak"),
+        false,
+    )?;
+    assert!(matches!(
+        verify_slsa_bundle_str_with_repo(&conflicting_repo_ext, &expected_sha, Some("owo-control")),
+        Err(FetchError::SlsaVerificationFailed(_))
+    ));
+
+    // 7b. Specifying slsa_repo without slsa_bundle fails closed.
+    let artifact = root.join("owo-0.1.0-aarch64-apple-darwin.bin");
+    fs::write(&artifact, payload)?;
+    let repo_without_bundle = run_fetch(&FetchRequest {
+        source: FetchSource::FromFile(artifact.clone()),
+        digest: DigestSpec::Hex(expected_sha.clone()),
+        output_path: None,
+        stage_root: Some(root.join("stage-no-bundle")),
+        verify_codesign: false,
+        expected_team_id: None,
+        verify_stapler: false,
+        slsa_bundle: None,
+        slsa_repo: Some("owo-control".into()),
+        entitlement_policy: None,
+    });
+    assert!(matches!(
+        repo_without_bundle,
+        Err(FetchError::SlsaVerificationFailed(_))
+    ));
+
+    // 8. End-to-end air-gap run_fetch rejects wrong repo identity and tampered artifact.
+    let other_bundle = root.join("other-repo.sigstore.json");
+    fs::write(&other_bundle, &other_owo_repo)?;
+    let wrong_repo_err = run_fetch(&FetchRequest {
+        source: FetchSource::FromFile(artifact.clone()),
+        digest: DigestSpec::Hex(expected_sha.clone()),
+        output_path: None,
+        stage_root: Some(root.join("stage-wrong-repo")),
+        verify_codesign: false,
+        expected_team_id: None,
+        verify_stapler: false,
+        slsa_bundle: Some(other_bundle),
+        slsa_repo: Some("owo-control".into()),
+        entitlement_policy: None,
+    });
+    assert!(matches!(
+        wrong_repo_err,
+        Err(FetchError::SlsaVerificationFailed(_))
+    ));
+
+    let valid_bundle = root.join("valid.sigstore.json");
+    fs::write(&valid_bundle, &valid_v2)?;
+    let tampered = root.join("tampered.bin");
+    fs::write(&tampered, b"tampered bytes\n")?;
+    let tampered_sha = sha256_hex(b"tampered bytes\n");
+    let tampered_err = run_fetch(&FetchRequest {
+        source: FetchSource::FromFile(tampered),
+        digest: DigestSpec::Hex(tampered_sha),
+        output_path: None,
+        stage_root: Some(root.join("stage-tampered")),
+        verify_codesign: false,
+        expected_team_id: None,
+        verify_stapler: false,
+        slsa_bundle: Some(valid_bundle),
+        slsa_repo: Some("OwO-Workshop/owo-control".into()),
+        entitlement_policy: None,
+    });
+    assert!(matches!(
+        tampered_err,
+        Err(FetchError::SlsaVerificationFailed(_))
+    ));
 
     let _ = fs::remove_dir_all(&root);
     Ok(())
