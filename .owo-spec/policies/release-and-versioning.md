@@ -87,3 +87,18 @@ To avoid duplicating release logic across repositories, common gates live in `Ow
 
 - **Action SHA pinning:** All third-party GitHub Actions in release and reusable workflows MUST be pinned to full 40-character commit SHAs (with a trailing `# vX.Y.Z` version comment).
 - **Minimal permissions:** Default workflow permissions remain `contents: read`; write/OIDC scopes (`contents: write`, `id-token: write`, `attestations: write`) are granted **only** at the job level in tag-triggered release jobs.
+
+---
+
+## 6. Clean Removal Contract (`scripts/uninstall.sh`)
+
+Every OwO product repository owns its own removal footprint and MUST ship **`scripts/uninstall.sh`** (executable, Bash 3.2-safe with `set -euo pipefail` per [policies/security.md](security.md#4-zero-shell-injection--process-execution), also bundled in its release tarball or `.app/Contents/Resources/`):
+
+- **Default (Tier-1, keep user data):** Stops the product's app/daemon, unloads its `launchd` LaunchAgents, removes its installed binaries/`.app` and runtime sockets/caches, and leaves user vaults and config intact.
+- **`--purge-data` (Tier-2 Crypto-Shred per [policies/security.md](security.md#2-3-zone-configvault-layout-owoe-encryption-at-rest--keychain-crypto-shred)):**
+  1. Deletes the product's macOS Keychain keys **first** (`SecItemDelete` / `security delete-generic-password`),
+  2. Removes `~/Library/Application Support/owo/<product>/` and optional `~/.config/owo/<product>.toml`,
+  3. Runs `tccutil reset All <bundle-id>` (where the product holds TCC grants).
+- **`--dry-run`:** Prints every action and path that would be touched without modifying the system.
+- **`--yes`:** Non-interactive confirmation flag for `owo uninstall <product>` delegation (still gated by a Pillar 5 Micro-Approval Card when invoked by an agent).
+- **Zero drift:** `owo uninstall <product>` (`OwO-Workshop/owo-control`) and `homebrew-owo` Cask `uninstall`/`zap` stanzas stay aligned with each product's `scripts/uninstall.sh`.

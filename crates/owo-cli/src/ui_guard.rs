@@ -52,6 +52,8 @@ pub enum UiSurface {
     Mux,
     Speak,
     Hardware,
+    Macros,
+    Maker,
     Harness,
     Install,
     Approve,
@@ -60,11 +62,13 @@ pub enum UiSurface {
 
 impl UiSurface {
     /// All canonical surface names in display order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Config,
         Self::Mux,
         Self::Speak,
         Self::Hardware,
+        Self::Macros,
+        Self::Maker,
         Self::Harness,
         Self::Install,
         Self::Approve,
@@ -79,6 +83,8 @@ impl UiSurface {
             "mux" => Some(Self::Mux),
             "speak" => Some(Self::Speak),
             "hardware" => Some(Self::Hardware),
+            "macros" => Some(Self::Macros),
+            "maker" => Some(Self::Maker),
             "harness" => Some(Self::Harness),
             "install" => Some(Self::Install),
             "approve" => Some(Self::Approve),
@@ -95,6 +101,8 @@ impl UiSurface {
             Self::Mux => "mux",
             Self::Speak => "speak",
             Self::Hardware => "hardware",
+            Self::Macros => "macros",
+            Self::Maker => "maker",
             Self::Harness => "harness",
             Self::Install => "install",
             Self::Approve => "approve",
@@ -109,7 +117,9 @@ impl UiSurface {
             Self::Config => "Config",
             Self::Mux => "OwO Mux",
             Self::Speak => "OwO Speak",
-            Self::Hardware => "Hardware Studio",
+            Self::Hardware => "OwO Hardware",
+            Self::Macros => "OwO Macros",
+            Self::Maker => "OwO Maker",
             Self::Harness => "OwO Harness",
             Self::Install => "Modular Installer",
             Self::Approve => "Approvals",

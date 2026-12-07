@@ -681,6 +681,32 @@ enabled = false
         assert!(names.contains(&expected), "missing MCP tool {expected}");
     }
 
+    let open_ui_tool = tools
+        .iter()
+        .find(|t| t["name"] == json!("owo_control_open_ui"))
+        .ok_or("missing owo_control_open_ui descriptor")?;
+    let open_ui_enum: Vec<&str> = open_ui_tool["inputSchema"]["properties"]["surface"]["enum"]
+        .as_array()
+        .ok_or("missing surface enum")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for s in [
+        "config", "mux", "speak", "hardware", "macros", "maker", "harness", "install", "approve",
+        "print",
+    ] {
+        assert!(
+            open_ui_enum.contains(&s),
+            "owo_control_open_ui enum missing surface {s}"
+        );
+    }
+    let open_ui_desc = open_ui_tool["description"]
+        .as_str()
+        .ok_or("missing owo_control_open_ui description")?;
+    assert!(open_ui_desc.contains("macros"));
+    assert!(open_ui_desc.contains("maker"));
+    assert!(open_ui_desc.contains("print"));
+
     assert_eq!(responses[1]["result"]["isError"], json!(false));
     assert_eq!(responses[2]["result"]["isError"], json!(false));
     assert_eq!(responses[3]["result"]["isError"], json!(false));

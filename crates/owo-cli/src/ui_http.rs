@@ -584,7 +584,7 @@ fn run_serve_socket(
 }
 
 fn ui_usage() -> &'static str {
-    "Usage:\n  owo ui [config|mux|speak|hardware|harness|install|approve|print][/<path>] [--detach] [--json] [--browser] [--no-open] [--idle-timeout-secs <n>]\n  owo ui serve-socket [--socket <path>] [--idle-timeout-secs <n>]\n"
+    "Usage:\n  owo ui [config|mux|speak|hardware|macros|maker|harness|install|approve|print][/<path>] [--detach] [--json] [--browser] [--no-open] [--idle-timeout-secs <n>]\n  owo ui serve-socket [--socket <path>] [--idle-timeout-secs <n>]\n"
 }
 
 fn handle_http_stream<S: Read + Write>(

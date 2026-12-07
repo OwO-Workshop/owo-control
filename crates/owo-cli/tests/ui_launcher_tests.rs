@@ -134,6 +134,64 @@ fn parse_loopback_url(url: &str) -> Result<ParsedLoopbackUrl, Box<dyn Error>> {
 }
 
 #[test]
+fn macros_maker_and_hardware_surfaces_parsed_and_routed() -> Result<(), Box<dyn Error>> {
+    assert_eq!(UiSurface::parse("macros"), Some(UiSurface::Macros));
+    assert_eq!(UiSurface::Macros.as_str(), "macros");
+    assert_eq!(UiSurface::Macros.label(), "OwO Macros");
+    assert!(UiSurface::ALL.contains(&UiSurface::Macros));
+
+    assert_eq!(UiSurface::parse("maker"), Some(UiSurface::Maker));
+    assert_eq!(UiSurface::Maker.as_str(), "maker");
+    assert_eq!(UiSurface::Maker.label(), "OwO Maker");
+    assert!(UiSurface::ALL.contains(&UiSurface::Maker));
+
+    assert_eq!(UiSurface::parse("hardware"), Some(UiSurface::Hardware));
+    assert_eq!(UiSurface::Hardware.as_str(), "hardware");
+    assert_eq!(UiSurface::Hardware.label(), "OwO Hardware");
+    assert!(UiSurface::ALL.contains(&UiSurface::Hardware));
+
+    // Retired / non-canonical surface names must fail closed.
+    for retired in ["studio", "hardware-studio", "helper", "control", "mcp"] {
+        assert_eq!(
+            UiSurface::parse(retired),
+            None,
+            "unexpectedly accepted retired or non-canonical surface {retired}"
+        );
+    }
+
+    let mode = TransportMode::Loopback {
+        port: 4321,
+        token: "0123456789abcdef0123456789abcdef",
+    };
+    for (target, expected) in [
+        ("/macros", UiSurface::Macros),
+        ("/maker", UiSurface::Maker),
+        ("/hardware", UiSurface::Hardware),
+    ] {
+        let req = Request {
+            method: Method::Get,
+            target,
+            host_header: Some("127.0.0.1:4321"),
+            origin_header: None,
+            token_header: None,
+            content_length_header: None,
+            has_transfer_encoding: false,
+        };
+        assert_eq!(route(&req, mode), Ok(Route::Index { surface: expected }));
+    }
+
+    let macros_setup = UiTarget::parse("macros/setup")?;
+    assert_eq!(macros_setup.surface, UiSurface::Macros);
+    assert_eq!(macros_setup.path.as_deref(), Some("setup"));
+
+    let maker_dfm = UiTarget::parse("maker/dfm")?;
+    assert_eq!(maker_dfm.surface, UiSurface::Maker);
+    assert_eq!(maker_dfm.path.as_deref(), Some("dfm"));
+
+    Ok(())
+}
+
+#[test]
 fn print_surface_parsed_and_routed() -> Result<(), Box<dyn Error>> {
     assert_eq!(UiSurface::parse("print"), Some(UiSurface::Print));
     assert_eq!(UiSurface::Print.as_str(), "print");

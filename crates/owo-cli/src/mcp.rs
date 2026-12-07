@@ -1171,7 +1171,7 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
             service: "control".into(),
             descriptor: McpToolDescriptor {
                 name: "owo_control_open_ui".into(),
-                description: "Open a strict enum owo ui local WebView surface (config|mux|speak|hardware|harness|install|approve) inside OwO Mux or return the standalone CLI command.".into(),
+                description: "Open a strict enum owo ui local WebView surface (config|mux|speak|hardware|macros|maker|harness|install|approve|print) inside OwO Mux or return the standalone CLI command.".into(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {

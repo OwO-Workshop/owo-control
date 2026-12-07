@@ -33,7 +33,7 @@ owo config profile use focus
 owo config validate
 owo config export-env --format sh
 
-# On-demand Local WebView UI (.owo-spec/ui-kit + .owo-spec/themes, strict 7-surface enum)
+# On-demand Local WebView UI (.owo-spec/ui-kit + .owo-spec/themes, strict 10-surface enum: config|mux|speak|hardware|macros|maker|harness|install|approve|print)
 owo ui config                                # tries OwO Mux first; falls back to hardened 127.0.0.1:0 browser
 owo ui approve --browser                     # open Concept C Micro-Approval Cards in standalone browser
 owo ui serve-socket                          # serve over 0600 AF_UNIX (~/Library/Application Support/owo/ui.sock) for OwO Mux WKWebView
