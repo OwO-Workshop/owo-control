@@ -50,6 +50,14 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+strip_trailing_slashes() {
+  local p="$1"
+  while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do
+    p="${p%/}"
+  done
+  printf '%s' "$p"
+}
+
 if [ -z "${HOME:-}" ]; then
   printf 'ERROR: HOME environment variable is not set\n' >&2
   exit 1
@@ -63,12 +71,23 @@ case "$HOME" in
     ;;
 esac
 
-if [ "$HOME" = "/" ]; then
+HOME_DIR="$(strip_trailing_slashes "$HOME")"
+if [ "$HOME_DIR" = "/" ]; then
   printf 'ERROR: refusing to operate with HOME=/\n' >&2
   exit 1
 fi
-
-HOME_DIR="${HOME%/}"
+case "/${HOME_DIR}/" in
+  */../*)
+    printf 'ERROR: refusing HOME with .. traversal: %s\n' "$HOME_DIR" >&2
+    exit 1
+    ;;
+esac
+case "$HOME_DIR" in
+  *$'\n'*|*$'\r'*)
+    printf 'ERROR: refusing HOME containing control characters\n' >&2
+    exit 1
+    ;;
+esac
 
 validate_safe_path() {
   local p="$1"
@@ -83,23 +102,25 @@ validate_safe_path() {
       exit 1
       ;;
   esac
-  if [ "$p" = "/" ] || [ "$p" = "$HOME_DIR" ]; then
+  local norm
+  norm="$(strip_trailing_slashes "$p")"
+  if [ "$norm" = "/" ] || [ "$norm" = "$HOME_DIR" ]; then
     printf 'ERROR: refusing protected root path: %s\n' "$p" >&2
     exit 1
   fi
-  case "$p" in
+  case "$norm" in
     /tmp|/tmp/*|/private/tmp|/private/tmp/*)
       printf 'ERROR: refusing /tmp path: %s\n' "$p" >&2
       exit 1
       ;;
   esac
-  case "/${p}/" in
+  case "/${norm}/" in
     */../*)
       printf 'ERROR: refusing path with .. traversal: %s\n' "$p" >&2
       exit 1
       ;;
   esac
-  case "$p" in
+  case "$norm" in
     *$'\n'*|*$'\r'*)
       printf 'ERROR: refusing path containing control characters\n' >&2
       exit 1
@@ -112,6 +133,38 @@ refuse_if_symlink() {
   if [ -L "$p" ]; then
     printf 'ERROR: refusing symlink target: %s\n' "$p" >&2
     exit 1
+  fi
+}
+
+resolve_darwin_tmp_dir() {
+  local raw="${DARWIN_USER_TEMP_DIR:-}"
+  if [ -z "$raw" ]; then
+    raw="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
+  fi
+  if [ -z "$raw" ]; then
+    return 0
+  fi
+  case "$raw" in
+    /*) ;;
+    *) return 0 ;;
+  esac
+  local norm
+  norm="$(strip_trailing_slashes "$raw")"
+  if [ "$norm" = "/" ] || [ "$norm" = "$HOME_DIR" ]; then
+    return 0
+  fi
+  case "$norm" in
+    /tmp|/tmp/*|/private/tmp|/private/tmp/*|*$'\n'*|*$'\r'*)
+      return 0
+      ;;
+  esac
+  case "/${norm}/" in
+    */../*)
+      return 0
+      ;;
+  esac
+  if [ -d "$norm" ] && [ ! -L "$norm" ]; then
+    printf '%s' "$norm"
   fi
 }
 
@@ -169,6 +222,48 @@ safe_rmdir_if_empty() {
   fi
 }
 
+preflight_validate() {
+  local launch_agents_dir="${HOME_DIR}/Library/LaunchAgents"
+  local app_support_owo="${HOME_DIR}/Library/Application Support/owo"
+  local config_owo="${HOME_DIR}/.config/owo"
+  local logs_owo="${HOME_DIR}/Library/Logs/owo"
+  local caches_fetch="${HOME_DIR}/Library/Caches/owo-fetch"
+  local dir
+  local bin_name
+
+  refuse_if_symlink "$launch_agents_dir"
+  refuse_if_symlink "${launch_agents_dir}/${LAUNCH_AGENT_LABEL}.plist"
+  refuse_if_symlink "$app_support_owo"
+  refuse_if_symlink "${app_support_owo}/hardware"
+  refuse_if_symlink "${app_support_owo}/ui.sock"
+  refuse_if_symlink "${app_support_owo}/hardware/control.sock"
+  refuse_if_symlink "${app_support_owo}/hardware/broker.sock"
+  refuse_if_symlink "$logs_owo"
+  refuse_if_symlink "${logs_owo}/hw-broker.out.log"
+  refuse_if_symlink "${logs_owo}/hw-broker.err.log"
+  refuse_if_symlink "$caches_fetch"
+
+  for dir in "${HOME_DIR}/.local/bin" "${HOME_DIR}/.cargo/bin"; do
+    refuse_if_symlink "$dir"
+    for bin_name in owo owo-hw-broker owo-fetch; do
+      refuse_if_symlink "${dir}/${bin_name}"
+    done
+  done
+
+  if [ "$PURGE_DATA" -eq 1 ]; then
+    refuse_if_symlink "$config_owo"
+    refuse_if_symlink "${config_owo}/services"
+    refuse_if_symlink "${config_owo}/owo.toml"
+    refuse_if_symlink "${config_owo}/mcp-policy.toml"
+    refuse_if_symlink "${config_owo}/.owo-config.lock"
+    refuse_if_symlink "${config_owo}/services/hardware.json"
+    refuse_if_symlink "${config_owo}/services/.owo-config.lock"
+    refuse_if_symlink "${app_support_owo}/control"
+    refuse_if_symlink "${app_support_owo}/approvals"
+    refuse_if_symlink "${app_support_owo}/mcp"
+  fi
+}
+
 confirm_or_abort() {
   if [ "$DRY_RUN" -eq 1 ] || [ "$ASSUME_YES" -eq 1 ]; then
     return 0
@@ -202,20 +297,17 @@ confirm_or_abort() {
 stop_services_and_launch_agent() {
   local uid_num
   uid_num="$(id -u)"
-  local launch_agents_dir="${HOME_DIR}/Library/LaunchAgents"
-  local plist_path="${launch_agents_dir}/${LAUNCH_AGENT_LABEL}.plist"
-
-  refuse_if_symlink "$launch_agents_dir"
+  local plist_path="${HOME_DIR}/Library/LaunchAgents/${LAUNCH_AGENT_LABEL}.plist"
 
   if [ "$DRY_RUN" -eq 1 ]; then
     printf '[dry-run] launchctl bootout gui/%s/%s\n' "$uid_num" "$LAUNCH_AGENT_LABEL"
-    printf '[dry-run] pkill -x owo-hw-broker\n'
+    printf '[dry-run] pkill -u %s -x owo-hw-broker\n' "$uid_num"
   else
     if command -v launchctl >/dev/null 2>&1; then
       launchctl bootout "gui/${uid_num}/${LAUNCH_AGENT_LABEL}" >/dev/null 2>&1 || true
     fi
     if command -v pkill >/dev/null 2>&1; then
-      pkill -x owo-hw-broker >/dev/null 2>&1 || true
+      pkill -u "$uid_num" -x owo-hw-broker >/dev/null 2>&1 || true
     fi
   fi
 
@@ -223,22 +315,36 @@ stop_services_and_launch_agent() {
 }
 
 crypto_shred_keychain() {
+  if [ "$DRY_RUN" -eq 0 ] && ! command -v security >/dev/null 2>&1; then
+    printf 'ERROR: macOS security CLI not found; refusing Tier-2 purge without Keychain crypto-shred\n' >&2
+    exit 1
+  fi
+
   local svc
   for svc in "dev.constdecimalserrno.owo-control" "dev.constdecimalserrno.owo" "owo-control"; do
     if [ "$DRY_RUN" -eq 1 ]; then
       printf '[dry-run] security delete-generic-password -s %s\n' "$svc"
-    else
-      if command -v security >/dev/null 2>&1; then
-        local attempts=0
-        while [ "$attempts" -lt 64 ]; do
-          if security delete-generic-password -s "$svc" >/dev/null 2>&1; then
-            printf 'Deleted Keychain item for service: %s\n' "$svc"
-            attempts=$((attempts + 1))
-          else
-            break
-          fi
-        done
+      continue
+    fi
+    local attempts=0
+    local drained=0
+    while [ "$attempts" -lt 64 ]; do
+      local rc=0
+      security delete-generic-password -s "$svc" >/dev/null 2>&1 || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        printf 'Deleted Keychain item for service: %s\n' "$svc"
+        attempts=$((attempts + 1))
+      elif [ "$rc" -eq 44 ]; then
+        drained=1
+        break
+      else
+        printf 'ERROR: Keychain crypto-shred failed for service %s (security exit %s); aborting before deleting disk data\n' "$svc" "$rc" >&2
+        exit 1
       fi
+    done
+    if [ "$drained" -eq 0 ]; then
+      printf 'ERROR: Keychain crypto-shred hit iteration cap for service %s; aborting before deleting disk data\n' "$svc" >&2
+      exit 1
     fi
   done
 }
@@ -247,7 +353,6 @@ remove_binaries() {
   local dir
   local bin_name
   for dir in "${HOME_DIR}/.local/bin" "${HOME_DIR}/.cargo/bin"; do
-    refuse_if_symlink "$dir"
     for bin_name in owo owo-hw-broker owo-fetch; do
       safe_rm_file "${dir}/${bin_name}"
     done
@@ -262,41 +367,28 @@ remove_runtime_sockets_and_logs() {
   local app_support_owo="${HOME_DIR}/Library/Application Support/owo"
   local logs_owo="${HOME_DIR}/Library/Logs/owo"
 
-  refuse_if_symlink "$app_support_owo"
-  refuse_if_symlink "${app_support_owo}/hardware"
-  refuse_if_symlink "$logs_owo"
-
   safe_rm_file "${app_support_owo}/ui.sock"
   safe_rm_file "${app_support_owo}/hardware/control.sock"
   safe_rm_file "${app_support_owo}/hardware/broker.sock"
   safe_rm_file "${logs_owo}/hw-broker.out.log"
   safe_rm_file "${logs_owo}/hw-broker.err.log"
+  safe_rm_dir "${HOME_DIR}/Library/Caches/owo-fetch"
 
-  local darwin_tmp="${DARWIN_USER_TEMP_DIR:-}"
-  if [ -z "$darwin_tmp" ]; then
-    darwin_tmp="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
-  fi
+  local darwin_tmp
+  darwin_tmp="$(resolve_darwin_tmp_dir)"
   if [ -n "$darwin_tmp" ]; then
-    darwin_tmp="${darwin_tmp%/}"
-    if [ -d "$darwin_tmp" ] && [ ! -L "$darwin_tmp" ]; then
-      case "$darwin_tmp" in
-        /tmp|/tmp/*|/private/tmp|/private/tmp/*)
-          ;;
-        *)
-          local entry
-          for entry in "${darwin_tmp}"/owo-*; do
-            if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then
-              continue
-            fi
-            if [ -d "$entry" ] && [ ! -L "$entry" ]; then
-              safe_rm_dir "$entry"
-            else
-              safe_rm_file "$entry"
-            fi
-          done
-          ;;
-      esac
-    fi
+    # Scope strictly to owo-control entries so sibling products (e.g. owo-ssh) are untouched.
+    local entry
+    for entry in "${darwin_tmp}"/owo-fetch "${darwin_tmp}"/owo-control* "${darwin_tmp}"/owo-ui* "${darwin_tmp}"/owo-hw-broker*; do
+      if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then
+        continue
+      fi
+      if [ -d "$entry" ] && [ ! -L "$entry" ]; then
+        safe_rm_dir "$entry"
+      else
+        safe_rm_file "$entry"
+      fi
+    done
   fi
 }
 
@@ -304,11 +396,6 @@ purge_control_data_and_config() {
   local app_support_owo="${HOME_DIR}/Library/Application Support/owo"
   local config_owo="${HOME_DIR}/.config/owo"
   local logs_owo="${HOME_DIR}/Library/Logs/owo"
-
-  refuse_if_symlink "$app_support_owo"
-  refuse_if_symlink "$config_owo"
-  refuse_if_symlink "${config_owo}/services"
-  refuse_if_symlink "$logs_owo"
 
   safe_rm_dir "${app_support_owo}/control"
   safe_rm_dir "${app_support_owo}/hardware"
@@ -318,6 +405,8 @@ purge_control_data_and_config() {
   safe_rm_file "${config_owo}/owo.toml"
   safe_rm_file "${config_owo}/mcp-policy.toml"
   safe_rm_file "${config_owo}/services/hardware.json"
+  safe_rm_file "${config_owo}/services/.owo-config.lock"
+  safe_rm_file "${config_owo}/.owo-config.lock"
 
   safe_rmdir_if_empty "${config_owo}/services"
   safe_rmdir_if_empty "$config_owo"
@@ -336,6 +425,7 @@ reset_tcc() {
 }
 
 confirm_or_abort
+preflight_validate
 
 if [ "$PURGE_DATA" -eq 1 ]; then
   # Tier-2 crypto-shred order: delete Keychain keys FIRST before touching any data on disk.
