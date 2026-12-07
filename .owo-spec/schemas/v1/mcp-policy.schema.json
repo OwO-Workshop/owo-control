@@ -205,6 +205,28 @@
             }
           }
         },
+        "maker": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/policyTier",
+              "default": "read-only",
+              "description": "OwO Maker (`owo_maker_*`) local-only ADR-0014 MCAD (build123d), ECAD (KiCad 10 / kicad-cli), Blender 5.2.1 LTS, and offline PCBWay/DFM checks. Read-only inspections, ERC/DRC, BVH clearance, and staged exports run per tier; overwriting baseline CAD/ECAD sources or config resolves to 'prompt-user' Micro-Approval Cards."
+            },
+            "allow_cloud_upload": {
+              "const": false,
+              "default": false,
+              "description": "Hard denial: zero cloud CAD/ECAD URNs or remote fab uploads per ADR-0014."
+            },
+            "allow_unapproved_writes": {
+              "const": false,
+              "default": false,
+              "description": "Never silently auto-applied: overwriting baseline CAD/ECAD sources or ~/.config/owo/maker.toml requires 'prompt-user' Micro-Approval Card confirmation."
+            }
+          }
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -243,7 +265,7 @@
     },
     "profiles": {
       "type": "object",
-      "description": "Named MCP client profiles selectable via `owo mcp --profile <name>`.",
+      "description": "Named MCP client profiles selectable via `owo mcp --profile <name>`, including the 3 canonical Persona Suite profiles (`dev`, `maker`, `hardware`).",
       "additionalProperties": false,
       "patternProperties": {
         "^[a-z0-9][a-z0-9_-]{0,31}$": {
@@ -264,6 +286,7 @@
                 "hardware": { "$ref": "#/$defs/policyTier" },
                 "macros": { "$ref": "#/$defs/policyTier" },
                 "print": { "$ref": "#/$defs/policyTier" },
+                "maker": { "$ref": "#/$defs/policyTier" },
                 "config": { "$ref": "#/$defs/policyTier" },
                 "harness": { "$ref": "#/$defs/policyTier" }
               }

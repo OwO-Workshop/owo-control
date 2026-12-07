@@ -22,7 +22,7 @@ Across **The OwO Line**, **no Zone B1 runtime binary, daemon, XPC service, stati
 
 Configuration, sensitive vaults, and mutable harness workspaces are strictly separated into three zones:
 
-- **Zone 1 - Non-Secret Declarative Config (`~/.config/owo/`, dir `0700`, files `0600`):** Holds `owo.toml`, optional per-product overlays (`mux.toml`, `speak.toml`, `hardware.toml`, `macros.toml`, `print.toml`, `harness.toml`), and `mcp-policy.toml`, validated against `schemas/v1/*.schema.json`. Zero secrets, zero PII, zero printer Access Codes, zero personal dictation dictionaries or snippets (`speak.toml` permits non-secret `public_glossary` terms only).
+- **Zone 1 - Non-Secret Declarative Config (`~/.config/owo/`, dir `0700`, files `0600`):** Holds `owo.toml`, optional per-product overlays (`mux.toml`, `speak.toml`, `hardware.toml`, `macros.toml`, `print.toml`, `maker.toml`, `harness.toml`), and `mcp-policy.toml`, validated against `schemas/v1/*.schema.json`. Zero secrets, zero PII, zero printer Access Codes, zero personal dictation dictionaries or snippets (`speak.toml` permits non-secret `public_glossary` terms only).
 - **Zone 2 - Runtime State & Encrypted `.owoe` Vaults (`~/Library/Application Support/owo/`, dir `0700`, files `0600`):** Sensitive user data persisted to disk (`OwO Speak` meeting transcripts, personal `dictionary.owoe`, `snippets.owoe`, and any opt-in retained audio) MUST be encrypted at rest using the versioned **`.owoe`** authenticated envelope:
   - **Authenticated encryption:** **`AES-256-GCM`** (accelerated by ARMv8 hardware Crypto extensions on Apple Silicon) with a unique 96-bit CSPRNG nonce per record and explicit Associated Authenticated Data (AAD binding format version, record ID, and metadata) so tampering or record swapping fails closed.
   - **Hardware-backed key storage:** Store encryption keys exclusively in the **macOS Keychain / Secure Enclave** with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` (zero iCloud Keychain sync, zero plaintext keys on disk, zero hardcoded fallback keys).
@@ -99,7 +99,7 @@ Configuration, sensitive vaults, and mutable harness workspaces are strictly sep
 ### Hardware CAD/ECAD (`ADR-0014`)
 - Zero proprietary cloud-tethered CAD/ECAD tools or cloud URNs (no Autodesk Fusion 360 or EAGLE). All hardware geometry, PCB design, ERC/DRC, and 3D assets execute locally on Apple Silicon via FOSS `build123d` + `KiCad 10` (`kicad-cli`) + `Blender 5.2.1 LTS` so design files never phone home or leak into proprietary clouds.
 
-### TypeScript (`@owo-workshop/mcp`, `OwO Studio`)
+### TypeScript (`@owo-workshop/mcp`, `owo-hardware` `host/web/` fallback)
 - Enable `"strict": true` and `"noUncheckedIndexedAccess": true` in `tsconfig.json`.
 - Validate all MCP tool inputs and WebSerial/WebHID responses with runtime schema validators before acting on them.
 - Zero `eval`, `new Function`, `innerHTML`, or unsanitized HTML injection.
@@ -119,7 +119,7 @@ Configuration, sensitive vaults, and mutable harness workspaces are strictly sep
   - **Native permission prompts stay in the daemon:** Pages never raise TCC prompts; they ask the owning daemon through `/api/svc/<service>/<tool>` ([permission-request contract](../products/owo-control.md#permission-request-contract)).
   - **Trust-boundary Micro-Approval Cards:** Sensitive mutations (MCP policy edits, package installs, firmware flashes, Touch ID leases) render an explicit `ui-kit` Micro-Approval Card that fails closed on cancel/`Escape`.
 - **Strict Content-Security-Policy:**
-  - Static web surfaces (`OwO Studio` and offline HTML artifacts):
+  - Static web surfaces (`owo-hardware` `host/web/` fallback and offline HTML artifacts):
     ```text
     default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'
     ```
@@ -128,7 +128,7 @@ Configuration, sensitive vaults, and mutable harness workspaces are strictly sep
     default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'
     ```
 - **Zero third-party runtime fetches:** Self-host all scripts, styles, icons, and subsetted OFL webfonts from `.owo-spec/ui-kit/` + `.owo-spec/themes/` (budget `< 30 kB` for `.woff2` fonts). No Google Fonts, analytics scripts, or remote CDNs.
-- **No silent telemetry:** WebSerial and WebHID permissions (web `OwO Studio` fallback) are requested only on explicit user click.
+- **No silent telemetry:** WebSerial and WebHID permissions (`owo-hardware` `host/web/` static fallback) are requested only on explicit user click.
 
 ---
 
@@ -143,4 +143,5 @@ Every repository in `OwO-Workshop/*` must enforce these CI gates on pull request
 | **Dependency audit** | `cargo audit` (and/or `cargo deny`) for Rust; `npm audit --omit=dev` for Node/TS; fail on high/critical unpatched advisories. |
 | **Minimal workflow permissions** | Every GitHub Actions workflow sets explicit least-privilege `permissions:` (default `contents: read`). Never interpolate untrusted PR titles/bodies/branches into `run:` blocks. |
 | **Spec drift check** | Calls `OwO-Workshop/.github/.github/workflows/check-owo-spec.yml@main` so `.owo-spec/` stays synced with `OwO-Workshop/owo-spec`. |
+| **Release versioning & signed provenance** | Annotated SemVer `vX.Y.Z` tags, manifest version sync, `SHA256SUMS.txt`, SHA-pinned `actions/attest-build-provenance` + offline `.sigstore.json` bundles, and fail-closed CI self-verification per [policies/release-and-versioning.md](release-and-versioning.md). |
 | **Zero personal leaks (`ADR-0002`)** | Public repos strictly use `constdecimalserrno` / `OwO-Workshop` identity. CI rejects absolute local user/volume paths (`/Users/<name>/`, `/Volumes/<name>/`), Tailscale CGNAT IPs (`100.64.0.0/10`), and private key/token prefixes (`BEGIN .* PRIVATE KEY`, `ghp_`, `gho_`, `sk-ant-`, `sk-proj-`). |
