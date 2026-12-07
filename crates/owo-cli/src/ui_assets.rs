@@ -561,7 +561,7 @@ const APP_JS: &str = r#"
       case 'pending':
       case 'working':
       case 'printing':
-      case 'needs_clear':
+      case 'awaiting_plate_clear':
         return 'owo-pill owo-pill--working';
       case 'denied':
       case 'error':
@@ -2243,6 +2243,7 @@ const APP_JS: &str = r#"
   const printState = {
     loaded: false,
     loading: false,
+    loadSeq: 0,
     selectedPrinterId: null,
     printers: [],
     status: null,
@@ -2252,6 +2253,7 @@ const APP_JS: &str = r#"
     preview: null,
     previewSlice: null,
     approvals: [],
+    approvalsFetchedAtMs: 0,
     queue: null,
     errors: {},
     approvalRequired: false,
@@ -2275,7 +2277,11 @@ const APP_JS: &str = r#"
   }
 
   function isSafeDataUrl(url, prefix) {
-    return typeof url === 'string' && url.startsWith(prefix);
+    if (typeof url !== 'string' || !url.startsWith(prefix)) {
+      return false;
+    }
+    const payload = url.slice(prefix.length);
+    return payload.length > 0 && payload.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(payload);
   }
 
   function formatBytes(n) {
@@ -2350,6 +2356,17 @@ const APP_JS: &str = r#"
     return unwrapServicePayload(raw);
   }
 
+  async function stagePrintAction(action, args, label) {
+    try {
+      const res = await printCall(action, args);
+      const id = res && res.approval_id ? ` (${res.approval_id})` : '';
+      window.OwOUI.toast(`Staged ${label}${id}`, 'ok');
+      await reloadPrintAndRender();
+    } catch (err) {
+      window.OwOUI.toast(err.message, 'error');
+    }
+  }
+
   function resolveSelectedPrinter(printers) {
     const fromHash = printHashPrinterId();
     if (fromHash && printers.some((p) => p.id === fromHash)) {
@@ -2363,14 +2380,23 @@ const APP_JS: &str = r#"
   }
 
   async function loadPrintData() {
+    const seq = ++printState.loadSeq;
     printState.errors = {};
     printState.approvalRequired = false;
     printState.policyDenied = false;
 
+    let printers = [];
     try {
       const fleetRes = await printCall('list_printers', {});
-      printState.printers = fleetRes && Array.isArray(fleetRes.printers) ? fleetRes.printers : [];
+      if (seq !== printState.loadSeq) {
+        return;
+      }
+      printers = fleetRes && Array.isArray(fleetRes.printers) ? fleetRes.printers : [];
+      printState.printers = printers;
     } catch (err) {
+      if (seq !== printState.loadSeq) {
+        return;
+      }
       printState.printers = [];
       printState.errors.fleet = err;
       if (err && err.approvalRequired) {
@@ -2382,7 +2408,7 @@ const APP_JS: &str = r#"
       return;
     }
 
-    const printerId = resolveSelectedPrinter(printState.printers);
+    const printerId = resolveSelectedPrinter(printers);
     printState.selectedPrinterId = printerId;
 
     const tasks = [
@@ -2401,6 +2427,9 @@ const APP_JS: &str = r#"
     }
 
     const results = await Promise.allSettled(tasks.map(([, p]) => p));
+    if (seq !== printState.loadSeq) {
+      return;
+    }
     tasks.forEach(([key], idx) => {
       const res = results[idx];
       if (res.status === 'fulfilled') {
@@ -2408,6 +2437,7 @@ const APP_JS: &str = r#"
           printState.slices = res.value && Array.isArray(res.value.slices) ? res.value.slices : [];
         } else if (key === 'approvals') {
           printState.approvals = res.value && Array.isArray(res.value.approvals) ? res.value.approvals : [];
+          printState.approvalsFetchedAtMs = Date.now();
         } else {
           printState[key] = res.value;
         }
@@ -2423,10 +2453,25 @@ const APP_JS: &str = r#"
 
   async function reloadPrintAndRender() {
     printState.loaded = false;
+    const seqBefore = printState.loadSeq;
     await loadPrintData();
-    if (state.surface === 'print') {
+    if (state.surface === 'print' && printState.loadSeq > seqBefore) {
       renderMain();
     }
+  }
+
+  function approvalDeadlineMs(item) {
+    if (typeof item.remaining_secs === 'number' && Number.isFinite(item.remaining_secs)) {
+      return printState.approvalsFetchedAtMs + Math.max(0, item.remaining_secs) * 1000;
+    }
+    if (typeof item.expires_at_secs === 'number' && Number.isFinite(item.expires_at_secs)) {
+      return item.expires_at_secs * 1000;
+    }
+    return 0;
+  }
+
+  function remainingApprovalSecs(deadlineMs) {
+    return Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));
   }
 
   function startPrintTtlTimer() {
@@ -2444,12 +2489,10 @@ const APP_JS: &str = r#"
       }
       let anyActive = false;
       for (const entry of printState.ttlControls.values()) {
-        if (entry.remaining > 0) {
-          entry.remaining -= 1;
-        }
-        if (entry.remaining > 0) {
+        const rem = remainingApprovalSecs(entry.deadlineMs);
+        if (rem > 0) {
           anyActive = true;
-          entry.badgeEl.textContent = `${entry.remaining}s left`;
+          entry.badgeEl.textContent = `${rem}s left`;
           entry.badgeEl.className = pillClass('pending');
         } else {
           entry.badgeEl.textContent = 'expired';
@@ -2485,10 +2528,17 @@ const APP_JS: &str = r#"
         btn.type = 'button';
         btn.setAttribute('aria-pressed', String(p.id === printerId));
         btn.addEventListener('click', () => {
+          if (p.id === printerId) {
+            return;
+          }
           printState.selectedPrinterId = p.id;
           printState.preview = null;
           printState.previewSlice = null;
-          window.location.hash = `#/${p.id}`;
+          try {
+            window.history.replaceState(null, '', `${window.location.pathname}#/${p.id}`);
+          } catch (_err) {
+            window.location.hash = `#/${p.id}`;
+          }
           reloadPrintAndRender().catch((err) => window.OwOUI.toast(err.message, 'error'));
         });
         seg.appendChild(btn);
@@ -2600,43 +2650,44 @@ const APP_JS: &str = r#"
     const confirmHost = el('div', 'owo-stack');
     const row = el('div', 'owo-row');
 
-    async function stageControl(action, label) {
-      try {
-        const res = await printCall(action, { printer_id: printerId });
-        const id = res && res.approval_id ? ` (${res.approval_id})` : '';
-        window.OwOUI.toast(`Staged ${label} card${id}`, 'ok');
-        await reloadPrintAndRender();
-      } catch (err) {
-        window.OwOUI.toast(err.message, 'error');
-      }
-    }
-
     const pauseBtn = el('button', 'owo-btn', 'Pause');
     pauseBtn.type = 'button';
     pauseBtn.setAttribute('data-print-action', 'pause');
-    pauseBtn.addEventListener('click', () => stageControl('pause_print', 'Pause'));
+    pauseBtn.addEventListener('click', () =>
+      stagePrintAction('pause_print', { printer_id: printerId }, 'Pause card')
+    );
 
     const resumeBtn = el('button', 'owo-btn owo-btn-primary', 'Resume');
     resumeBtn.type = 'button';
     resumeBtn.setAttribute('data-print-action', 'resume');
-    resumeBtn.addEventListener('click', () => stageControl('resume_print', 'Resume'));
+    resumeBtn.addEventListener('click', () =>
+      stagePrintAction('resume_print', { printer_id: printerId }, 'Resume card')
+    );
 
     const stopBtn = el('button', 'owo-btn owo-btn-danger', 'Stop / Cancel');
     stopBtn.type = 'button';
     stopBtn.setAttribute('data-print-action', 'stop');
     stopBtn.addEventListener('click', async () => {
-      const confirmed = await window.OwOUI.confirmApproval({
-        title: `Stop print on ${printerId}?`,
-        badge: 'DANGER',
-        summary: 'Aborting a print cannot be resumed. Confirm to stage a stop Micro-Approval Card in owo-printd.',
-        scope: `owo_print_stop_print { printer_id: "${printerId}" }`,
-        danger: true,
-        approveLabel: 'Stage Stop Card',
-        denyLabel: 'Cancel',
-        container: confirmHost,
-      });
-      if (confirmed) {
-        await stageControl('stop_print', 'Stop / Cancel');
+      if (stopBtn.disabled) {
+        return;
+      }
+      stopBtn.disabled = true;
+      try {
+        const confirmed = await window.OwOUI.confirmApproval({
+          title: `Stop print on ${printerId}?`,
+          badge: 'DANGER',
+          summary: 'Aborting a print cannot be resumed. Confirm to stage a stop Micro-Approval Card in owo-printd.',
+          scope: `owo_print_stop_print { printer_id: "${printerId}" }`,
+          danger: true,
+          approveLabel: 'Stage Stop Card',
+          denyLabel: 'Cancel',
+          container: confirmHost,
+        });
+        if (confirmed && confirmHost.isConnected) {
+          await stagePrintAction('stop_print', { printer_id: printerId }, 'Stop / Cancel card');
+        }
+      } finally {
+        stopBtn.disabled = false;
       }
     });
 
@@ -2649,9 +2700,10 @@ const APP_JS: &str = r#"
   }
 
   function renderPrintCameraAndAmsCard(container, printerId) {
-    const camCard = makeCard('Live Bed Camera', printState.camera ? 'JPEG' : 'unavailable', printState.camera ? 'healthy' : 'idle');
     const cam = printState.camera;
-    if (cam && isSafeDataUrl(cam.data_url, 'data:image/jpeg;base64,')) {
+    const hasCam = Boolean(cam && isSafeDataUrl(cam.data_url, 'data:image/jpeg;base64,'));
+    const camCard = makeCard('Live Bed Camera', hasCam ? 'JPEG' : 'unavailable', hasCam ? 'healthy' : 'idle');
+    if (hasCam) {
       const img = el('img', 'owo-print-camera');
       img.src = cam.data_url;
       img.alt = `Live bed camera for ${printerId}`;
@@ -2666,10 +2718,18 @@ const APP_JS: &str = r#"
     const refreshCamBtn = el('button', 'owo-btn owo-btn-sm', 'Refresh Frame');
     refreshCamBtn.type = 'button';
     refreshCamBtn.addEventListener('click', async () => {
+      const seq = printState.loadSeq;
       try {
-        printState.camera = await printCall('get_camera_frame', { printer_id: printerId });
+        const frame = await printCall('get_camera_frame', { printer_id: printerId });
+        if (seq !== printState.loadSeq || state.surface !== 'print' || printState.selectedPrinterId !== printerId) {
+          return;
+        }
+        printState.camera = frame;
         delete printState.errors.camera;
       } catch (err) {
+        if (seq !== printState.loadSeq || state.surface !== 'print' || printState.selectedPrinterId !== printerId) {
+          return;
+        }
         printState.errors.camera = err;
         window.OwOUI.toast(err.message, 'error');
       }
@@ -2690,7 +2750,8 @@ const APP_JS: &str = r#"
         const trays = Array.isArray(unit.trays) ? unit.trays : [];
         for (const tray of trays) {
           const box = el('div', 'owo-print-ams-tray');
-          const slotLabel = `AMS ${unit.id} : Slot ${tray.slot_id}`;
+          const slotId = tray.id !== undefined && tray.id !== null ? tray.id : tray.slot_id;
+          const slotLabel = `AMS ${unit.id} : Slot ${slotId !== undefined && slotId !== null ? slotId : '?'}`;
           box.appendChild(el('strong', '', slotLabel));
           box.appendChild(el('span', 'owo-mono', tray.material || 'Empty'));
           const rem = typeof tray.remain_percent === 'number' ? `${tray.remain_percent}% left` : '—';
@@ -2738,9 +2799,14 @@ const APP_JS: &str = r#"
         previewBtn.type = 'button';
         previewBtn.setAttribute('data-print-action', 'preview-slice');
         previewBtn.addEventListener('click', async () => {
+          const seq = printState.loadSeq;
           try {
             const args = printerId ? { slice_name: slice.name, printer_id: printerId } : { slice_name: slice.name };
-            printState.preview = await printCall('get_plate_preview', args);
+            const pv = await printCall('get_plate_preview', args);
+            if (seq !== printState.loadSeq || state.surface !== 'print' || printState.selectedPrinterId !== printerId) {
+              return;
+            }
+            printState.preview = pv;
             printState.previewSlice = slice.name;
             renderMain();
           } catch (err) {
@@ -2752,19 +2818,13 @@ const APP_JS: &str = r#"
         stageBtn.type = 'button';
         stageBtn.setAttribute('data-print-action', 'stage-slice');
         stageBtn.disabled = !printerId;
-        stageBtn.addEventListener('click', async () => {
-          try {
-            const res = await printCall('upload_and_start_print', {
-              printer_id: printerId,
-              slice_name: slice.name,
-            });
-            const id = res && res.approval_id ? ` (${res.approval_id})` : '';
-            window.OwOUI.toast(`Staged print card for ${slice.name}${id}`, 'ok');
-            await reloadPrintAndRender();
-          } catch (err) {
-            window.OwOUI.toast(err.message, 'error');
-          }
-        });
+        stageBtn.addEventListener('click', () =>
+          stagePrintAction(
+            'upload_and_start_print',
+            { printer_id: printerId, slice_name: slice.name },
+            `print card for ${slice.name}`
+          )
+        );
 
         actions.appendChild(previewBtn);
         actions.appendChild(stageBtn);
@@ -2778,30 +2838,41 @@ const APP_JS: &str = r#"
       const pv = printState.preview;
       const pvWrap = el('div', 'owo-stack');
       pvWrap.appendChild(el('h3', '', `Plate Preview: ${pv.file || printState.previewSlice || ''}`));
-      if (isSafeDataUrl(pv.thumbnail_data_url, 'data:image/png;base64,')) {
+      const thumbUrl = pv.thumbnail;
+      if (isSafeDataUrl(thumbUrl, 'data:image/png;base64,')) {
         const img = el('img', 'owo-print-preview-img');
-        img.src = pv.thumbnail_data_url;
+        img.src = thumbUrl;
         img.alt = `Plate preview for ${pv.file || 'slice'}`;
         pvWrap.appendChild(img);
       }
       if (pv.plate && typeof pv.plate === 'object') {
         const kv = el('div', 'owo-kv');
+        const layerText =
+          typeof pv.plate.layer_count === 'number' && Number.isFinite(pv.plate.layer_count)
+            ? String(pv.plate.layer_count)
+            : '—';
+        const weightText =
+          typeof pv.plate.weight_grams === 'number' && Number.isFinite(pv.plate.weight_grams)
+            ? `${pv.plate.weight_grams} g`
+            : '—';
+        const nozzleText =
+          typeof pv.plate.gcode_nozzle_temp_c === 'number' && Number.isFinite(pv.plate.gcode_nozzle_temp_c)
+            ? `${pv.plate.gcode_nozzle_temp_c}°C`
+            : '—';
+        const bedText =
+          typeof pv.plate.gcode_bed_temp_c === 'number' && Number.isFinite(pv.plate.gcode_bed_temp_c)
+            ? `${pv.plate.gcode_bed_temp_c}°C`
+            : '—';
         kv.appendChild(el('div', 'owo-kv-key', 'Layers / Weight'));
         kv.appendChild(
           el(
             'div',
             'owo-kv-val owo-mono',
-            `${pv.plate.layer_count || '—'} layers · ${pv.plate.weight_grams ? `${pv.plate.weight_grams} g` : '—'} · ${formatDurationSecs(pv.plate.prediction_secs)}`
+            `${layerText} layers · ${weightText} · ${formatDurationSecs(pv.plate.prediction_secs)}`
           )
         );
         kv.appendChild(el('div', 'owo-kv-key', 'Temps'));
-        kv.appendChild(
-          el(
-            'div',
-            'owo-kv-val owo-mono',
-            `Nozzle ${pv.plate.gcode_nozzle_temp_c || '—'}°C · Bed ${pv.plate.gcode_bed_temp_c || '—'}°C`
-          )
-        );
+        kv.appendChild(el('div', 'owo-kv-val owo-mono', `Nozzle ${nozzleText} · Bed ${bedText}`));
         pvWrap.appendChild(kv);
       }
       if (Array.isArray(pv.warnings) && pv.warnings.length > 0) {
@@ -2839,7 +2910,8 @@ const APP_JS: &str = r#"
     for (const item of cards) {
       const id = item.approval_id || '';
       const isPending = item.status === 'pending';
-      const remaining = typeof item.remaining_secs === 'number' ? Math.max(0, Math.floor(item.remaining_secs)) : 0;
+      const deadlineMs = isPending ? approvalDeadlineMs(item) : 0;
+      const remaining = isPending ? remainingApprovalSecs(deadlineMs) : 0;
       const isExpired = isPending && remaining <= 0;
 
       const box = el('article', item.danger ? 'owo-approval owo-approval--danger' : 'owo-approval');
@@ -2910,11 +2982,17 @@ const APP_JS: &str = r#"
       const snapBtn = el('button', 'owo-btn owo-btn-ghost owo-btn-sm', 'Bed Snapshot');
       snapBtn.type = 'button';
       snapBtn.addEventListener('click', async () => {
+        const seq = printState.loadSeq;
         try {
           const frame = await printCall('get_camera_frame', { approval_id: id });
+          if (seq !== printState.loadSeq || state.surface !== 'print') {
+            return;
+          }
           if (frame && isSafeDataUrl(frame.data_url, 'data:image/jpeg;base64,')) {
             printState.approvalCameraUrls[id] = frame.data_url;
             renderMain();
+          } else {
+            window.OwOUI.toast('Staged bed snapshot was not a valid JPEG data URL.', 'error');
           }
         } catch (err) {
           window.OwOUI.toast(err.message, 'error');
@@ -2934,7 +3012,7 @@ const APP_JS: &str = r#"
 
       if (isPending && remaining > 0) {
         printState.ttlControls.set(id, {
-          remaining,
+          deadlineMs,
           badgeEl: ttlBadge,
           cardEl: box,
           actionBtn: copyBtn,
@@ -2966,30 +3044,16 @@ const APP_JS: &str = r#"
       const startNextBtn = el('button', 'owo-btn owo-btn-primary owo-btn-sm', 'Stage Start Next');
       startNextBtn.type = 'button';
       startNextBtn.setAttribute('data-print-action', 'queue-start-next');
-      startNextBtn.addEventListener('click', async () => {
-        try {
-          const res = await printCall('queue_start_next', { printer_id: printerId });
-          const id = res && res.approval_id ? ` (${res.approval_id})` : '';
-          window.OwOUI.toast(`Staged next queued job${id}`, 'ok');
-          await reloadPrintAndRender();
-        } catch (err) {
-          window.OwOUI.toast(err.message, 'error');
-        }
-      });
+      startNextBtn.addEventListener('click', () =>
+        stagePrintAction('queue_start_next', { printer_id: printerId }, 'next queued job')
+      );
 
       const clearBtn = el('button', 'owo-btn owo-btn-sm', 'Confirm Plate Cleared');
       clearBtn.type = 'button';
       clearBtn.setAttribute('data-print-action', 'queue-confirm-plate-cleared');
-      clearBtn.addEventListener('click', async () => {
-        try {
-          const res = await printCall('queue_confirm_plate_cleared', { printer_id: printerId });
-          const id = res && res.approval_id ? ` (${res.approval_id})` : '';
-          window.OwOUI.toast(`Staged plate-clear card${id}`, 'ok');
-          await reloadPrintAndRender();
-        } catch (err) {
-          window.OwOUI.toast(err.message, 'error');
-        }
-      });
+      clearBtn.addEventListener('click', () =>
+        stagePrintAction('queue_confirm_plate_cleared', { printer_id: printerId }, 'plate-clear card')
+      );
 
       actions.appendChild(startNextBtn);
       actions.appendChild(clearBtn);

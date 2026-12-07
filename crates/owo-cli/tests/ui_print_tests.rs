@@ -208,7 +208,7 @@ impl ServiceHandler for FakePrintService {
                         "humidity": 2,
                         "temp_c": 26.5,
                         "trays": [
-                            { "slot_id": 0, "material": "PLA", "color_rgba": "FFFFFFFF", "remain_percent": 82 }
+                            { "id": 0, "material": "PLA", "color_rgba": "FFFFFFFF", "remain_percent": 82 }
                         ]
                     }
                 ],
@@ -248,7 +248,7 @@ impl ServiceHandler for FakePrintService {
                         { "id": 1, "type": "PLA", "color": "#FFFFFF", "used_g": 34.2, "used_m": 11.4 }
                     ]
                 },
-                "thumbnail_data_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                "thumbnail": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
                 "warnings": []
             }),
             "owo_print_upload_and_start_print" => json!({
@@ -314,7 +314,7 @@ impl ServiceHandler for FakePrintService {
             }),
             "owo_print_queue_list" => json!({
                 "plates": {
-                    "h2c-desk": { "state": "needs_clear" }
+                    "h2c-desk": { "state": "awaiting_plate_clear" }
                 },
                 "jobs": [
                     {
@@ -817,7 +817,7 @@ const windowObj = {
             return wrapRpc({
               printer_id: body.printer_id,
               active_extruder: 0,
-              ams_units: [{ id: 0, humidity: 2, temp_c: 27.0, trays: [{ slot_id: 0, material: 'PLA', color_rgba: 'FFFFFFFF', remain_percent: 80 }] }],
+              ams_units: [{ id: 0, humidity: 2, temp_c: 27.0, trays: [{ id: 0, material: 'PLA', color_rgba: 'FFFFFFFF', remain_percent: 80 }] }],
               vt_tray: null,
               vortek: null,
             });
@@ -846,10 +846,10 @@ const windowObj = {
                 object_count: 1,
                 nozzle_diameters: [0.4],
                 gcode_nozzle_temp_c: 220,
-                gcode_bed_temp_c: 55,
+                gcode_bed_temp_c: 0,
                 filaments: [{ id: 1, type: 'PLA', color: '#FFFFFF', used_g: 45.0, used_m: 15.0 }],
               },
-              thumbnail_data_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+              thumbnail: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
               warnings: ['Slot 0 has PETG loaded'],
             });
           case 'upload_and_start_print':
@@ -891,7 +891,7 @@ const windowObj = {
             });
           case 'queue_list':
             return wrapRpc({
-              plates: { 'h2c-desk': { state: 'needs_clear' } },
+              plates: { 'h2c-desk': { state: 'awaiting_plate_clear' } },
               jobs: [{ id: 'job-1', printer_id: 'h2c-desk', title: 'gearbox.gcode.3mf', position: 1 }],
             });
           case 'queue_start_next':
@@ -906,6 +906,14 @@ const windowObj = {
     },
   },
 };
+
+let fakeNowMs = 1700000000000;
+const FakeDate = Object.assign(
+  function (...args) {
+    return args.length === 0 ? new Date(fakeNowMs) : new Date(...args);
+  },
+  { now: () => fakeNowMs }
+);
 
 const sandbox = {
   window: windowObj,
@@ -926,7 +934,7 @@ const sandbox = {
   console,
   Promise,
   JSON,
-  Date,
+  Date: FakeDate,
   Set,
   Map,
   Array,
@@ -1029,10 +1037,12 @@ await flush();
 assert.equal(rpcCalls.some((c) => c.action === 'queue_start_next' && c.body.printer_id === 'h2c-desk'), true);
 assert.equal(rpcCalls.some((c) => c.action === 'queue_confirm_plate_cleared' && c.body.printer_id === 'h2c-desk'), true);
 
-// 7. Live TTL countdown ticks down to 0s and marks approval expired.
+// 7. Live TTL countdown ticks down to 0s and marks approval expired (and stays expired across re-renders).
 assert.ok(intervals.size >= 1, 'expected 1s TTL countdown interval');
 const ttlTimer = Array.from(intervals.values())[0];
+fakeNowMs += 1000;
 ttlTimer.fn();
+fakeNowMs += 1000;
 ttlTimer.fn();
 const ttlBadges = main.findAll((e) => e.getAttribute('data-approval-ttl') === 'apr-1');
 assert.equal(ttlBadges.length, 1, 'expected TTL badge for apr-1');
@@ -1040,6 +1050,18 @@ assert.equal(ttlBadges[0].textContent.toLowerCase().includes('expired'), true, `
 const copyCmdBtn = main.findAll((e) => e.tagName === 'BUTTON' && e.getAttribute('data-approval-copy') === 'apr-1')[0];
 assert.ok(copyCmdBtn, 'expected approval copy button');
 assert.equal(copyCmdBtn.disabled, true, 'expired approval action must be disabled client-side');
+
+// Verify plate preview thumbnail rendered from real `thumbnail` field and 0C cool plate bed temp is not lost.
+const previewImgs = main.findAll((e) => e.tagName === 'IMG' && e.classList.contains('owo-print-preview-img'));
+assert.equal(previewImgs.length, 1, 'expected plate preview thumbnail image');
+assert.equal(previewImgs[0].src.startsWith('data:image/png;base64,'), true);
+const bedZeroNodes = main.findAll((e) => e.textContent.includes('Bed 0°C'));
+assert.ok(bedZeroNodes.length >= 1, 'expected 0°C cool-plate bed temp to render as 0°C');
+
+// Verify AMS tray uses real `tray.id` (Slot 0, not Slot undefined).
+const amsTrayHeaders = main.findAll((e) => e.classList.contains('owo-print-ams-tray'));
+assert.equal(amsTrayHeaders.length, 1, 'expected 1 AMS tray');
+assert.equal(amsTrayHeaders[0].children[0].textContent, 'AMS 0 : Slot 0');
 
 console.log('ALL_PRINT_JS_TESTS_PASSED');
 "#;
