@@ -1,0 +1,290 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # NOTE: Switch to OwO-Workshop/.github/.github/workflows/verify-version-sync.yml@main
+  # and attest-and-verify-release.yml@main once OwO-Workshop/.github#2 lands.
+  verify-version-sync:
+    name: Verify Annotated Tag & Version Sync
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      artifact: ${{ steps.check.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Verify annotated SemVer tag matches Cargo.toml
+        id: check
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          OBJ_TYPE="$(git cat-file -t "refs/tags/${TAG_NAME}")"
+          if [ "$OBJ_TYPE" != "tag" ]; then
+            echo "ERROR: ${TAG_NAME} is a lightweight tag (${OBJ_TYPE}); annotated tags are required." >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$TAG_NAME" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "ERROR: tag '${TAG_NAME}' is not valid SemVer vX.Y.Z" >&2
+            exit 1
+          fi
+          VERSION="${TAG_NAME#v}"
+
+          python3 - "$VERSION" <<'PY'
+          import sys, tomllib
+
+          expected = sys.argv[1]
+          with open("Cargo.toml", "rb") as f:
+              cargo = tomllib.load(f)
+
+          pkg_ver = cargo.get("workspace", {}).get("package", {}).get("version")
+          if pkg_ver != expected:
+              sys.exit(f"Version mismatch: tag={expected!r} != [workspace.package].version={pkg_ver!r}")
+
+          deps = cargo.get("workspace", {}).get("dependencies", {})
+          for crate_name in ("owo-config", "owo-ipc"):
+              dep = deps.get(crate_name, {})
+              dep_ver = dep.get("version") if isinstance(dep, dict) else dep
+              if dep_ver != expected:
+                  sys.exit(f"Version mismatch: tag={expected!r} != {crate_name}={dep_ver!r}")
+
+          print(f"OK: annotated tag v{expected} matches Cargo.toml")
+          PY
+
+          ARTIFACT="owo-${VERSION}-aarch64-apple-darwin.tar.gz"
+          {
+            echo "tag=${TAG_NAME}"
+            echo "version=${VERSION}"
+            echo "artifact=${ARTIFACT}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-and-release:
+    name: Build, Sign, Attest & Publish (Apple Silicon)
+    needs: verify-version-sync
+    runs-on: macos-15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Run full CI checks
+        run: /bin/bash ./scripts/ci.sh
+
+      - name: Build arm64 release binaries
+        env:
+          RUSTFLAGS: "-C target-cpu=apple-m1"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bins
+          for name in owo owo-fetch owo-hw-broker; do
+            BIN="target/release/${name}"
+            file "$BIN"
+            file "$BIN" | grep -q "arm64"
+            SIZE_BYTES="$(stat -f '%z' "$BIN")"
+            echo "${name} release binary size: ${SIZE_BYTES} bytes"
+            if [ "$SIZE_BYTES" -gt 2097152 ]; then
+              echo "ERROR: ${name} binary exceeds 2 MiB budget (${SIZE_BYTES} bytes)" >&2
+              exit 1
+            fi
+          done
+
+      - name: Sign binaries with Developer ID (when configured)
+        env:
+          CERT_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          CERT_PASS: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CERT_P12_B64" ] || [ -z "$CERT_PASS" ] || [ -z "$SIGN_IDENTITY" ]; then
+            echo "Developer ID signing secrets not configured; keeping ad-hoc signatures for pre-1.0 build."
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/owo-release.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          P12_PATH="${RUNNER_TEMP}/dev-id.p12"
+          trap 'rm -f "$P12_PATH"; security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true' EXIT
+
+          printf '%s' "$CERT_P12_B64" | base64 --decode > "$P12_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$P12_PATH" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+          for name in owo owo-hw-broker; do
+            codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "target/release/${name}"
+            codesign --verify --deep --strict --verbose=2 "target/release/${name}"
+          done
+          codesign --force --options runtime --timestamp --entitlements entitlements/owo-fetch.plist --sign "$SIGN_IDENTITY" target/release/owo-fetch
+          codesign --verify --deep --strict --verbose=2 target/release/owo-fetch
+
+      - name: Package release tarball and SHA256SUMS.txt
+        id: package
+        env:
+          VERSION: ${{ needs.verify-version-sync.outputs.version }}
+          ARTIFACT: ${{ needs.verify-version-sync.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          STAGE="dist/owo-${VERSION}-aarch64-apple-darwin"
+          rm -rf dist
+          mkdir -p "$STAGE"
+          cp target/release/owo target/release/owo-fetch target/release/owo-hw-broker LICENSE README.md "$STAGE/"
+          chmod 0755 "$STAGE/owo" "$STAGE/owo-fetch" "$STAGE/owo-hw-broker"
+          tar -C dist -czf "dist/${ARTIFACT}" "owo-${VERSION}-aarch64-apple-darwin"
+          rm -rf "$STAGE"
+
+          (cd dist && LC_ALL=C shasum -a 256 "${ARTIFACT}" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+          SHA256="$(awk '{print $1}' dist/SHA256SUMS.txt)"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest release tarball (Sigstore SLSA provenance)
+        id: attest_tarball
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-path: dist/${{ needs.verify-version-sync.outputs.artifact }}
+
+      - name: Attest SHA256SUMS.txt (Sigstore SLSA provenance)
+        id: attest_sums
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-path: dist/SHA256SUMS.txt
+
+      - name: Export offline .sigstore.json bundles & publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify-version-sync.outputs.tag }}
+          ARTIFACT: ${{ needs.verify-version-sync.outputs.artifact }}
+          TARBALL_BUNDLE: ${{ steps.attest_tarball.outputs.bundle-path }}
+          SUMS_BUNDLE: ${{ steps.attest_sums.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          cp "$TARBALL_BUNDLE" "dist/${ARTIFACT}.sigstore.json"
+          cp "$SUMS_BUNDLE" "dist/SHA256SUMS.txt.sigstore.json"
+
+          gh release create "$TAG" \
+            "dist/${ARTIFACT}" \
+            "dist/SHA256SUMS.txt" \
+            "dist/${ARTIFACT}.sigstore.json" \
+            "dist/SHA256SUMS.txt.sigstore.json" \
+            --title "$TAG" \
+            --generate-notes
+
+  verify-release:
+    name: Fail-Closed Release Self-Verification
+    needs: [verify-version-sync, build-and-release]
+    runs-on: macos-15
+    permissions:
+      contents: read
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.verify-version-sync.outputs.tag }}
+      VERSION: ${{ needs.verify-version-sync.outputs.version }}
+      ARTIFACT: ${{ needs.verify-version-sync.outputs.artifact }}
+      EXPECTED_SHA256: ${{ needs.build-and-release.outputs.sha256 }}
+    steps:
+      - name: Download published release assets
+        run: |
+          set -euo pipefail
+          VERIFY_DIR="${RUNNER_TEMP}/verify-release"
+          rm -rf "$VERIFY_DIR"
+          mkdir -p "$VERIFY_DIR"
+          gh release download "$TAG" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --dir "$VERIFY_DIR" \
+            --pattern="${ARTIFACT}" \
+            --pattern="SHA256SUMS.txt" \
+            --pattern="${ARTIFACT}.sigstore.json" \
+            --pattern="SHA256SUMS.txt.sigstore.json"
+
+      - name: Verify SHA256SUMS.txt and GitHub Sigstore attestations
+        run: |
+          set -euo pipefail
+          VERIFY_DIR="${RUNNER_TEMP}/verify-release"
+          (cd "$VERIFY_DIR" && shasum -a 256 -c SHA256SUMS.txt)
+          ACTUAL_SHA256="$(awk -v art="$ARTIFACT" '$2 == art { print $1 }' "${VERIFY_DIR}/SHA256SUMS.txt")"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "ERROR: SHA-256 mismatch (${ACTUAL_SHA256} != ${EXPECTED_SHA256})" >&2
+            exit 1
+          fi
+          gh attestation verify "${VERIFY_DIR}/${ARTIFACT}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --bundle "${VERIFY_DIR}/${ARTIFACT}.sigstore.json"
+          gh attestation verify "${VERIFY_DIR}/SHA256SUMS.txt" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --bundle "${VERIFY_DIR}/SHA256SUMS.txt.sigstore.json"
+
+      - name: Verify offline Zone B3 .sigstore.json with released owo-fetch
+        run: |
+          set -euo pipefail
+          VERIFY_DIR="${RUNNER_TEMP}/verify-release"
+          EXTRACT_DIR="${RUNNER_TEMP}/extract-release"
+          STAGE_DIR="${RUNNER_TEMP}/owo-fetch-stage"
+          rm -rf "$EXTRACT_DIR" "$STAGE_DIR"
+          mkdir -p "$EXTRACT_DIR" "$STAGE_DIR"
+          chmod 0700 "$STAGE_DIR"
+
+          tar -C "$EXTRACT_DIR" -xzf "${VERIFY_DIR}/${ARTIFACT}"
+          OWO_FETCH="${EXTRACT_DIR}/owo-${VERSION}-aarch64-apple-darwin/owo-fetch"
+          "$OWO_FETCH" --version
+          "$OWO_FETCH" \
+            --from-file "${VERIFY_DIR}/${ARTIFACT}" \
+            --sha256sums "${VERIFY_DIR}/SHA256SUMS.txt" \
+            --slsa-bundle "${VERIFY_DIR}/${ARTIFACT}.sigstore.json" \
+            --slsa-repo "${GITHUB_REPOSITORY}" \
+            --stage-dir "$STAGE_DIR" \
+            --json
+
+  dispatch-homebrew-tap:
+    name: Dispatch Verified Homebrew Tap Bump
+    needs: [verify-version-sync, build-and-release, verify-release]
+    runs-on: ubuntu-latest
+    env:
+      TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_DISPATCH_TOKEN }}
+      TAG: ${{ needs.verify-version-sync.outputs.tag }}
+      ARTIFACT: ${{ needs.verify-version-sync.outputs.artifact }}
+      SHA256: ${{ needs.build-and-release.outputs.sha256 }}
+    steps:
+      - name: Dispatch bump-release to OwO-Workshop/homebrew-owo
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_DISPATCH_TOKEN not configured; skipping automated homebrew-owo tap bump dispatch."
+            exit 0
+          fi
+          GH_TOKEN="$TAP_TOKEN" gh api \
+            --method POST \
+            repos/OwO-Workshop/homebrew-owo/dispatches \
+            -f event_type=bump-release \
+            -f "client_payload[repo]=owo-control" \
+            -f "client_payload[tag]=${TAG}" \
+            -f "client_payload[artifact]=${ARTIFACT}" \
+            -f "client_payload[sha256]=${SHA256}" \
+            -f "client_payload[kind]=formula" \
+            -f "client_payload[target]=owo"

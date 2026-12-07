@@ -18,6 +18,58 @@ use crate::staging::{StagingDir, default_stage_root};
 /// Maximum allowed size of an offline `.sigstore.json` bundle (4 MiB).
 const MAX_SLSA_BUNDLE_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Canonical GitHub Actions OIDC issuer pinned in Fulcio X.509 leaf certificates.
+pub const GITHUB_ACTIONS_OIDC_ISSUER: &str = "https://token.actions.githubusercontent.com";
+
+/// Canonical GitHub organization for The OwO Line release provenance.
+pub const OWO_WORKSHOP_ORG: &str = "OwO-Workshop";
+
+/// Pinned Fulcio OIDC issuer and GitHub repository workflow identity for Zone B3 verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlsaIdentityPolicy {
+    pub oidc_issuer: String,
+    /// Optional exact `owner/repo` pin (e.g. `"OwO-Workshop/owo-control"`).
+    /// When `None`, any valid repository under `OwO-Workshop/<repo>` is accepted.
+    pub expected_repo: Option<String>,
+}
+
+impl Default for SlsaIdentityPolicy {
+    fn default() -> Self {
+        Self {
+            oidc_issuer: GITHUB_ACTIONS_OIDC_ISSUER.to_string(),
+            expected_repo: None,
+        }
+    }
+}
+
+impl SlsaIdentityPolicy {
+    /// Pins GitHub Actions OIDC provenance to `OwO-Workshop/<repo>`.
+    /// Accepts either `"owo-control"` or `"OwO-Workshop/owo-control"`.
+    pub fn owo_workshop(repo: &str) -> Result<Self, FetchError> {
+        let trimmed = repo.trim();
+        let slug = trimmed.strip_prefix("OwO-Workshop/").unwrap_or(trimmed);
+        if !is_valid_repo_slug(slug) {
+            return Err(FetchError::SlsaVerificationFailed(format!(
+                "invalid OwO-Workshop repository name '{repo}'"
+            )));
+        }
+        Ok(Self {
+            oidc_issuer: GITHUB_ACTIONS_OIDC_ISSUER.to_string(),
+            expected_repo: Some(format!("{OWO_WORKSHOP_ORG}/{slug}")),
+        })
+    }
+}
+
+fn is_valid_repo_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug != "."
+        && slug != ".."
+        && !slug.contains("..")
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 /// Entitlement policy enforced by Zone B3 offline verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntitlementPolicy {
@@ -72,6 +124,7 @@ pub struct VerificationOptions {
     pub expected_team_id: Option<String>,
     pub check_stapler: bool,
     pub slsa_bundle: Option<PathBuf>,
+    pub slsa_repo: Option<String>,
     pub entitlement_policy: Option<EntitlementPolicy>,
 }
 
@@ -761,8 +814,19 @@ struct InTotoSubject {
 }
 
 /// Verifies an offline SLSA Sigstore `.sigstore.json` bundle file against `expected_sha256`
-/// (refusing symlinks via `O_NOFOLLOW`, non-blocking against FIFOs, and strictly capping reads at 4 MiB).
+/// under the default `OwO-Workshop/*` GitHub Actions OIDC identity policy (refusing symlinks
+/// via `O_NOFOLLOW`, non-blocking against FIFOs, and strictly capping reads at 4 MiB).
 pub fn verify_slsa_bundle(bundle_path: &Path, expected_sha256: &str) -> Result<(), FetchError> {
+    verify_slsa_bundle_with_identity(bundle_path, expected_sha256, &SlsaIdentityPolicy::default())
+}
+
+/// Verifies an offline SLSA Sigstore `.sigstore.json` bundle file against `expected_sha256`
+/// and a pinned Fulcio OIDC issuer + `OwO-Workshop/<repo>` workflow identity policy.
+pub fn verify_slsa_bundle_with_identity(
+    bundle_path: &Path,
+    expected_sha256: &str,
+    identity: &SlsaIdentityPolicy,
+) -> Result<(), FetchError> {
     validate_no_traversal(bundle_path).map_err(|e| FetchError::InvalidPath {
         path: bundle_path.display().to_string(),
         reason: e.to_string(),
@@ -821,14 +885,29 @@ pub fn verify_slsa_bundle(bundle_path: &Path, expected_sha256: &str) -> Result<(
             max_bytes: MAX_SLSA_BUNDLE_BYTES,
         });
     }
-    verify_slsa_bundle_str(&body, expected_sha256)
+    verify_slsa_bundle_str_with_identity(&body, expected_sha256, identity)
 }
 
 /// Verifies an offline SLSA Sigstore `.sigstore.json` bundle JSON document against
-/// `expected_sha256` (fail-closed on malformed structure, missing verification material,
-/// invalid DSSE cryptographic signature, non-SLSA predicate, or subject SHA-256 mismatch).
+/// `expected_sha256` under the default `OwO-Workshop/*` GitHub Actions OIDC identity policy.
 pub fn verify_slsa_bundle_str(bundle_json: &str, expected_sha256: &str) -> Result<(), FetchError> {
-    // shortcut: verifies DSSE PAE cryptographic signature against the bundle's leaf X.509 certificate + Rekor tlogEntry structure + in-toto SLSA subject SHA-256; upgrade to pinned Fulcio root CA chain & Rekor Merkle inclusion proof verification once an offline Sigstore TUF trusted root is bundled.
+    verify_slsa_bundle_str_with_identity(
+        bundle_json,
+        expected_sha256,
+        &SlsaIdentityPolicy::default(),
+    )
+}
+
+/// Verifies an offline SLSA Sigstore `.sigstore.json` bundle JSON document against
+/// `expected_sha256` and `identity` (fail-closed on malformed structure, missing verification
+/// material, Fulcio OIDC issuer / workflow identity mismatch, invalid DSSE cryptographic
+/// signature, non-SLSA predicate, or subject SHA-256 mismatch).
+pub fn verify_slsa_bundle_str_with_identity(
+    bundle_json: &str,
+    expected_sha256: &str,
+    identity: &SlsaIdentityPolicy,
+) -> Result<(), FetchError> {
+    // shortcut: verifies Fulcio leaf X.509 OIDC issuer + OwO-Workshop/<repo> workflow SAN/extensions + DSSE PAE cryptographic signature + Rekor tlogEntry structure + in-toto SLSA subject SHA-256; upgrade to pinned Fulcio root CA chain & Rekor Merkle inclusion proof verification once an offline Sigstore TUF trusted root is bundled.
     let expected = normalize_sha256_hex(expected_sha256)?;
     let bundle: SigstoreBundle = serde_json::from_str(bundle_json)
         .map_err(|e| FetchError::SlsaVerificationFailed(format!("invalid bundle JSON: {e}")))?;
@@ -871,6 +950,8 @@ pub fn verify_slsa_bundle_str(bundle_json: &str, expected_sha256: &str) -> Resul
             "verificationMaterial certificate is empty".into(),
         ));
     }
+
+    verify_fulcio_cert_identity(&cert_bytes, identity)?;
 
     if bundle.verification_material.tlog_entries.is_empty() {
         return Err(FetchError::SlsaVerificationFailed(
@@ -992,6 +1073,311 @@ pub fn verify_slsa_bundle_str(bundle_json: &str, expected_sha256: &str) -> Resul
     }
 
     Ok(())
+}
+
+#[derive(Default)]
+struct FulcioCertIdentity {
+    san_uris: Vec<String>,
+    issuer_v1: Option<String>,
+    issuer_v2: Option<String>,
+    github_workflow_repo: Option<String>,
+    source_repo_uri: Option<String>,
+}
+
+/// Verifies Fulcio OIDC issuer (`https://token.actions.githubusercontent.com`) and
+/// `OwO-Workshop/<repo>` GitHub Actions workflow identity in the DER X.509 leaf certificate.
+fn verify_fulcio_cert_identity(
+    cert_der: &[u8],
+    policy: &SlsaIdentityPolicy,
+) -> Result<(), FetchError> {
+    let extracted = parse_fulcio_cert_identity(cert_der).map_err(|e| {
+        FetchError::SlsaVerificationFailed(format!("failed to parse X.509 Fulcio extensions: {e}"))
+    })?;
+
+    if let (Some(v1), Some(v2)) = (&extracted.issuer_v1, &extracted.issuer_v2)
+        && v1 != v2
+    {
+        return Err(FetchError::SlsaVerificationFailed(format!(
+            "conflicting Fulcio OIDC issuer extensions: v1='{v1}' vs v2='{v2}'"
+        )));
+    }
+    let actual_issuer = extracted
+        .issuer_v2
+        .as_deref()
+        .or(extracted.issuer_v1.as_deref())
+        .ok_or_else(|| {
+            FetchError::SlsaVerificationFailed(
+                "leaf certificate missing Fulcio OIDC issuer extension (1.3.6.1.4.1.57264.1.8/.1)"
+                    .into(),
+            )
+        })?;
+    if actual_issuer != policy.oidc_issuer {
+        return Err(FetchError::SlsaVerificationFailed(format!(
+            "Fulcio OIDC issuer mismatch: expected '{}', got '{actual_issuer}'",
+            policy.oidc_issuer
+        )));
+    }
+
+    let matched_repo = extracted
+        .san_uris
+        .iter()
+        .find_map(|uri| parse_github_workflow_san_repo(uri))
+        .ok_or_else(|| {
+            FetchError::SlsaVerificationFailed(
+                "leaf certificate SAN missing OwO-Workshop/<repo> GitHub Actions workflow URI"
+                    .into(),
+            )
+        })?;
+
+    if let Some(expected_repo) = policy.expected_repo.as_deref()
+        && matched_repo != expected_repo
+    {
+        return Err(FetchError::SlsaVerificationFailed(format!(
+            "Fulcio workflow repository mismatch: expected '{expected_repo}', got '{matched_repo}'"
+        )));
+    }
+
+    if let Some(wf_repo) = extracted.github_workflow_repo.as_deref()
+        && wf_repo != matched_repo
+    {
+        return Err(FetchError::SlsaVerificationFailed(format!(
+            "Fulcio githubWorkflowRepository '{wf_repo}' disagrees with SAN repository '{matched_repo}'"
+        )));
+    }
+    if let Some(src_uri) = extracted.source_repo_uri.as_deref() {
+        let expected_uri = format!("https://github.com/{matched_repo}");
+        if src_uri != expected_uri {
+            return Err(FetchError::SlsaVerificationFailed(format!(
+                "Fulcio sourceRepositoryURI '{src_uri}' disagrees with SAN repository '{expected_uri}'"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Parses a GitHub Actions workflow SAN URI of the form
+/// `https://github.com/OwO-Workshop/<repo>/.github/workflows/<workflow>@refs/<ref>`
+/// and returns `"OwO-Workshop/<repo>"`.
+fn parse_github_workflow_san_repo(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("https://github.com/")?;
+    let (owner, after_owner) = rest.split_once('/')?;
+    if owner != OWO_WORKSHOP_ORG {
+        return None;
+    }
+    let (repo, after_repo) = after_owner.split_once('/')?;
+    if !is_valid_repo_slug(repo) {
+        return None;
+    }
+    let workflow_and_ref = after_repo.strip_prefix(".github/workflows/")?;
+    let (workflow_path, git_ref) = workflow_and_ref.split_once("@refs/")?;
+    if workflow_path.is_empty()
+        || workflow_path.contains("..")
+        || workflow_path.chars().any(char::is_whitespace)
+        || git_ref.is_empty()
+        || git_ref.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+fn parse_fulcio_cert_identity(cert_der: &[u8]) -> Result<FulcioCertIdentity, &'static str> {
+    let (cert_tag, cert_val, trailing) = read_der_tlv(cert_der)?;
+    if cert_tag != 0x30 || !trailing.is_empty() {
+        return Err("certificate is not a single DER SEQUENCE");
+    }
+    let (tbs_tag, mut tbs, _) = read_der_tlv(cert_val)?;
+    if tbs_tag != 0x30 {
+        return Err("tbsCertificate is not a DER SEQUENCE");
+    }
+
+    // Optional [0] EXPLICIT version (present for v3 certs).
+    if tbs.first().copied() == Some(0xA0) {
+        let (_, _, rest) = read_der_tlv(tbs)?;
+        tbs = rest;
+    }
+    // Skip serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo.
+    for expected_tag in [0x02u8, 0x30, 0x30, 0x30, 0x30, 0x30] {
+        let (tag, _, rest) = read_der_tlv(tbs)?;
+        if tag != expected_tag {
+            return Err("unexpected DER tag in tbsCertificate");
+        }
+        tbs = rest;
+    }
+
+    let mut extensions_bytes: Option<&[u8]> = None;
+    while !tbs.is_empty() {
+        let (tag, val, rest) = read_der_tlv(tbs)?;
+        tbs = rest;
+        if tag == 0xA3 {
+            extensions_bytes = Some(val);
+            break;
+        }
+    }
+
+    let mut out = FulcioCertIdentity::default();
+    let Some(ext_wrapper) = extensions_bytes else {
+        return Ok(out);
+    };
+    let (seq_tag, mut exts, ext_trail) = read_der_tlv(ext_wrapper)?;
+    if seq_tag != 0x30 || !ext_trail.is_empty() {
+        return Err("extensions wrapper is not a DER SEQUENCE");
+    }
+
+    while !exts.is_empty() {
+        let (ext_tag, mut ext_body, rest) = read_der_tlv(exts)?;
+        exts = rest;
+        if ext_tag != 0x30 {
+            return Err("extension entry is not a DER SEQUENCE");
+        }
+        let (oid_tag, oid_bytes, after_oid) = read_der_tlv(ext_body)?;
+        if oid_tag != 0x06 {
+            return Err("extension missing OID");
+        }
+        ext_body = after_oid;
+        if ext_body.first().copied() == Some(0x01) {
+            let (_, _, after_crit) = read_der_tlv(ext_body)?;
+            ext_body = after_crit;
+        }
+        let (val_tag, ext_val, after_val) = read_der_tlv(ext_body)?;
+        if val_tag != 0x04 || !after_val.is_empty() {
+            return Err("extension missing OCTET STRING extnValue");
+        }
+
+        let oid = decode_der_oid(oid_bytes)?;
+        match oid.as_str() {
+            "2.5.29.17" => {
+                parse_san_uris(ext_val, &mut out.san_uris)?;
+            }
+            "1.3.6.1.4.1.57264.1.1" => {
+                out.issuer_v1 = Some(decode_der_utf8_or_raw(ext_val)?);
+            }
+            "1.3.6.1.4.1.57264.1.8" => {
+                out.issuer_v2 = Some(decode_der_utf8_string(ext_val)?);
+            }
+            "1.3.6.1.4.1.57264.1.5" => {
+                out.github_workflow_repo = Some(decode_der_utf8_or_raw(ext_val)?);
+            }
+            "1.3.6.1.4.1.57264.1.12" => {
+                out.source_repo_uri = Some(decode_der_utf8_string(ext_val)?);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(out)
+}
+
+fn parse_san_uris(san_der: &[u8], out: &mut Vec<String>) -> Result<(), &'static str> {
+    let (seq_tag, mut items, trailing) = read_der_tlv(san_der)?;
+    if seq_tag != 0x30 || !trailing.is_empty() {
+        return Err("SAN extension is not a DER SEQUENCE");
+    }
+    while !items.is_empty() {
+        let (tag, val, rest) = read_der_tlv(items)?;
+        items = rest;
+        if tag == 0x86 {
+            let uri = std::str::from_utf8(val).map_err(|_| "SAN URI is not valid UTF-8")?;
+            out.push(uri.to_string());
+        }
+    }
+    Ok(())
+}
+
+fn decode_der_utf8_string(bytes: &[u8]) -> Result<String, &'static str> {
+    let (tag, val, trailing) = read_der_tlv(bytes)?;
+    if tag != 0x0C || !trailing.is_empty() {
+        return Err("expected DER UTF8String");
+    }
+    std::str::from_utf8(val)
+        .map(str::to_string)
+        .map_err(|_| "invalid UTF-8 in DER UTF8String")
+}
+
+fn decode_der_utf8_or_raw(bytes: &[u8]) -> Result<String, &'static str> {
+    if bytes.first().copied() == Some(0x0C)
+        && let Ok((0x0C, val, trailing)) = read_der_tlv(bytes)
+        && trailing.is_empty()
+    {
+        return std::str::from_utf8(val)
+            .map(str::to_string)
+            .map_err(|_| "invalid UTF-8 in Fulcio extension");
+    }
+    std::str::from_utf8(bytes)
+        .map(str::to_string)
+        .map_err(|_| "invalid UTF-8 in Fulcio extension")
+}
+
+fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), &'static str> {
+    if input.len() < 2 {
+        return Err("truncated DER TLV");
+    }
+    let tag = input[0];
+    if (tag & 0x1f) == 0x1f {
+        return Err("high-tag-number DER tags are unsupported");
+    }
+    let len_byte = input[1];
+    let (len, header_len) = if len_byte < 0x80 {
+        (len_byte as usize, 2usize)
+    } else if len_byte == 0x80 {
+        return Err("indefinite DER length forbidden");
+    } else {
+        let num_octets = (len_byte & 0x7f) as usize;
+        if num_octets == 0 || num_octets > 4 || input.len() < 2 + num_octets {
+            return Err("invalid DER length octets");
+        }
+        if input[2] == 0 {
+            return Err("non-canonical DER length");
+        }
+        let mut len = 0usize;
+        for &b in &input[2..2 + num_octets] {
+            len = (len << 8) | (b as usize);
+        }
+        if len < 128 {
+            return Err("non-canonical long DER length");
+        }
+        (len, 2 + num_octets)
+    };
+    let body = &input[header_len..];
+    if body.len() < len {
+        return Err("DER value truncated");
+    }
+    Ok((tag, &body[..len], &body[len..]))
+}
+
+fn decode_der_oid(bytes: &[u8]) -> Result<String, &'static str> {
+    if bytes.is_empty() {
+        return Err("empty DER OID");
+    }
+    let first_byte = bytes[0];
+    let (first, second) = if first_byte >= 80 {
+        (2u64, u64::from(first_byte - 80))
+    } else {
+        (u64::from(first_byte / 40), u64::from(first_byte % 40))
+    };
+    let mut parts = vec![first.to_string(), second.to_string()];
+    let mut val: u64 = 0;
+    let mut in_arc = false;
+    for &b in &bytes[1..] {
+        if !in_arc && b == 0x80 {
+            return Err("non-canonical DER OID arc");
+        }
+        in_arc = true;
+        val = val
+            .checked_mul(128)
+            .and_then(|v| v.checked_add(u64::from(b & 0x7f)))
+            .ok_or("DER OID arc overflow")?;
+        if (b & 0x80) == 0 {
+            parts.push(val.to_string());
+            val = 0;
+            in_arc = false;
+        }
+    }
+    if in_arc {
+        return Err("truncated DER OID arc");
+    }
+    Ok(parts.join("."))
 }
 
 /// Cryptographically verifies at least one DSSE PAE signature against the DER X.509 certificate
@@ -1186,7 +1572,11 @@ pub fn verify_artifact(
     };
 
     let slsa_verified = if let Some(bundle_path) = opts.slsa_bundle.as_deref() {
-        verify_slsa_bundle(bundle_path, &sha256)?;
+        let identity = match opts.slsa_repo.as_deref() {
+            Some(repo) => SlsaIdentityPolicy::owo_workshop(repo)?,
+            None => SlsaIdentityPolicy::default(),
+        };
+        verify_slsa_bundle_with_identity(bundle_path, &sha256, &identity)?;
         Some(true)
     } else {
         None
