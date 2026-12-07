@@ -2153,3 +2153,178 @@ enabled = false
         .map_err(|_| "mock macros server thread panicked")??;
     Ok(())
 }
+
+#[test]
+fn canonical_persona_suite_profiles_filter_tools_and_fail_closed_on_unknown()
+-> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("persona")?;
+
+    let hw_dir = env.runtime_dir.join("hardware");
+    let maker_dir = env.runtime_dir.join("maker");
+    let print_dir = env.runtime_dir.join("print");
+    let macros_dir = env.runtime_dir.join("macros");
+    let speak_dir = env.runtime_dir.join("speak");
+    for d in [&hw_dir, &maker_dir, &print_dir, &macros_dir, &speak_dir] {
+        ensure_secure_dir(d)?;
+    }
+
+    let hw_listener = UnixIpcListener::bind(&hw_dir.join("broker.sock"))?;
+    let maker_listener = UnixIpcListener::bind(&maker_dir.join("control.sock"))?;
+    let print_listener = UnixIpcListener::bind(&print_dir.join("control.sock"))?;
+    let macros_listener = UnixIpcListener::bind(&macros_dir.join("control.sock"))?;
+    let _speak_listener = UnixIpcListener::bind(&speak_dir.join("control.sock"))?;
+
+    // Expected describe() calls:
+    // - hardware: 1 (hardware profile)
+    // - maker: 1 (maker profile)
+    // - print: 1 (maker profile)
+    // - macros: 1 (dev profile; narrowed to off on override test)
+    let hw_handle = thread::spawn(move || -> Result<(), String> {
+        let (stream, peer) = hw_listener
+            .accept_verified()
+            .map_err(|e| format!("hw accept: {e}"))?;
+        serve_rpc_connection(stream, &peer, &MockHwService).map_err(|e| format!("hw serve: {e}"))
+    });
+    let maker_handle = thread::spawn(move || -> Result<(), String> {
+        let (stream, peer) = maker_listener
+            .accept_verified()
+            .map_err(|e| format!("maker accept: {e}"))?;
+        serve_rpc_connection(stream, &peer, &MockMakerService)
+            .map_err(|e| format!("maker serve: {e}"))
+    });
+    let print_handle = thread::spawn(move || -> Result<(), String> {
+        let (stream, peer) = print_listener
+            .accept_verified()
+            .map_err(|e| format!("print accept: {e}"))?;
+        serve_rpc_connection(stream, &peer, &MockPrintService)
+            .map_err(|e| format!("print serve: {e}"))
+    });
+    let macros_handle = thread::spawn(move || -> Result<(), String> {
+        let (stream, peer) = macros_listener
+            .accept_verified()
+            .map_err(|e| format!("macros accept: {e}"))?;
+        serve_rpc_connection(stream, &peer, &MockMacrosService)
+            .map_err(|e| format!("macros serve: {e}"))
+    });
+
+    // Policy with NO [profiles.*] tables; speak omitted (defaults to off).
+    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let policy_toml = r#"
+schema_version = 1
+default_action = "off"
+
+[services.control]
+mode = "read-only"
+
+[services.config]
+mode = "read-only"
+
+[services.harness]
+mode = "read-only"
+
+[services.macros]
+mode = "read-only"
+
+[services.maker]
+mode = "read-only"
+
+[services.print]
+mode = "read-only"
+
+[services.hardware]
+mode = "allow"
+
+[audit]
+enabled = false
+"#;
+    write_atomic_secure(&policy_path, policy_toml.as_bytes())?;
+
+    let list_tools = |prof: &str| -> Result<Vec<String>, Box<dyn Error>> {
+        let gw = McpGateway::new(McpOptions {
+            config_dir: env.config_dir.clone(),
+            runtime_dir: env.runtime_dir.clone(),
+            services_filter: Vec::new(),
+            profile: Some(prof.to_string()),
+            watch_kqueue: false,
+        });
+        let res = run_mcp_session(
+            &gw,
+            &[json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})],
+        )?;
+        let names = res[0]["result"]["tools"]
+            .as_array()
+            .ok_or("expected tools array")?
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(String::from))
+            .collect();
+        Ok(names)
+    };
+
+    // 1. `dev` profile: control, config, harness, macros (speak stays off); no maker/print/hardware.
+    let dev_tools = list_tools("dev")?;
+    assert!(dev_tools.iter().any(|t| t == "owo_control_get_status"));
+    assert!(dev_tools.iter().any(|t| t == "owo_config_get"));
+    assert!(dev_tools.iter().any(|t| t == "owo_harness_info"));
+    assert!(dev_tools.iter().any(|t| t == "owo_macros_list_actions"));
+    assert!(!dev_tools.iter().any(|t| t.starts_with("owo_speak_")));
+    assert!(!dev_tools.iter().any(|t| t.starts_with("owo_maker_")));
+    assert!(!dev_tools.iter().any(|t| t.starts_with("owo_print_")));
+    assert!(!dev_tools.iter().any(|t| t.starts_with("owo_hardware_")));
+
+    // 2. `maker` profile: maker & print only.
+    let maker_tools = list_tools("maker")?;
+    assert!(maker_tools.iter().any(|t| t.starts_with("owo_maker_")));
+    assert!(maker_tools.iter().any(|t| t.starts_with("owo_print_")));
+    assert!(!maker_tools.iter().any(|t| t.starts_with("owo_control_")));
+    assert!(!maker_tools.iter().any(|t| t.starts_with("owo_config_")));
+    assert!(!maker_tools.iter().any(|t| t.starts_with("owo_harness_")));
+    assert!(!maker_tools.iter().any(|t| t.starts_with("owo_macros_")));
+    assert!(!maker_tools.iter().any(|t| t.starts_with("owo_hardware_")));
+    assert!(!maker_tools.iter().any(|t| t.starts_with("owo_speak_")));
+
+    // 3. `hardware` profile: hardware only (hard denials still stripped).
+    let hw_tools = list_tools("hardware")?;
+    assert!(hw_tools.iter().any(|t| t == "owo_hardware_set_avatar"));
+    assert!(
+        !hw_tools
+            .iter()
+            .any(|t| t == "owo_hardware_system_factory_wipe")
+    );
+    assert!(!hw_tools.iter().any(|t| t == "owo_hardware_espflash"));
+    assert!(hw_tools.iter().all(|t| t.starts_with("owo_hardware_")));
+
+    // 4. Unknown profile fails closed to an empty tool set.
+    let unknown_tools = list_tools("nonexistent")?;
+    assert!(
+        unknown_tools.is_empty(),
+        "unknown profile must fail closed to 0 tools, got {unknown_tools:?}"
+    );
+
+    // 5. Explicit `[profiles.dev]` narrows built-in `dev` without leaking non-dev services.
+    let override_policy = format!(
+        "{policy_toml}\n[profiles.dev]\ntool_denylist = [\"owo_control_get_status\"]\n[profiles.dev.services]\nmacros = \"off\"\n"
+    );
+    write_atomic_secure(&policy_path, override_policy.as_bytes())?;
+    let narrowed_dev = list_tools("dev")?;
+    assert!(
+        narrowed_dev
+            .iter()
+            .any(|t| t == "owo_control_list_services")
+    );
+    assert!(!narrowed_dev.iter().any(|t| t == "owo_control_get_status"));
+    assert!(!narrowed_dev.iter().any(|t| t.starts_with("owo_macros_")));
+    assert!(!narrowed_dev.iter().any(|t| t.starts_with("owo_hardware_")));
+    assert!(!narrowed_dev.iter().any(|t| t.starts_with("owo_maker_")));
+    assert!(!narrowed_dev.iter().any(|t| t.starts_with("owo_print_")));
+
+    for (name, h) in [
+        ("hw", hw_handle),
+        ("maker", maker_handle),
+        ("print", print_handle),
+        ("macros", macros_handle),
+    ] {
+        h.join()
+            .map_err(|_| format!("mock {name} server panicked"))??;
+    }
+    Ok(())
+}

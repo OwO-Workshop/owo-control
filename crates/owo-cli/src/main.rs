@@ -27,8 +27,8 @@ Usage:\n\
   owo config <get|set|profile|validate|export-env> [args...]\n\
   owo ui [config|mux|speak|hardware|macros|maker|harness|install|approve|print][/<path>] [--detach] [--json] [--browser] [--no-open] [--idle-timeout-secs <n>]\n\
   owo ui serve-socket [--socket <path>] [--idle-timeout-secs <n>]\n\
-  owo mcp [--service <svc>...] [--profile <name>]\n\
-  owo mcp print [--agent <claude|codex|agy|opencode|goose|cursor|all>] [--service <svc>...] [--profile <name>]\n\
+  owo mcp [--service <svc>...] [--profile <dev|maker|hardware|name>]\n\
+  owo mcp print [--agent <claude|codex|agy|opencode|goose|cursor|all>] [--service <svc>...] [--profile <dev|maker|hardware|name>]\n\
   owo mcp doctor [--json]\n\
   owo --version | --help\n"
 }

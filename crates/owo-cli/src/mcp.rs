@@ -336,11 +336,11 @@ impl McpGateway {
 
         let policy = &effective.mcp_policy;
         let profile = self.opts.profile.as_deref();
-        let profile_cfg = profile.and_then(|p| policy.profiles.get(p));
-        if profile.is_some() && profile_cfg.is_none() {
+        if profile.is_some_and(|p| !policy.has_profile(p)) {
             // Unknown profile fails closed to empty tool set.
             return tools;
         }
+        let profile_cfg = profile.and_then(|p| policy.profiles.get(p));
 
         let service_permitted = |svc: &str| -> PolicyTier {
             if !self.filter_set.is_empty() && !self.filter_set.contains(svc) {
