@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -17,7 +18,11 @@ use owo_cli::ui_guard::{
 };
 use owo_cli::ui_http::{UiLoopbackServer, UiUnixServer};
 use owo_config::{ConfigFile, ensure_secure_dir, write_atomic_secure};
-use owo_ipc::{UnixIpcListener, connect_verified};
+use owo_ipc::{
+    HealthResult, HealthStatus, MAX_FRAME_BYTES, PeerCredentials, PingResult, SERVICE_RPC_VERSION,
+    ServiceDescribeResult, ServiceHandler, ServiceToolDef, ToolCallParams, ToolCallResult,
+    ToolContent, UnixIpcListener, connect_verified, serve_rpc_connection,
+};
 use serde_json::{Value, json};
 
 struct ShortEnv {
@@ -876,7 +881,6 @@ fn guard_routes_only_allowlisted_mux_tools() {
         "/api/svc/mux/",
         "/api/svc/mux/get_settings/x",
         "/api/svc/mux/../config",
-        "/api/svc/speak/get_settings",
     ] {
         let req = Request {
             target: bad,
@@ -884,6 +888,21 @@ fn guard_routes_only_allowlisted_mux_tools() {
         };
         assert_eq!(route(&req, mode), Err(Denial::NotFound), "{bad}");
     }
+    // Non-mux services route to the policy-checked ServiceCall proxy.
+    let speak_req = Request {
+        target: "/api/svc/speak/get_settings",
+        ..post
+    };
+    assert_eq!(
+        route(&speak_req, mode),
+        Ok(Route::Api {
+            endpoint: ApiEndpoint::ServiceCall {
+                service: "speak".into(),
+                tool: "get_settings".into(),
+            },
+            body_length: 2,
+        })
+    );
     let get = Request {
         method: Method::Get,
         content_length_header: None,
@@ -1476,5 +1495,623 @@ fn mux_apps_api_crud_round_trip_over_loopback_and_unix_with_strict_csp()
         .join()
         .map_err(|_| "unix server panicked")?
         .map_err(|e| format!("unix server error: {e}"))?;
+    Ok(())
+}
+
+struct FakeSpeakService {
+    call_count: Arc<AtomicUsize>,
+    slow_delay: Duration,
+    large_len: usize,
+}
+
+impl ServiceHandler for FakeSpeakService {
+    fn ping(&self, _peer: &PeerCredentials) -> Result<PingResult, owo_ipc::IpcError> {
+        Ok(PingResult {
+            ok: true,
+            service: "speak".into(),
+            version: "0.1.0".into(),
+            pid: std::process::id(),
+        })
+    }
+
+    fn health(&self, _peer: &PeerCredentials) -> Result<HealthResult, owo_ipc::IpcError> {
+        Ok(HealthResult {
+            status: HealthStatus::Ok,
+            service: "speak".into(),
+            version: "0.1.0".into(),
+            uptime_secs: 1,
+            details: json!({}),
+        })
+    }
+
+    fn describe(
+        &self,
+        _peer: &PeerCredentials,
+    ) -> Result<ServiceDescribeResult, owo_ipc::IpcError> {
+        Ok(ServiceDescribeResult {
+            service: "speak".into(),
+            version: "0.1.0".into(),
+            protocol_version: SERVICE_RPC_VERSION,
+            tools: vec![
+                ServiceToolDef {
+                    name: "get_status".into(),
+                    description: "Read-only dictation status".into(),
+                    input_schema: json!({"type": "object"}),
+                    read_only: true,
+                    destructive: false,
+                },
+                ServiceToolDef {
+                    name: "start_dictation".into(),
+                    description: "Start dictation".into(),
+                    input_schema: json!({"type": "object"}),
+                    read_only: false,
+                    destructive: false,
+                },
+                ServiceToolDef {
+                    name: "export_vault".into(),
+                    description: "Hard-denied destructive action".into(),
+                    input_schema: json!({"type": "object"}),
+                    read_only: false,
+                    destructive: true,
+                },
+                ServiceToolDef {
+                    name: "slow_tool".into(),
+                    description: "Sleeps beyond timeout".into(),
+                    input_schema: json!({"type": "object"}),
+                    read_only: true,
+                    destructive: false,
+                },
+                ServiceToolDef {
+                    name: "big_tool".into(),
+                    description: "Returns oversized text".into(),
+                    input_schema: json!({"type": "object"}),
+                    read_only: true,
+                    destructive: false,
+                },
+            ],
+        })
+    }
+
+    fn call_tool(
+        &self,
+        _peer: &PeerCredentials,
+        params: ToolCallParams,
+    ) -> Result<ToolCallResult, owo_ipc::IpcError> {
+        self.call_count.fetch_add(1, Ordering::SeqCst);
+        match params.name.as_str() {
+            "get_status" => Ok(ToolCallResult {
+                content: vec![ToolContent::text(
+                    json!({"state": "idle", "args": params.arguments}).to_string(),
+                )],
+                is_error: false,
+            }),
+            "start_dictation" => Ok(ToolCallResult {
+                content: vec![ToolContent::text(
+                    json!({"started": true, "args": params.arguments}).to_string(),
+                )],
+                is_error: false,
+            }),
+            "slow_tool" => {
+                thread::sleep(self.slow_delay);
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text("late")],
+                    is_error: false,
+                })
+            }
+            "big_tool" => Ok(ToolCallResult {
+                content: vec![ToolContent::text("x".repeat(self.large_len))],
+                is_error: false,
+            }),
+            other => Err(owo_ipc::IpcError::Rpc {
+                code: -32601,
+                message: format!("unknown tool '{other}'"),
+            }),
+        }
+    }
+}
+
+fn write_test_mcp_policy(env: &ShortEnv, toml_body: &str) -> Result<(), Box<dyn Error>> {
+    write_atomic_secure(
+        &ConfigFile::McpPolicy.path_in(&env.config_dir),
+        toml_body.as_bytes(),
+    )?;
+    Ok(())
+}
+
+fn register_test_service_descriptor(
+    env: &ShortEnv,
+    service: &str,
+    socket_path: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let services_dir = env.config_dir.join("services");
+    ensure_secure_dir(&services_dir)?;
+    let payload = serde_json::to_vec_pretty(&json!({
+        "service": service,
+        "socket_path": socket_path.to_string_lossy(),
+    }))?;
+    write_atomic_secure(&services_dir.join(format!("{service}.json")), &payload)?;
+    Ok(())
+}
+
+fn spawn_fake_speak(
+    socket_path: &Path,
+    connections: usize,
+    call_count: Arc<AtomicUsize>,
+    slow_delay: Duration,
+    large_len: usize,
+) -> Result<thread::JoinHandle<()>, Box<dyn Error>> {
+    let listener = UnixIpcListener::bind(socket_path)?;
+    let handler = FakeSpeakService {
+        call_count,
+        slow_delay,
+        large_len,
+    };
+    Ok(thread::spawn(move || {
+        for _ in 0..connections {
+            if let Ok((stream, peer)) = listener.accept_verified() {
+                let _ = serve_rpc_connection(stream, &peer, &handler);
+            }
+        }
+    }))
+}
+
+#[test]
+fn svc_proxy_guard_routes_service_calls_and_rejects_malformed_paths() {
+    let tok = "0123456789abcdef0123456789abcdef";
+    let mode = TransportMode::Loopback {
+        port: 4321,
+        token: tok,
+    };
+    let post = Request {
+        method: Method::Post,
+        target: "/api/svc/speak/get_status",
+        host_header: Some("127.0.0.1:4321"),
+        origin_header: Some("http://127.0.0.1:4321"),
+        token_header: Some(tok),
+        content_length_header: Some("2"),
+        has_transfer_encoding: false,
+    };
+    assert_eq!(
+        route(&post, mode),
+        Ok(Route::Api {
+            endpoint: ApiEndpoint::ServiceCall {
+                service: "speak".into(),
+                tool: "get_status".into(),
+            },
+            body_length: 2,
+        })
+    );
+
+    for bad in [
+        "/api/svc/",
+        "/api/svc/speak",
+        "/api/svc/speak/",
+        "/api/svc/speak/get_status/extra",
+        "/api/svc/SPEAK/get_status",
+        "/api/svc/speak/BAD",
+        "/api/svc/speak/bad-tool",
+        "/api/svc/speak/../config",
+        "/api/svc/../etc/passwd",
+    ] {
+        let req = Request {
+            target: bad,
+            ..post
+        };
+        assert_eq!(route(&req, mode), Err(Denial::NotFound), "{bad}");
+    }
+
+    let get = Request {
+        method: Method::Get,
+        content_length_header: None,
+        ..post
+    };
+    assert_eq!(route(&get, mode), Err(Denial::NotFound));
+
+    let no_tok = Request {
+        token_header: None,
+        ..post
+    };
+    assert_eq!(route(&no_tok, mode), Err(Denial::Forbidden));
+
+    let over = (MAX_BODY_BYTES + 1).to_string();
+    let too_big = Request {
+        content_length_header: Some(&over),
+        ..post
+    };
+    assert_eq!(route(&too_big, mode), Err(Denial::PayloadTooLarge));
+}
+
+#[test]
+fn svc_proxy_unknown_service_and_unknown_tool_return_404() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("s4")?;
+    write_test_mcp_policy(
+        &env,
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.speak]\nmode = \"allow\"\n",
+    )?;
+    let state = env.ui_state();
+
+    let r_unknown_svc = state.dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "nonexistent".into(),
+            tool: "ping".into(),
+        },
+        b"{}",
+    );
+    assert_eq!(r_unknown_svc.status, 404, "{}", r_unknown_svc.body);
+
+    let r_builtin = state.dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "control".into(),
+            tool: "get_status".into(),
+        },
+        b"{}",
+    );
+    assert_eq!(r_builtin.status, 404, "{}", r_builtin.body);
+
+    let sock = env.runtime_dir.join("speak").join("control.sock");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fake = spawn_fake_speak(&sock, 1, Arc::clone(&calls), Duration::ZERO, 16)?;
+
+    let r_unknown_tool = state.dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "speak".into(),
+            tool: "does_not_exist".into(),
+        },
+        b"{}",
+    );
+    assert_eq!(r_unknown_tool.status, 404, "{}", r_unknown_tool.body);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    fake.join().map_err(|_| "fake speak panicked")?;
+    Ok(())
+}
+
+#[test]
+fn svc_proxy_allow_and_deny_paths_over_loopback_and_unix() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("sa")?;
+    let sock = env.runtime_dir.join("speak").join("control.sock");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fake = spawn_fake_speak(&sock, 5, Arc::clone(&calls), Duration::ZERO, 16)?;
+    let state = env.ui_state();
+
+    // Missing mcp-policy.toml -> fail-closed 403
+    let r_no_policy = state.dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "speak".into(),
+            tool: "get_status".into(),
+        },
+        b"{}",
+    );
+    assert_eq!(r_no_policy.status, 403, "{}", r_no_policy.body);
+
+    // Service tier = off -> 403
+    write_test_mcp_policy(&env, "schema_version = 1\ndefault_action = \"off\"\n")?;
+    let r_off = state.dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "speak".into(),
+            tool: "get_status".into(),
+        },
+        b"{}",
+    );
+    assert_eq!(r_off.status, 403, "{}", r_off.body);
+
+    // Service tier = read-only -> read_only tool allowed (200), write tool denied (403)
+    write_test_mcp_policy(
+        &env,
+        "schema_version = 1\ndefault_action = \"off\"\n[services.speak]\nmode = \"read-only\"\n",
+    )?;
+    let r_ro_ok = state.dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "speak".into(),
+            tool: "get_status".into(),
+        },
+        b"{}",
+    );
+    assert_eq!(r_ro_ok.status, 200, "{}", r_ro_ok.body);
+
+    let r_ro_deny = state.dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "speak".into(),
+            tool: "start_dictation".into(),
+        },
+        b"{}",
+    );
+    assert_eq!(r_ro_deny.status, 403, "{}", r_ro_deny.body);
+
+    // Service tier = allow -> hard-denied destructive tool still 403
+    write_test_mcp_policy(
+        &env,
+        "schema_version = 1\ndefault_action = \"off\"\n[services.speak]\nmode = \"allow\"\n",
+    )?;
+    let r_hard_deny = state.dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "speak".into(),
+            tool: "export_vault".into(),
+        },
+        b"{}",
+    );
+    assert_eq!(r_hard_deny.status, 403, "{}", r_hard_deny.body);
+
+    // Loopback server allow path with token + CSP
+    let lb_server = UiLoopbackServer::bind_ephemeral(env.ui_state(), Duration::from_secs(10))?;
+    let port = lb_server.port();
+    let token = lb_server.token().to_string();
+    let lb_handle = thread::spawn(move || lb_server.serve());
+
+    let body = r#"{"lang":"en"}"#;
+    let r_lb = send_tcp_request(
+        port,
+        &format!(
+            "POST /api/svc/speak/start_dictation HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )?;
+    assert_eq!(r_lb.status, 200, "{}", String::from_utf8_lossy(&r_lb.body));
+    assert_eq!(r_lb.header("content-security-policy"), Some(STRICT_CSP));
+    let lb_json = r_lb.json()?;
+    assert!(
+        lb_json["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("\"started\":true"))
+    );
+
+    let r_lb_bye = send_tcp_request(
+        port,
+        &format!(
+            "POST /api/bye HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ),
+    )?;
+    assert_eq!(r_lb_bye.status, 200);
+    lb_handle.join().map_err(|_| "loopback server panicked")??;
+
+    // AF_UNIX serve-socket allow path
+    let ui_sock = env.runtime_dir.join("ui.sock");
+    let ux_server = UiUnixServer::bind(&ui_sock, env.ui_state(), Duration::from_secs(10))?;
+    let ux_sock = ui_sock.clone();
+    let ux_handle = thread::spawn(move || ux_server.serve());
+
+    let r_ux = send_unix_request(
+        &ux_sock,
+        &format!(
+            "POST /api/svc/speak/start_dictation HTTP/1.1\r\nHost: owo-ui\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )?;
+    assert_eq!(r_ux.status, 200, "{}", String::from_utf8_lossy(&r_ux.body));
+    let ux_json = r_ux.json()?;
+    assert!(
+        ux_json["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("\"started\":true"))
+    );
+
+    let r_ux_bye = send_unix_request(
+        &ux_sock,
+        "POST /api/bye HTTP/1.1\r\nHost: owo-ui\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )?;
+    assert_eq!(r_ux_bye.status, 200);
+    ux_handle.join().map_err(|_| "unix server panicked")??;
+
+    fake.join().map_err(|_| "fake speak panicked")?;
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    Ok(())
+}
+
+#[test]
+fn svc_proxy_prompt_user_stages_service_call_card_and_forwards_only_after_approve()
+-> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("sp")?;
+    write_test_mcp_policy(
+        &env,
+        "schema_version = 1\ndefault_action = \"off\"\n[services.speak]\nmode = \"prompt-user\"\n",
+    )?;
+    let sock = env.runtime_dir.join("custom-speak.sock");
+    register_test_service_descriptor(&env, "speak", &sock)?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fake = spawn_fake_speak(&sock, 4, Arc::clone(&calls), Duration::ZERO, 16)?;
+    let state = env.ui_state();
+
+    // 1. Stage under prompt-user -> returns approval card, does NOT forward call yet
+    let staged = state.dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "speak".into(),
+            tool: "start_dictation".into(),
+        },
+        br#"{"lang":"en"}"#,
+    );
+    assert_eq!(staged.status, 200, "{}", staged.body);
+    assert_eq!(staged.body["ok"], json!(false));
+    assert_eq!(staged.body["status"], json!("prompt_user_required"));
+    assert_eq!(staged.body["approval_required"], json!(true));
+    assert_eq!(
+        staged.body["approval"]["action"]["kind"],
+        json!("service_call")
+    );
+    assert_eq!(staged.body["approval"]["action"]["service"], json!("speak"));
+    assert_eq!(
+        staged.body["approval"]["action"]["tool"],
+        json!("start_dictation")
+    );
+    assert!(
+        staged.body["approval"]["action"]["args_summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("lang"))
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 2. Deny card -> service still never called
+    let card_id = staged.body["approval"]["id"]
+        .as_str()
+        .ok_or("missing approval id")?;
+    let deny_body = serde_json::to_vec(&json!({ "id": card_id, "decision": "deny" }))?;
+    let denied = state.dispatch_api(ApiEndpoint::ApproveConfirm, &deny_body);
+    assert_eq!(denied.status, 200, "{}", denied.body);
+    assert_eq!(denied.body["approval"]["status"], json!("denied"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 3. Stage again and Approve -> forwards exact arguments to fake service!
+    let staged2 = state.dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "speak".into(),
+            tool: "start_dictation".into(),
+        },
+        br#"{"lang":"en"}"#,
+    );
+    assert_eq!(staged2.status, 200);
+    let card_id2 = staged2.body["approval"]["id"]
+        .as_str()
+        .ok_or("missing approval id 2")?;
+    let approve_body = serde_json::to_vec(&json!({ "id": card_id2, "decision": "approve" }))?;
+    let approved = state.dispatch_api(ApiEndpoint::ApproveConfirm, &approve_body);
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    assert_eq!(approved.body["approval"]["status"], json!("approved"));
+    assert!(
+        approved.body["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("\"started\":true") && t.contains("\"lang\":\"en\""))
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 4. Stage, then tighten policy to off -> Approve is refused (403) and service is not called
+    let staged3 = state.dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "speak".into(),
+            tool: "start_dictation".into(),
+        },
+        br#"{"lang":"fr"}"#,
+    );
+    let card_id3 = staged3.body["approval"]["id"]
+        .as_str()
+        .ok_or("missing approval id 3")?;
+    write_test_mcp_policy(
+        &env,
+        "schema_version = 1\ndefault_action = \"off\"\n[services.speak]\nmode = \"off\"\n",
+    )?;
+    let approve_body3 = serde_json::to_vec(&json!({ "id": card_id3, "decision": "approve" }))?;
+    let blocked = state.dispatch_api(ApiEndpoint::ApproveConfirm, &approve_body3);
+    assert_eq!(blocked.status, 403, "{}", blocked.body);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    fake.join().map_err(|_| "fake speak panicked")?;
+    Ok(())
+}
+
+#[test]
+fn svc_proxy_timeout_and_oversize_response_return_bounded_errors() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("st")?;
+    write_test_mcp_policy(
+        &env,
+        "schema_version = 1\ndefault_action = \"off\"\n[services.speak]\nmode = \"allow\"\n",
+    )?;
+    let sock = env.runtime_dir.join("speak").join("control.sock");
+
+    // 0. Service socket missing -> 503 Service Unavailable
+    let r_offline = env.ui_state().dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "speak".into(),
+            tool: "get_status".into(),
+        },
+        b"{}",
+    );
+    assert_eq!(r_offline.status, 503, "{}", r_offline.body);
+
+    // 1. Timeout -> 504 Gateway Timeout
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fake_slow = spawn_fake_speak(&sock, 1, Arc::clone(&calls), Duration::from_millis(350), 16)?;
+    let state = env
+        .ui_state()
+        .with_svc_rpc_timeout(Duration::from_millis(100))
+        .with_svc_max_response_bytes(512);
+
+    let r_timeout = state.dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "speak".into(),
+            tool: "slow_tool".into(),
+        },
+        b"{}",
+    );
+    assert_eq!(r_timeout.status, 504, "{}", r_timeout.body);
+    assert!(
+        r_timeout.body["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("timed out"))
+    );
+    fake_slow.join().map_err(|_| "fake slow panicked")?;
+
+    // 2. Oversize response (exceeds configured proxy cap) -> 502 Bad Gateway
+    let fake_big = spawn_fake_speak(&sock, 1, Arc::clone(&calls), Duration::ZERO, 2048)?;
+    let r_big = state.dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "speak".into(),
+            tool: "big_tool".into(),
+        },
+        b"{}",
+    );
+    assert_eq!(r_big.status, 502, "{}", r_big.body);
+    assert!(
+        r_big.body["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("exceed"))
+    );
+    fake_big.join().map_err(|_| "fake big panicked")?;
+
+    // 3. Oversize raw NDJSON frame (> 1 MiB owo-ipc hard ceiling) -> 502 Bad Gateway
+    let raw_sock = env.runtime_dir.join("speak").join("raw.sock");
+    register_test_service_descriptor(&env, "speak", &raw_sock)?;
+    let raw_listener = UnixIpcListener::bind(&raw_sock)?;
+    let raw_handle = thread::spawn(move || {
+        if let Ok((stream, _peer)) = raw_listener.accept_verified() {
+            let Ok(mut writer) = stream.try_clone() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok() {
+                let desc = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "service": "speak",
+                        "version": "0.1.0",
+                        "protocol_version": SERVICE_RPC_VERSION,
+                        "tools": [{
+                            "name": "huge_frame",
+                            "description": "huge",
+                            "inputSchema": {"type": "object"},
+                            "read_only": true,
+                            "destructive": false
+                        }]
+                    }
+                });
+                let _ = writeln!(writer, "{desc}");
+                let _ = writer.flush();
+            }
+            line.clear();
+            if reader.read_line(&mut line).is_ok() {
+                let huge = "a".repeat(MAX_FRAME_BYTES + 64);
+                let _ = writeln!(
+                    writer,
+                    "{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{huge}\"}}],\"isError\":false}}}}"
+                );
+                let _ = writer.flush();
+            }
+        }
+    });
+
+    let r_huge = env.ui_state().dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "speak".into(),
+            tool: "huge_frame".into(),
+        },
+        b"{}",
+    );
+    assert_eq!(r_huge.status, 502, "{}", r_huge.body);
+    assert!(
+        r_huge.body["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("exceed"))
+    );
+    raw_handle.join().map_err(|_| "raw fake panicked")?;
+
     Ok(())
 }

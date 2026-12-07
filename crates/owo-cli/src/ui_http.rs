@@ -865,6 +865,7 @@ const fn status_reason(code: u16) -> &'static str {
         413 => "Payload Too Large",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Internal Server Error",
     }
 }

@@ -2,24 +2,28 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use owo_config::{
-    ConfigError, ConfigFile, HELPER_ACTIONS_FILENAME, HELPER_HOTKEYS_FILENAME,
-    HelperActionsWriteOutcome, LkgConfigStore, MuxAppPreset, expand_config_path,
+    ConfigError, ConfigFile, EffectiveConfig, HELPER_ACTIONS_FILENAME, HELPER_HOTKEYS_FILENAME,
+    HelperActionsWriteOutcome, LkgConfigStore, MuxAppPreset, PolicyTier, expand_config_path,
     parse_and_validate_helper_actions, parse_and_validate_helper_hotkeys, read_secure_string,
     remove_mux_app, set_config_key, try_write_helper_actions_if_ungated, upsert_mux_app,
     write_helper_hotkeys,
 };
-use owo_ipc::{IpcError, RpcClient};
+use owo_ipc::{IpcError, RpcClient, ServiceToolDef};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::discovery::collect_service_sockets;
+use crate::mcp::{is_hard_denied, normalize_wire_tool_name};
 use crate::mcp_doctor::run_doctor;
 use crate::status::build_status_report;
 use crate::touch_id::touch_id_enabled_from_env;
 use crate::ui_approvals::{
     ApprovalDecision, ApprovalKind, ApprovalStore, PRESENCE_CHECK_FAILED_PREFIX,
+    summarize_service_args,
 };
 use crate::ui_assets::{THEMES_JSON, normalize_theme_preset};
 use crate::ui_guard::{ApiEndpoint, MAX_JSON_DEPTH, check_json_depth};
@@ -30,6 +34,12 @@ const DEFAULT_MUX_CONTROL_SOCKET: &str = "~/Library/Application Support/owo-mux/
 /// Stays under the 2 s timeout of Mux's `ui.sock` client so Mux sees our error, not its own.
 const MUX_RPC_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// Default timeout for proxied product `AF_UNIX` Service RPC v1 calls.
+pub const DEFAULT_SVC_RPC_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// Default maximum serialized JSON response size (256 KiB) for proxied product Service RPC calls.
+pub const DEFAULT_SVC_MAX_RESPONSE_BYTES: usize = 256 * 1024;
+
 /// Shared runtime state for `owo ui` HTTP handlers.
 #[derive(Debug, Clone)]
 pub struct UiAppState {
@@ -37,6 +47,8 @@ pub struct UiAppState {
     pub runtime_dir: PathBuf,
     pub app_search_dirs: Vec<PathBuf>,
     pub approvals: ApprovalStore,
+    pub svc_rpc_timeout: Duration,
+    pub svc_max_response_bytes: usize,
 }
 
 /// JSON response produced by [`UiAppState::dispatch_api`].
@@ -134,7 +146,23 @@ impl UiAppState {
             runtime_dir,
             app_search_dirs,
             approvals,
+            svc_rpc_timeout: DEFAULT_SVC_RPC_TIMEOUT,
+            svc_max_response_bytes: DEFAULT_SVC_MAX_RESPONSE_BYTES,
         }
+    }
+
+    /// Overrides the timeout applied to proxied product `AF_UNIX` Service RPC calls.
+    #[must_use]
+    pub const fn with_svc_rpc_timeout(mut self, timeout: Duration) -> Self {
+        self.svc_rpc_timeout = timeout;
+        self
+    }
+
+    /// Overrides the maximum serialized JSON response size for proxied product Service RPC calls.
+    #[must_use]
+    pub const fn with_svc_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.svc_max_response_bytes = max_bytes;
+        self
     }
 
     /// Returns the currently configured canonical theme preset ID from `owo.toml` (default `owo_brass`).
@@ -202,12 +230,212 @@ impl UiAppState {
             ApiEndpoint::ApproveStage => self.handle_approve_stage(body_bytes),
             ApiEndpoint::ApproveConfirm => self.handle_approve_confirm(body_bytes),
             ApiEndpoint::MuxTool(tool) => self.handle_mux_tool(tool, body_bytes),
+            ApiEndpoint::ServiceCall { service, tool } => {
+                self.handle_service_call(&service, &tool, body_bytes)
+            }
             ApiEndpoint::Bye => ApiReply {
                 status: 200,
                 body: json!({ "ok": true, "shutting_down": true }),
                 should_shutdown: true,
             },
         }
+    }
+
+    /// Policy-checked product Service RPC proxy (`POST /api/svc/<service>/<tool>`).
+    fn handle_service_call(&self, service: &str, tool: &str, body_bytes: &[u8]) -> ApiReply {
+        let arguments = if body_bytes.trim_ascii().is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_slice::<Value>(body_bytes) {
+                Ok(obj @ Value::Object(_)) => obj,
+                Ok(_) => {
+                    return ApiReply::err(
+                        400,
+                        format!("{service}/{tool}: arguments must be a JSON object"),
+                    );
+                }
+                Err(err) => {
+                    return ApiReply::err(
+                        400,
+                        format!("{service}/{tool}: invalid JSON body: {err}"),
+                    );
+                }
+            }
+        };
+
+        let (socket_path, tier, effective) = match self.resolve_service_policy_and_socket(service) {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+        let (mut client, raw_tool) =
+            match self.connect_and_find_tool(service, tool, &socket_path, tier, &effective) {
+                Ok(v) => v,
+                Err(reply) => return reply,
+            };
+
+        match tier {
+            PolicyTier::PromptUser => {
+                let kind = ApprovalKind::ServiceCall {
+                    service: service.to_string(),
+                    tool: tool.to_string(),
+                    args_summary: summarize_service_args(&arguments),
+                    arguments,
+                };
+                match self.approvals.stage(kind) {
+                    Ok(card) => ApiReply::ok(json!({
+                        "ok": false,
+                        "status": "prompt_user_required",
+                        "approval_required": true,
+                        "approval": card,
+                    })),
+                    Err(err) => ApiReply::err(400, err),
+                }
+            }
+            PolicyTier::Allow | PolicyTier::ReadOnly => {
+                match self.invoke_checked_tool(
+                    service,
+                    tool,
+                    &socket_path,
+                    &mut client,
+                    &raw_tool.name,
+                    arguments,
+                ) {
+                    Ok(result) => ApiReply::ok(result),
+                    Err(reply) => reply,
+                }
+            }
+            PolicyTier::Off => ApiReply::forbidden(format!(
+                "service '{service}' is disabled by mcp-policy.toml"
+            )),
+        }
+    }
+
+    fn resolve_service_policy_and_socket(
+        &self,
+        service: &str,
+    ) -> Result<(PathBuf, PolicyTier, Arc<EffectiveConfig>), ApiReply> {
+        // Built-in services cannot be shadowed or proxied as external AF_UNIX services.
+        if matches!(service, "control" | "config" | "harness") {
+            return Err(ApiReply::err(404, format!("unknown service '{service}'")));
+        }
+
+        let sockets = collect_service_sockets(&self.config_dir, &self.runtime_dir, &[]);
+        let Some((socket_path, _source)) = sockets.get(service) else {
+            return Err(ApiReply::err(404, format!("unknown service '{service}'")));
+        };
+
+        let lkg = LkgConfigStore::new(&self.config_dir, None);
+        let effective = lkg
+            .current()
+            .map_err(|err| ApiReply::err(500, err.to_string()))?;
+        if !effective.mcp_policy_valid {
+            return Err(ApiReply::forbidden(
+                "mcp-policy.toml is missing or invalid (fail-closed)",
+            ));
+        }
+
+        let tier = effective.mcp_policy.effective_tier(service, None);
+        if !tier.is_enabled() {
+            return Err(ApiReply::forbidden(format!(
+                "service '{service}' is disabled by mcp-policy.toml"
+            )));
+        }
+
+        Ok((socket_path.clone(), tier, effective))
+    }
+
+    fn connect_and_find_tool(
+        &self,
+        service: &str,
+        tool: &str,
+        socket_path: &Path,
+        tier: PolicyTier,
+        effective: &EffectiveConfig,
+    ) -> Result<(RpcClient, ServiceToolDef), ApiReply> {
+        let mut client = RpcClient::connect(socket_path, self.svc_rpc_timeout)
+            .map_err(|err| map_svc_ipc_error(service, tool, socket_path, &err))?;
+        let desc = client
+            .describe()
+            .map_err(|err| map_svc_ipc_error(service, tool, socket_path, &err))?;
+
+        let Some(raw_tool) = desc.tools.into_iter().find(|candidate| {
+            normalize_wire_tool_name(service, &candidate.name)
+                .is_some_and(|(_, action)| action == tool)
+        }) else {
+            return Err(ApiReply::err(
+                404,
+                format!("unknown tool '{tool}' for service '{service}'"),
+            ));
+        };
+
+        let mux_allow_orch = effective
+            .mcp_policy
+            .services
+            .mux
+            .as_ref()
+            .is_some_and(|m| m.allow_orchestrate);
+        if is_hard_denied(
+            service,
+            tool,
+            raw_tool.read_only,
+            raw_tool.destructive,
+            tier,
+            mux_allow_orch,
+        ) {
+            return Err(ApiReply::forbidden(format!(
+                "tool '{service}/{tool}' is denied by mcp-policy.toml"
+            )));
+        }
+
+        Ok((client, raw_tool))
+    }
+
+    fn invoke_checked_tool(
+        &self,
+        service: &str,
+        tool: &str,
+        socket_path: &Path,
+        client: &mut RpcClient,
+        remote_name: &str,
+        arguments: Value,
+    ) -> Result<Value, ApiReply> {
+        let res = client
+            .call_tool(remote_name, arguments)
+            .map_err(|err| map_svc_ipc_error(service, tool, socket_path, &err))?;
+        let value =
+            serde_json::to_value(&res).map_err(|err| ApiReply::err(500, err.to_string()))?;
+        let encoded_len = serde_json::to_vec(&value)
+            .map(|b| b.len())
+            .map_err(|err| ApiReply::err(500, err.to_string()))?;
+        if encoded_len > self.svc_max_response_bytes {
+            return Err(ApiReply::err(
+                502,
+                format!(
+                    "{service}/{tool}: service RPC response ({encoded_len} bytes) exceeded maximum size ({} bytes)",
+                    self.svc_max_response_bytes
+                ),
+            ));
+        }
+        Ok(value)
+    }
+
+    fn forward_approved_service_call(
+        &self,
+        service: &str,
+        tool: &str,
+        arguments: &Value,
+    ) -> Result<Value, ApiReply> {
+        let (socket_path, tier, effective) = self.resolve_service_policy_and_socket(service)?;
+        let (mut client, raw_tool) =
+            self.connect_and_find_tool(service, tool, &socket_path, tier, &effective)?;
+        self.invoke_checked_tool(
+            service,
+            tool,
+            &socket_path,
+            &mut client,
+            &raw_tool.name,
+            arguments.clone(),
+        )
     }
 
     /// Forwards one allowlisted tool to Mux's `control.sock` as `ctl/call`.
@@ -480,13 +708,43 @@ impl UiAppState {
                 return ApiReply::err(400, format!("invalid approval confirm payload: {err}"));
             }
         };
-        match self
-            .approvals
-            .resolve(&req.id, req.decision, &self.config_dir)
-        {
-            Ok(card) => ApiReply::ok(json!({ "approval": card })),
-            Err(err) if err.starts_with(PRESENCE_CHECK_FAILED_PREFIX) => ApiReply::forbidden(err),
-            Err(err) => ApiReply::err(400, err),
+        let mut svc_err_reply: Option<ApiReply> = None;
+        match self.approvals.resolve_with_service_caller(
+            &req.id,
+            req.decision,
+            &self.config_dir,
+            |service, tool, arguments| match self
+                .forward_approved_service_call(service, tool, arguments)
+            {
+                Ok(val) => Ok(val),
+                Err(reply) => {
+                    let msg = reply
+                        .body
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("service call failed")
+                        .to_string();
+                    svc_err_reply = Some(reply);
+                    Err(msg)
+                }
+            },
+        ) {
+            Ok(resolution) => match resolution.service_result {
+                Some(result) => ApiReply::ok(json!({
+                    "approval": resolution.card,
+                    "result": result,
+                })),
+                None => ApiReply::ok(json!({ "approval": resolution.card })),
+            },
+            Err(err) => {
+                if let Some(reply) = svc_err_reply {
+                    reply
+                } else if err.starts_with(PRESENCE_CHECK_FAILED_PREFIX) {
+                    ApiReply::forbidden(err)
+                } else {
+                    ApiReply::err(400, err)
+                }
+            }
         }
     }
 }
@@ -512,6 +770,50 @@ fn mux_control_socket(config_dir: &Path) -> Result<PathBuf, String> {
 fn mux_not_running(err: &IpcError) -> bool {
     matches!(err, IpcError::Io { source, .. }
         if matches!(source.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused))
+}
+
+fn ipc_is_timeout(err: &IpcError) -> bool {
+    match err {
+        IpcError::StreamIo(source) | IpcError::Io { source, .. } => {
+            matches!(source.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+        }
+        _ => false,
+    }
+}
+
+fn map_svc_ipc_error(service: &str, tool: &str, socket_path: &Path, err: &IpcError) -> ApiReply {
+    if ipc_is_timeout(err) {
+        return ApiReply::err(
+            504,
+            format!("{service}/{tool}: service RPC timed out: {err}"),
+        );
+    }
+    if mux_not_running(err) {
+        return ApiReply::err(
+            503,
+            format!(
+                "OwO service '{service}' is not running ({}): {err}",
+                socket_path.display()
+            ),
+        );
+    }
+    match err {
+        IpcError::FrameTooLarge { max_bytes } => ApiReply::err(
+            502,
+            format!("{service}/{tool}: service RPC response exceeded {max_bytes}-byte limit"),
+        ),
+        IpcError::Rpc { code, message } => ApiReply::err(
+            502,
+            format!("{service}/{tool}: RPC error ({code}): {message}"),
+        ),
+        other => ApiReply::err(
+            502,
+            format!(
+                "{service}/{tool}: service socket {}: {other}",
+                socket_path.display()
+            ),
+        ),
+    }
 }
 
 /// True for Mux calls Mux gates as orchestrate tier: hosts, add-ons, and agent permission bypass.
