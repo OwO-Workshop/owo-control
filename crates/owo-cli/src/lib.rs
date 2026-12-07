@@ -3,6 +3,8 @@
 
 pub mod config_cmd;
 pub mod discovery;
+pub mod doctor;
+pub mod install;
 pub mod mcp;
 pub mod mcp_doctor;
 pub mod mcp_print;
