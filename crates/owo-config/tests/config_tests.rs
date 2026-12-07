@@ -1777,3 +1777,38 @@ config = "allow"
 
     Ok(())
 }
+
+#[test]
+fn owo_toml_updates_defaults_off_and_validates_strictly() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("updates-cfg")?;
+    let store = ConfigStore::new(&tmp.path);
+
+    // Defaults strictly to auto_check = false, auto_apply = false (Pillar 2 zero-background-network).
+    let (eff_default, _) = store.load_strict(None)?;
+    assert!(!eff_default.owo.updates.auto_check);
+    assert!(!eff_default.owo.updates.auto_apply);
+
+    // Explicit opt-in via set_config_key round-trips cleanly.
+    set_config_key(&tmp.path, ConfigFile::Owo, "updates.auto_check", "true")?;
+    let (eff_opt_in, _) = store.load_strict(None)?;
+    assert!(eff_opt_in.owo.updates.auto_check);
+    assert!(!eff_opt_in.owo.updates.auto_apply);
+
+    // Unknown key or non-boolean value in [updates] fails closed.
+    assert!(matches!(
+        parse_and_validate_toml(
+            ConfigFile::Owo,
+            "schema_version = 1\n[updates]\nauto_check = \"yes\"\n"
+        ),
+        Err(ConfigError::SchemaViolation { .. })
+    ));
+    assert!(matches!(
+        parse_and_validate_toml(
+            ConfigFile::Owo,
+            "schema_version = 1\n[updates]\nchannel = \"nightly\"\n"
+        ),
+        Err(ConfigError::SchemaViolation { .. })
+    ));
+
+    Ok(())
+}

@@ -8,6 +8,7 @@ pub mod install;
 pub mod mcp;
 pub mod mcp_doctor;
 pub mod mcp_print;
+pub mod setup;
 pub mod status;
 pub mod touch_id;
 pub mod ui_api;

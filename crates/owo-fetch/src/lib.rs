@@ -10,7 +10,10 @@ pub mod verify;
 
 pub use allowlist::ValidatedUrl;
 pub use error::FetchError;
-pub use fetch::{DigestSpec, FetchReport, FetchRequest, FetchSource, run_fetch};
+pub use fetch::{
+    DigestSpec, FetchReport, FetchRequest, FetchSource, ReleaseCheckReport, check_latest_release,
+    parse_release_tag_from_url, run_fetch, validate_owo_repo_name,
+};
 pub use sha256::{
     Sha256, constant_time_eq, normalize_sha256_hex, sha256_file_nofollow, sha256_hex,
 };

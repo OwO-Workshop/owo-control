@@ -813,6 +813,59 @@ fn path_exists_nofollow(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+/// Returns `true` when `spec` appears to be installed and managed by Homebrew on Apple Silicon
+/// (`/opt/homebrew/Cellar` or `/opt/homebrew/Caskroom`). Strictly read-only, zero network.
+#[must_use]
+pub fn is_homebrew_managed(spec: &ComponentSpec) -> bool {
+    let cask_dir = Path::new("/opt/homebrew/Caskroom").join(spec.id);
+    if cask_dir.is_dir() {
+        return true;
+    }
+    let cellar_dir = Path::new("/opt/homebrew/Cellar").join(spec.id);
+    if cellar_dir.is_dir() {
+        return true;
+    }
+    for bin in spec.binary_names {
+        let brew_bin = Path::new("/opt/homebrew/bin").join(bin);
+        if let Ok(target) = fs::read_link(&brew_bin)
+            && target.to_string_lossy().contains("Cellar/")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Executes Tier-1 or Tier-2 (`--purge-data`) clean uninstall across every component in
+/// [`COMPONENT_SPECS`], removing `owo-control` last.
+pub fn run_uninstall_all(
+    purge_data: bool,
+    dry_run: bool,
+    paths: &InstallPaths,
+    ops: &dyn SystemOps,
+) -> Result<Vec<UninstallReport>, String> {
+    let mut reports = Vec::with_capacity(COMPONENT_SPECS.len());
+    for spec in COMPONENT_SPECS.iter().filter(|s| s.id != "owo-control") {
+        let opts = UninstallOptions {
+            component: spec.id.to_string(),
+            purge_data,
+            dry_run,
+            assume_yes: true,
+            as_json: false,
+        };
+        reports.push(run_uninstall(&opts, paths, ops)?);
+    }
+    let control_opts = UninstallOptions {
+        component: "owo-control".to_string(),
+        purge_data,
+        dry_run,
+        assume_yes: true,
+        as_json: false,
+    };
+    reports.push(run_uninstall(&control_opts, paths, ops)?);
+    Ok(reports)
+}
+
 /// CLI entrypoint for `owo install`.
 pub fn run_install_command(
     config_dir: &Path,
@@ -960,8 +1013,10 @@ pub fn run_uninstall_command(
     }
 
     let mut opts = UninstallOptions::default();
+    let mut all_components = false;
     for arg in args {
         match arg.as_str() {
+            "--all" => all_components = true,
             "--purge-data" => opts.purge_data = true,
             "--dry-run" => opts.dry_run = true,
             "--yes" | "-y" => opts.assume_yes = true,
@@ -982,8 +1037,36 @@ pub fn run_uninstall_command(
         }
     }
 
+    if all_components && !opts.component.is_empty() {
+        return Err(format!(
+            "specify either <component> or --all, not both\n\n{}",
+            uninstall_usage()
+        ));
+    }
+
+    if all_components {
+        opts.component = "all".to_string();
+        confirm_uninstall_or_abort(&opts)?;
+        let paths =
+            InstallPaths::from_defaults(config_dir.to_path_buf(), runtime_dir.to_path_buf())?;
+        let reports = run_uninstall_all(opts.purge_data, opts.dry_run, &paths, &RealSystemOps)?;
+        if opts.as_json {
+            return serde_json::to_string_pretty(&reports)
+                .map(|s| format!("{s}\n"))
+                .map_err(|e| e.to_string());
+        }
+        let mut out = String::new();
+        for report in &reports {
+            out.push_str(&render_uninstall_text(report));
+        }
+        return Ok(out);
+    }
+
     if opts.component.is_empty() {
-        return Err(format!("missing <component>\n\n{}", uninstall_usage()));
+        return Err(format!(
+            "missing <component> or --all\n\n{}",
+            uninstall_usage()
+        ));
     }
 
     // Fail closed on invalid component before prompting.
@@ -1073,5 +1156,5 @@ fn install_usage() -> &'static str {
 }
 
 fn uninstall_usage() -> &'static str {
-    "Usage:\n  owo uninstall <component> [--purge-data] [--dry-run] [--yes|-y] [--json]\n"
+    "Usage:\n  owo uninstall (<component> | --all) [--purge-data] [--dry-run] [--yes|-y] [--json]\n"
 }

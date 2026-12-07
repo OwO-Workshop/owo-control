@@ -344,3 +344,109 @@ fn commit_staged_artifact(
         }
     }
 }
+
+/// Structured result emitted by `owo-fetch check-release <repo> [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReleaseCheckReport {
+    pub repo: String,
+    pub latest_tag: Option<String>,
+    pub release_url: String,
+}
+
+/// Validates a short `OwO-Workshop` repository slug (`^[a-z0-9][a-z0-9_-]{0,63}$`).
+pub fn validate_owo_repo_name(raw: &str) -> Result<String, FetchError> {
+    let trimmed = raw.trim();
+    let slug = trimmed.strip_prefix("OwO-Workshop/").unwrap_or(trimmed);
+    let valid = !slug.is_empty()
+        && slug.len() <= 64
+        && slug.as_bytes()[0].is_ascii_alphanumeric()
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
+    if !valid {
+        return Err(FetchError::DisallowedUrl {
+            url: raw.to_string(),
+            reason: "repository slug must be lowercase ASCII [a-z0-9_-] (max 64 chars)".into(),
+        });
+    }
+    Ok(slug.to_string())
+}
+
+/// Extracts a safe release tag from a validated `https://github.com/OwO-Workshop/<repo>/releases/tag/<tag>` URL.
+#[must_use]
+pub fn parse_release_tag_from_url(effective_url: &str, expected_repo: &str) -> Option<String> {
+    let validated = ValidatedUrl::parse(effective_url).ok()?;
+    if validated.host() != "github.com" {
+        return None;
+    }
+    let expected_prefix = format!("/OwO-Workshop/{expected_repo}/releases/tag/");
+    let tag = validated.path().strip_prefix(&expected_prefix)?;
+    if tag.is_empty()
+        || tag.len() > 64
+        || tag.contains('/')
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
+/// Checks the latest tagged GitHub Release for an allowlisted `OwO-Workshop/<repo>` via TLS 1.3
+/// HEAD redirect (`https://github.com/OwO-Workshop/<repo>/releases/latest`).
+pub fn check_latest_release(repo_raw: &str) -> Result<ReleaseCheckReport, FetchError> {
+    let repo = validate_owo_repo_name(repo_raw)?;
+    let url = ValidatedUrl::parse(&format!(
+        "https://github.com/OwO-Workshop/{repo}/releases/latest"
+    ))?;
+
+    let output = Command::new("/usr/bin/curl")
+        .arg("--proto")
+        .arg("=https")
+        .arg("--proto-redir")
+        .arg("=https")
+        .arg("--tlsv1.3")
+        .arg("--head")
+        .arg("--silent")
+        .arg("--show-error")
+        .arg("--location")
+        .arg("--max-redirs")
+        .arg("5")
+        .arg("--connect-timeout")
+        .arg("10")
+        .arg("--max-time")
+        .arg("20")
+        .arg("--output")
+        .arg("/dev/null")
+        .arg("--write-out")
+        .arg("%{url_effective}")
+        .arg("--")
+        .arg(url.as_str())
+        .output()
+        .map_err(|source| FetchError::Io {
+            path: PathBuf::from("/usr/bin/curl"),
+            source,
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(FetchError::DownloadFailed(stderr));
+    }
+
+    let effective = String::from_utf8(output.stdout)
+        .map_err(|_| FetchError::DownloadFailed("curl returned non-UTF-8 effective URL".into()))?
+        .trim()
+        .to_string();
+    let _ = ValidatedUrl::parse(&effective).map_err(|err| FetchError::DisallowedUrl {
+        url: effective.clone(),
+        reason: format!("release redirect escaped Zone B2 allowlist: {err}"),
+    })?;
+
+    let latest_tag = parse_release_tag_from_url(&effective, &repo);
+    Ok(ReleaseCheckReport {
+        repo: format!("OwO-Workshop/{repo}"),
+        latest_tag,
+        release_url: effective,
+    })
+}

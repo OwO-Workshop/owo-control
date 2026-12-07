@@ -56,13 +56,14 @@ pub enum UiSurface {
     Maker,
     Harness,
     Install,
+    Setup,
     Approve,
     Print,
 }
 
 impl UiSurface {
     /// All canonical surface names in display order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Config,
         Self::Mux,
         Self::Speak,
@@ -71,6 +72,7 @@ impl UiSurface {
         Self::Maker,
         Self::Harness,
         Self::Install,
+        Self::Setup,
         Self::Approve,
         Self::Print,
     ];
@@ -87,6 +89,7 @@ impl UiSurface {
             "maker" => Some(Self::Maker),
             "harness" => Some(Self::Harness),
             "install" => Some(Self::Install),
+            "setup" => Some(Self::Setup),
             "approve" => Some(Self::Approve),
             "print" => Some(Self::Print),
             _ => None,
@@ -105,6 +108,7 @@ impl UiSurface {
             Self::Maker => "maker",
             Self::Harness => "harness",
             Self::Install => "install",
+            Self::Setup => "setup",
             Self::Approve => "approve",
             Self::Print => "print",
         }
@@ -122,6 +126,7 @@ impl UiSurface {
             Self::Maker => "OwO Maker",
             Self::Harness => "OwO Harness",
             Self::Install => "Modular Installer",
+            Self::Setup => "Setup Wizard",
             Self::Approve => "Approvals",
             Self::Print => "OwO Print",
         }
@@ -245,6 +250,7 @@ pub enum ApiEndpoint {
     ThemeGet,
     ThemeSet,
     McpDoctor,
+    SetupStatus,
     ApproveList,
     ApproveStage,
     ApproveConfirm,
@@ -367,6 +373,7 @@ pub fn route(req: &Request<'_>, mode: TransportMode<'_>) -> Result<Route, Denial
             (Method::Get, "/api/theme") => (ApiEndpoint::ThemeGet, false),
             (Method::Post, "/api/theme") => (ApiEndpoint::ThemeSet, true),
             (Method::Get, "/api/mcp/doctor") => (ApiEndpoint::McpDoctor, false),
+            (Method::Get, "/api/setup/status") => (ApiEndpoint::SetupStatus, false),
             (Method::Get, "/api/approve/list") => (ApiEndpoint::ApproveList, false),
             (Method::Post, "/api/approve/stage") => (ApiEndpoint::ApproveStage, true),
             (Method::Post, "/api/approve/confirm") => (ApiEndpoint::ApproveConfirm, true),

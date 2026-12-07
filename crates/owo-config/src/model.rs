@@ -53,6 +53,8 @@ pub struct OwoConfig {
     #[serde(default)]
     pub security: SecurityConfig,
     #[serde(default)]
+    pub updates: UpdatesConfig,
+    #[serde(default)]
     pub profiles: BTreeMap<String, ProfileOverlay>,
 }
 
@@ -65,9 +67,21 @@ impl Default for OwoConfig {
             agents: BTreeMap::new(),
             hotkeys: HotkeysConfig::default(),
             security: SecurityConfig::default(),
+            updates: UpdatesConfig::default(),
             profiles: BTreeMap::new(),
         }
     }
+}
+
+/// Opt-in update settings (`~/.config/owo/owo.toml` `[updates]`).
+/// Both fields default strictly to `false` to preserve Pillar 2's zero-background-network invariant.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatesConfig {
+    #[serde(default)]
+    pub auto_check: bool,
+    #[serde(default)]
+    pub auto_apply: bool,
 }
 
 fn default_profile_name() -> String {

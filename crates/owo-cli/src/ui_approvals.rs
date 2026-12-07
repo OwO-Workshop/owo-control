@@ -92,6 +92,22 @@ pub enum ApprovalKind {
     InstallComponent {
         component: String,
     },
+    ApplyUpdate {
+        component: String,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        from_file: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    UninstallComponent {
+        component: String,
+        #[serde(default)]
+        purge_data: bool,
+    },
     UpdateMcpPolicy {
         service: String,
         mode: String,
@@ -591,6 +607,133 @@ fn validate_and_describe(
                 ApprovalKind::InstallComponent { component: trimmed },
             ))
         }
+        ApprovalKind::ApplyUpdate {
+            component,
+            version,
+            from_file,
+            url,
+            sha256,
+        } => {
+            let trimmed = component.trim().to_ascii_lowercase();
+            if !ALLOWED_COMPONENTS.contains(&trimmed.as_str()) {
+                return Err(format!(
+                    "unknown OwO component '{component}' (allowed: {})",
+                    ALLOWED_COMPONENTS.join(", ")
+                ));
+            }
+            for opt_str in [
+                version.as_deref(),
+                from_file.as_deref(),
+                url.as_deref(),
+                sha256.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if opt_str.bytes().any(|b| b < 0x20 || b == 0x7f) || opt_str.contains("..") {
+                    return Err(
+                        "update parameters contain disallowed control characters or traversal"
+                            .into(),
+                    );
+                }
+            }
+            let mut diff_lines = vec!["@@ verified update plan (Zone B2/B3) @@".to_string()];
+            if let Some(ref f) = from_file {
+                diff_lines.push(format!(
+                    "+ owo update {trimmed} --from-file {} --verify-codesign",
+                    escape_diff_value(f)
+                ));
+            } else if let Some(ref u) = url {
+                diff_lines.push(format!(
+                    "+ owo update {trimmed} --url {} --verify-codesign",
+                    escape_diff_value(u)
+                ));
+            } else {
+                diff_lines.push(format!("+ owo update {trimmed} --check"));
+                diff_lines.push(format!(
+                    "+ # or Homebrew: brew upgrade OwO-Workshop/tap/{trimmed}"
+                ));
+            }
+            if let Some(ref v) = version {
+                diff_lines.push(format!("+ target_version = \"{}\"", escape_diff_value(v)));
+            }
+            if let Some(ref s) = sha256 {
+                diff_lines.push(format!("+ sha256 = \"{}\"", escape_diff_value(s)));
+            }
+            Ok((
+                format!("Update {trimmed}"),
+                "Zone B2/B3".into(),
+                "Human confirmation required before applying a verified Zone B2/B3 update (zero background auto-apply)."
+                    .into(),
+                format!("component={trimmed} · verify=SHA-256 + codesign + stapler"),
+                diff_lines,
+                false,
+                ApprovalKind::ApplyUpdate {
+                    component: trimmed,
+                    version,
+                    from_file,
+                    url,
+                    sha256,
+                },
+            ))
+        }
+        ApprovalKind::UninstallComponent {
+            component,
+            purge_data,
+        } => {
+            let trimmed = component.trim().to_ascii_lowercase();
+            if trimmed != "all" && !ALLOWED_COMPONENTS.contains(&trimmed.as_str()) {
+                return Err(format!(
+                    "unknown OwO component '{component}' (allowed: {}, all)",
+                    ALLOWED_COMPONENTS.join(", ")
+                ));
+            }
+            let target_flag = if trimmed == "all" {
+                "--all".to_string()
+            } else {
+                trimmed.clone()
+            };
+            let (title, badge, summary, scope, diff_lines) = if purge_data {
+                (
+                    format!("Tier-2 Crypto-Shred & Uninstall {trimmed}"),
+                    "Tier-2 Purge".into(),
+                    "High-risk Tier-2 uninstall (--purge-data): crypto-shreds macOS Keychain keys FIRST, removes runtime state & overlay config, and runs tccutil reset."
+                        .into(),
+                    format!("component={trimmed} · tier=2 (crypto-shred + purge) · high_risk=true"),
+                    vec![
+                        "@@ Tier-2 clean removal (--purge-data) @@".into(),
+                        format!("- security delete-generic-password (Keychain keys FIRST for {trimmed})"),
+                        format!("- owo uninstall {target_flag} --purge-data --yes"),
+                        "- tccutil reset All <bundle-id>".into(),
+                    ],
+                )
+            } else {
+                (
+                    format!("Uninstall {trimmed} (Tier-1)"),
+                    "Tier-1 Remove".into(),
+                    "Tier-1 uninstall removes app/binary, LaunchAgent plist, and runtime sockets while preserving ~/.config/owo/ and encrypted .owoe vaults."
+                        .into(),
+                    format!("component={trimmed} · tier=1 (preserves config & vaults)"),
+                    vec![
+                        "@@ Tier-1 clean removal @@".into(),
+                        format!("- owo uninstall {target_flag} --yes"),
+                        "+ preserves ~/.config/owo/ and encrypted .owoe vaults".into(),
+                    ],
+                )
+            };
+            Ok((
+                title,
+                badge,
+                summary,
+                scope,
+                diff_lines,
+                purge_data,
+                ApprovalKind::UninstallComponent {
+                    component: trimmed,
+                    purge_data,
+                },
+            ))
+        }
         ApprovalKind::UpdateMcpPolicy { service, mode } => {
             let svc = service.trim().to_ascii_lowercase();
             let tier = mode.trim().to_ascii_lowercase();
@@ -854,6 +997,48 @@ fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<Str
             }
             Ok(format!(
                 "approved install plan for {component}; run `brew install OwO-Workshop/tap/{component}` or `owo-fetch --from-file {component}.owo-pkg --sha256sums SHA256SUMS.txt --verify-codesign` (Zone B1 never initiates network downloads)"
+            ))
+        }
+        ApprovalKind::ApplyUpdate {
+            component,
+            from_file,
+            url,
+            ..
+        } => {
+            if !ALLOWED_COMPONENTS.contains(&component.as_str()) {
+                return Err(format!("component '{component}' not in allowlist"));
+            }
+            let cmd = if let Some(f) = from_file {
+                format!(
+                    "owo update {component} --from-file {f} --sha256sums SHA256SUMS.txt --verify-codesign"
+                )
+            } else if let Some(u) = url {
+                format!(
+                    "owo update {component} --url {u} --sha256sums SHA256SUMS.txt --verify-codesign"
+                )
+            } else {
+                format!("owo update {component} --check")
+            };
+            Ok(format!(
+                "approved update plan for {component}; run `{cmd}` (Zone B1 never initiates background network downloads)"
+            ))
+        }
+        ApprovalKind::UninstallComponent {
+            component,
+            purge_data,
+        } => {
+            if component != "all" && !ALLOWED_COMPONENTS.contains(&component.as_str()) {
+                return Err(format!("component '{component}' not in allowlist"));
+            }
+            let target = if component == "all" {
+                "--all"
+            } else {
+                component.as_str()
+            };
+            let tier_flag = if *purge_data { " --purge-data" } else { "" };
+            Ok(format!(
+                "approved Tier-{} uninstall plan for {component}; run `owo uninstall {target}{tier_flag} --yes`",
+                if *purge_data { 2 } else { 1 }
             ))
         }
         ApprovalKind::UpdateMcpPolicy { service, mode } => {

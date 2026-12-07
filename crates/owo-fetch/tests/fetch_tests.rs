@@ -1081,3 +1081,47 @@ fn slsa_sigstore_bundle_pins_fulcio_oidc_issuer_and_repo_identity()
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }
+
+#[test]
+fn check_release_validates_repo_slug_and_parses_tag_urls() {
+    assert_eq!(
+        owo_fetch::validate_owo_repo_name("owo-control").ok(),
+        Some("owo-control".to_string())
+    );
+    assert_eq!(
+        owo_fetch::validate_owo_repo_name("OwO-Workshop/owo-mux").ok(),
+        Some("owo-mux".to_string())
+    );
+    assert!(owo_fetch::validate_owo_repo_name("../evil").is_err());
+    assert!(owo_fetch::validate_owo_repo_name("other-org/owo-control").is_err());
+    assert!(owo_fetch::validate_owo_repo_name("").is_err());
+
+    assert_eq!(
+        owo_fetch::parse_release_tag_from_url(
+            "https://github.com/OwO-Workshop/owo-control/releases/tag/v0.2.1",
+            "owo-control"
+        ),
+        Some("v0.2.1".to_string())
+    );
+    assert_eq!(
+        owo_fetch::parse_release_tag_from_url(
+            "https://github.com/OwO-Workshop/owo-control/releases",
+            "owo-control"
+        ),
+        None
+    );
+    assert_eq!(
+        owo_fetch::parse_release_tag_from_url(
+            "https://github.com/OwO-Workshop/owo-speak/releases/tag/v0.2.1",
+            "owo-control"
+        ),
+        None
+    );
+    assert_eq!(
+        owo_fetch::parse_release_tag_from_url(
+            "https://evil.example/OwO-Workshop/owo-control/releases/tag/v0.2.1",
+            "owo-control"
+        ),
+        None
+    );
+}

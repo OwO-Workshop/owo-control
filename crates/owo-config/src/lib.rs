@@ -44,7 +44,7 @@ pub use model::{
     McpProfilePolicy, McpReadOnlyServicePolicy, McpServicesPolicy, McpSpeakServicePolicy,
     MuxAppPreset, MuxApps, MuxConfig, OwoConfig, PolicyTier, PrintConfig, PrintDaemonConfig,
     PrintMuxBridgeConfig, PrintPrinterProfile, PrintSafetyConfig, PrintSlicerConfig,
-    ProfileOverlay, SecurityConfig, SpeakConfig, ThemeConfig, validate_mux_app_id,
+    ProfileOverlay, SecurityConfig, SpeakConfig, ThemeConfig, UpdatesConfig, validate_mux_app_id,
     validate_mux_app_preset,
 };
 pub use paths::{

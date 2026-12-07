@@ -162,14 +162,14 @@ fn guard_rejects_non_loopback_wrong_origin_dns_rebind_missing_token_and_oversize
     );
     assert!(validate_loopback_addr(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)).is_err());
 
-    // Strict 10-surface canonical enum
+    // Strict 11-surface canonical enum
     for s in [
-        "config", "mux", "speak", "hardware", "macros", "maker", "harness", "install", "approve",
-        "print",
+        "config", "mux", "speak", "hardware", "macros", "maker", "harness", "install", "setup",
+        "approve", "print",
     ] {
         assert!(UiSurface::parse(s).is_some(), "expected surface {s}");
     }
-    assert_eq!(UiSurface::ALL.len(), 10);
+    assert_eq!(UiSurface::ALL.len(), 11);
     for bad in [
         "", "evil", "../etc", "settings", "CONFIG", "studio", "helper", "control", "mcp",
     ] {
