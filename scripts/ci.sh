@@ -61,6 +61,10 @@ if command -v cargo-deny >/dev/null 2>&1 && [ -f "deny.toml" ]; then
   cargo deny check bans
 fi
 
+echo "==> Checking scripts/uninstall.sh (Bash 3.2 syntax + dry-run + tests)"
+/bin/bash -n scripts/test-uninstall.sh
+/bin/bash ./scripts/test-uninstall.sh
+
 echo "==> Running cargo fmt --all -- --check"
 cargo fmt --all -- --check
 
