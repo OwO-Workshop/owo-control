@@ -1,13 +1,79 @@
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
-use std::process::Command;
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::fd::FromRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use owo_config::validate_no_traversal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::FetchError;
 use crate::sha256::{constant_time_eq, normalize_sha256_hex, sha256_file_nofollow};
+use crate::staging::{StagingDir, default_stage_root};
+
+/// Maximum allowed size of an offline `.sigstore.json` bundle (4 MiB).
+const MAX_SLSA_BUNDLE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Entitlement policy enforced by Zone B3 offline verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntitlementPolicy {
+    /// Zone B1 zero-network runtime: forbids both `com.apple.security.network.client`
+    /// and `com.apple.security.network.server`.
+    ZoneB1ZeroNetwork,
+    /// Zone B2 isolated fetcher (`owo-fetch`): requires `com.apple.security.app-sandbox = true`
+    /// and permits ONLY `com.apple.security.app-sandbox` and `com.apple.security.network.client`.
+    ZoneB2Fetcher,
+}
+
+impl EntitlementPolicy {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ZoneB1ZeroNetwork => "zone-b1",
+            Self::ZoneB2Fetcher => "zone-b2",
+        }
+    }
+
+    /// Parses a CLI policy name (`zone-b1` or `zone-b2`).
+    pub fn parse(raw: &str) -> Result<Self, FetchError> {
+        match raw.trim() {
+            "zone-b1" => Ok(Self::ZoneB1ZeroNetwork),
+            "zone-b2" => Ok(Self::ZoneB2Fetcher),
+            other => Err(FetchError::VerificationFailed {
+                tool: "entitlements-policy".into(),
+                message: format!("unknown policy '{other}' (expected 'zone-b1' or 'zone-b2')"),
+            }),
+        }
+    }
+
+    fn is_forbidden(self, entitlement: &str) -> bool {
+        match self {
+            Self::ZoneB1ZeroNetwork => matches!(
+                entitlement,
+                "com.apple.security.network.client" | "com.apple.security.network.server"
+            ),
+            // Explicit allowlist for Zone B2: app-sandbox + network.client ONLY (zero TCC).
+            Self::ZoneB2Fetcher => !matches!(
+                entitlement,
+                "com.apple.security.app-sandbox" | "com.apple.security.network.client"
+            ),
+        }
+    }
+}
+
+/// Optional Zone B3 verification gates enabled for `verify_artifact`.
+#[derive(Debug, Clone, Default)]
+pub struct VerificationOptions {
+    pub check_codesign: bool,
+    pub expected_team_id: Option<String>,
+    pub check_stapler: bool,
+    pub slsa_bundle: Option<PathBuf>,
+    pub entitlement_policy: Option<EntitlementPolicy>,
+}
 
 /// Result of Zone B3 offline artifact verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -17,7 +83,10 @@ pub struct VerificationReport {
     pub archive_checked: bool,
     pub archive_entry_count: usize,
     pub codesign_verified: Option<bool>,
+    pub team_id_verified: Option<bool>,
     pub stapler_verified: Option<bool>,
+    pub slsa_verified: Option<bool>,
+    pub entitlements_verified: Option<bool>,
 }
 
 /// Parses a `SHA256SUMS.txt` file into a map of `filename -> lowercase_sha256_hex`.
@@ -317,8 +386,72 @@ fn validate_archive_entry_path(archive: &Path, entry: &str) -> Result<(), FetchE
     Ok(())
 }
 
-/// Verifies macOS code signature (`codesign --verify --deep --strict`).
-pub fn verify_codesign(path: &Path) -> Result<(), FetchError> {
+/// Extracts a non-adhoc Apple Developer ID `TeamIdentifier` from `codesign -dvv` output.
+///
+/// Fails closed on ad-hoc signatures (`Signature=adhoc`), non-Developer-ID authorities,
+/// duplicate `TeamIdentifier=` lines, `TeamIdentifier=not set`, or missing/malformed IDs.
+pub fn parse_codesign_team_id(output: &str) -> Result<String, FetchError> {
+    let mut team_id: Option<String> = None;
+    let mut has_developer_id_authority = false;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line == "Signature=adhoc" {
+            return Err(FetchError::TeamIdMismatch {
+                expected: "Developer ID TeamIdentifier".into(),
+                actual: "adhoc".into(),
+            });
+        }
+        if let Some(auth) = line.strip_prefix("Authority=")
+            && (auth.starts_with("Developer ID Application:")
+                || auth.starts_with("Developer ID Installer:"))
+        {
+            has_developer_id_authority = true;
+        }
+        if let Some(value) = line.strip_prefix("TeamIdentifier=") {
+            if team_id.is_some() {
+                return Err(FetchError::TeamIdMismatch {
+                    expected: "single Developer ID TeamIdentifier".into(),
+                    actual: "duplicate TeamIdentifier lines".into(),
+                });
+            }
+            team_id = Some(value.trim().to_string());
+        }
+    }
+
+    if !has_developer_id_authority {
+        return Err(FetchError::TeamIdMismatch {
+            expected: "Developer ID Authority".into(),
+            actual: "missing Developer ID Application/Installer authority".into(),
+        });
+    }
+
+    let Some(actual) = team_id else {
+        return Err(FetchError::TeamIdMismatch {
+            expected: "Developer ID TeamIdentifier".into(),
+            actual: "missing".into(),
+        });
+    };
+    if actual.is_empty() || actual.eq_ignore_ascii_case("not set") || !is_valid_team_id(&actual) {
+        return Err(FetchError::TeamIdMismatch {
+            expected: "Developer ID TeamIdentifier".into(),
+            actual,
+        });
+    }
+    Ok(actual)
+}
+
+fn is_valid_team_id(value: &str) -> bool {
+    value.len() == 10
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// Verifies macOS code signature (`codesign --verify --deep --strict`) and optionally pins
+/// an Apple-anchored Developer ID `TeamIdentifier` (rejecting ad-hoc, non-Developer-ID,
+/// and non-matching signatures).
+pub fn verify_codesign(path: &Path, expected_team_id: Option<&str>) -> Result<(), FetchError> {
     let output = Command::new("/usr/bin/codesign")
         .arg("--verify")
         .arg("--deep")
@@ -337,7 +470,664 @@ pub fn verify_codesign(path: &Path) -> Result<(), FetchError> {
             message: stderr,
         });
     }
+
+    if let Some(expected_raw) = expected_team_id {
+        let expected = expected_raw.trim();
+        if !is_valid_team_id(expected) {
+            return Err(FetchError::TeamIdMismatch {
+                expected: expected.to_string(),
+                actual:
+                    "invalid expected Team ID format (expected 10 uppercase alphanumeric chars)"
+                        .into(),
+            });
+        }
+
+        let details = Command::new("/usr/bin/codesign")
+            .arg("-dvv")
+            .arg("--")
+            .arg(path)
+            .output()
+            .map_err(|source| FetchError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if !details.status.success() {
+            let stderr = String::from_utf8_lossy(&details.stderr).trim().to_string();
+            return Err(FetchError::VerificationFailed {
+                tool: "codesign -dvv".into(),
+                message: stderr,
+            });
+        }
+
+        // `codesign -dvv` emits signature metadata on stderr.
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&details.stdout),
+            String::from_utf8_lossy(&details.stderr)
+        );
+        let actual = parse_codesign_team_id(&combined)?;
+        if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+            return Err(FetchError::TeamIdMismatch {
+                expected: expected.to_string(),
+                actual,
+            });
+        }
+
+        // Cryptographically enforce Apple root anchor + Developer ID cert OID + subject.OU.
+        let req = format!(
+            "=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] \
+             and certificate leaf[field.1.2.840.113635.100.6.1.13] \
+             and certificate leaf[subject.OU] = \"{expected}\""
+        );
+        let pinned = Command::new("/usr/bin/codesign")
+            .arg("--verify")
+            .arg("--deep")
+            .arg("--strict")
+            .arg("-R")
+            .arg(&req)
+            .arg("--")
+            .arg(path)
+            .output()
+            .map_err(|source| FetchError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if !pinned.status.success() {
+            let stderr = String::from_utf8_lossy(&pinned.stderr).trim().to_string();
+            return Err(FetchError::VerificationFailed {
+                tool: "codesign -R".into(),
+                message: stderr,
+            });
+        }
+    }
+
     Ok(())
+}
+
+/// Lints an Apple XML entitlements plist against `policy` using macOS `/usr/bin/plutil`
+/// (fail-closed on forbidden enabled entitlements, missing Zone B2 sandbox, or malformed plist).
+pub fn lint_entitlements_plist(
+    plist_xml: &str,
+    policy: EntitlementPolicy,
+) -> Result<(), FetchError> {
+    if plist_xml.trim().is_empty() {
+        return match policy {
+            EntitlementPolicy::ZoneB1ZeroNetwork => Ok(()),
+            EntitlementPolicy::ZoneB2Fetcher => Err(FetchError::ForbiddenEntitlement {
+                entitlement: "missing required com.apple.security.app-sandbox".into(),
+                policy: policy.as_str().to_string(),
+            }),
+        };
+    }
+
+    let json_bytes = run_stdin_command(
+        "/usr/bin/plutil",
+        &["-convert", "json", "-o", "-", "--", "-"],
+        plist_xml.as_bytes(),
+        "entitlements-lint",
+    )?;
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_bytes).map_err(|e| FetchError::VerificationFailed {
+            tool: "entitlements-lint".into(),
+            message: format!("plutil JSON output was invalid: {e}"),
+        })?;
+    let Some(map) = parsed.as_object() else {
+        return Err(FetchError::VerificationFailed {
+            tool: "entitlements-lint".into(),
+            message: "entitlements plist root must be a <dict>".into(),
+        });
+    };
+
+    for (key, value) in map {
+        let explicitly_false = matches!(value, serde_json::Value::Bool(false));
+        if !explicitly_false && policy.is_forbidden(key) {
+            return Err(FetchError::ForbiddenEntitlement {
+                entitlement: key.clone(),
+                policy: policy.as_str().to_string(),
+            });
+        }
+    }
+
+    if policy == EntitlementPolicy::ZoneB2Fetcher
+        && !matches!(
+            map.get("com.apple.security.app-sandbox"),
+            Some(serde_json::Value::Bool(true))
+        )
+    {
+        return Err(FetchError::ForbiddenEntitlement {
+            entitlement: "missing required com.apple.security.app-sandbox".into(),
+            policy: policy.as_str().to_string(),
+        });
+    }
+
+    Ok(())
+}
+
+fn run_stdin_command(
+    program: &str,
+    args: &[&str],
+    stdin_bytes: &[u8],
+    tool_name: &str,
+) -> Result<Vec<u8>, FetchError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|source| FetchError::Io {
+            path: PathBuf::from(program),
+            source,
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(stdin_bytes)
+            .map_err(|source| FetchError::Io {
+                path: PathBuf::from(program),
+                source,
+            })?;
+    }
+    let output = child.wait_with_output().map_err(|source| FetchError::Io {
+        path: PathBuf::from(program),
+        source,
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(FetchError::VerificationFailed {
+            tool: tool_name.into(),
+            message: stderr,
+        });
+    }
+    Ok(output.stdout)
+}
+
+/// Extracts embedded entitlements via `codesign -d --entitlements - --xml` and lints them
+/// against `policy`.
+pub fn verify_entitlements(path: &Path, policy: EntitlementPolicy) -> Result<(), FetchError> {
+    let output = Command::new("/usr/bin/codesign")
+        .arg("-d")
+        .arg("--entitlements")
+        .arg("-")
+        .arg("--xml")
+        .arg("--")
+        .arg(path)
+        .output()
+        .map_err(|source| FetchError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(FetchError::VerificationFailed {
+            tool: "codesign --entitlements".into(),
+            message: stderr,
+        });
+    }
+    let plist_xml =
+        String::from_utf8(output.stdout).map_err(|_| FetchError::VerificationFailed {
+            tool: "codesign --entitlements".into(),
+            message: "codesign emitted non-UTF-8 entitlements XML".into(),
+        })?;
+    lint_entitlements_plist(&plist_xml, policy)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SigstoreBundle {
+    media_type: String,
+    verification_material: SigstoreVerificationMaterial,
+    dsse_envelope: DsseEnvelope,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SigstoreVerificationMaterial {
+    certificate: Option<RawBytesHolder>,
+    x509_certificate_chain: Option<X509CertificateChain>,
+    tlog_entries: Vec<TlogEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct X509CertificateChain {
+    certificates: Vec<RawBytesHolder>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawBytesHolder {
+    raw_bytes: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TlogEntry {
+    log_id: Option<TlogLogId>,
+    inclusion_promise: Option<TlogInclusionPromise>,
+    inclusion_proof: Option<TlogInclusionProof>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TlogLogId {
+    key_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TlogInclusionPromise {
+    signed_entry_timestamp: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TlogInclusionProof {
+    root_hash: String,
+    tree_size: serde_json::Value,
+    checkpoint: Option<TlogCheckpoint>,
+}
+
+#[derive(Deserialize)]
+struct TlogCheckpoint {
+    envelope: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DsseEnvelope {
+    payload_type: String,
+    payload: String,
+    signatures: Vec<DsseSignature>,
+}
+
+#[derive(Deserialize)]
+struct DsseSignature {
+    sig: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InTotoStatement {
+    #[serde(rename = "_type")]
+    statement_type: String,
+    subject: Vec<InTotoSubject>,
+    predicate_type: String,
+    predicate: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct InTotoSubject {
+    digest: BTreeMap<String, String>,
+}
+
+/// Verifies an offline SLSA Sigstore `.sigstore.json` bundle file against `expected_sha256`
+/// (refusing symlinks via `O_NOFOLLOW`, non-blocking against FIFOs, and strictly capping reads at 4 MiB).
+pub fn verify_slsa_bundle(bundle_path: &Path, expected_sha256: &str) -> Result<(), FetchError> {
+    validate_no_traversal(bundle_path).map_err(|e| FetchError::InvalidPath {
+        path: bundle_path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    let c_path =
+        CString::new(bundle_path.as_os_str().as_bytes()).map_err(|_| FetchError::InvalidPath {
+            path: bundle_path.display().to_string(),
+            reason: "bundle path contains interior NUL".into(),
+        })?;
+    // SAFETY: `c_path` is NUL-terminated; O_NOFOLLOW atomically refuses symlinks and O_NONBLOCK avoids FIFO hangs.
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(FetchError::SymlinkRefused(bundle_path.to_path_buf()));
+        }
+        return Err(FetchError::Io {
+            path: bundle_path.to_path_buf(),
+            source: err,
+        });
+    }
+    // SAFETY: `raw_fd` is newly opened and uniquely owned here.
+    let file = unsafe { File::from_raw_fd(raw_fd) };
+    let meta = file.metadata().map_err(|source| FetchError::Io {
+        path: bundle_path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(FetchError::InvalidPath {
+            path: bundle_path.display().to_string(),
+            reason: "SLSA bundle path is not a regular file".into(),
+        });
+    }
+    if meta.len() > MAX_SLSA_BUNDLE_BYTES {
+        return Err(FetchError::ArtifactTooLarge {
+            path: bundle_path.display().to_string(),
+            max_bytes: MAX_SLSA_BUNDLE_BYTES,
+        });
+    }
+
+    let mut body = String::new();
+    file.take(MAX_SLSA_BUNDLE_BYTES + 1)
+        .read_to_string(&mut body)
+        .map_err(|source| FetchError::Io {
+            path: bundle_path.to_path_buf(),
+            source,
+        })?;
+    if body.len() as u64 > MAX_SLSA_BUNDLE_BYTES {
+        return Err(FetchError::ArtifactTooLarge {
+            path: bundle_path.display().to_string(),
+            max_bytes: MAX_SLSA_BUNDLE_BYTES,
+        });
+    }
+    verify_slsa_bundle_str(&body, expected_sha256)
+}
+
+/// Verifies an offline SLSA Sigstore `.sigstore.json` bundle JSON document against
+/// `expected_sha256` (fail-closed on malformed structure, missing verification material,
+/// invalid DSSE cryptographic signature, non-SLSA predicate, or subject SHA-256 mismatch).
+pub fn verify_slsa_bundle_str(bundle_json: &str, expected_sha256: &str) -> Result<(), FetchError> {
+    // shortcut: verifies DSSE PAE cryptographic signature against the bundle's leaf X.509 certificate + Rekor tlogEntry structure + in-toto SLSA subject SHA-256; upgrade to pinned Fulcio root CA chain & Rekor Merkle inclusion proof verification once an offline Sigstore TUF trusted root is bundled.
+    let expected = normalize_sha256_hex(expected_sha256)?;
+    let bundle: SigstoreBundle = serde_json::from_str(bundle_json)
+        .map_err(|e| FetchError::SlsaVerificationFailed(format!("invalid bundle JSON: {e}")))?;
+
+    if !matches!(
+        bundle.media_type.as_str(),
+        "application/vnd.dev.sigstore.bundle+json;version=0.1"
+            | "application/vnd.dev.sigstore.bundle+json;version=0.2"
+            | "application/vnd.dev.sigstore.bundle.v0.3+json"
+    ) {
+        return Err(FetchError::SlsaVerificationFailed(format!(
+            "unsupported Sigstore bundle mediaType '{}'",
+            bundle.media_type
+        )));
+    }
+
+    let cert_b64 = bundle
+        .verification_material
+        .certificate
+        .as_ref()
+        .map(|c| c.raw_bytes.as_str())
+        .or_else(|| {
+            bundle
+                .verification_material
+                .x509_certificate_chain
+                .as_ref()
+                .and_then(|chain| chain.certificates.first())
+                .map(|c| c.raw_bytes.as_str())
+        })
+        .ok_or_else(|| {
+            FetchError::SlsaVerificationFailed(
+                "verificationMaterial missing certificate or x509CertificateChain".into(),
+            )
+        })?;
+    let cert_bytes = decode_base64(cert_b64).map_err(|e| {
+        FetchError::SlsaVerificationFailed(format!("invalid certificate base64: {e}"))
+    })?;
+    if cert_bytes.is_empty() {
+        return Err(FetchError::SlsaVerificationFailed(
+            "verificationMaterial certificate is empty".into(),
+        ));
+    }
+
+    if bundle.verification_material.tlog_entries.is_empty() {
+        return Err(FetchError::SlsaVerificationFailed(
+            "verificationMaterial missing non-empty tlogEntries".into(),
+        ));
+    }
+    let all_tlogs_valid = bundle
+        .verification_material
+        .tlog_entries
+        .iter()
+        .all(|entry| {
+            let key_id_ok = entry
+                .log_id
+                .as_ref()
+                .is_some_and(|l| decode_base64(&l.key_id).is_ok_and(|b| !b.is_empty()));
+            let promise_ok = entry.inclusion_promise.as_ref().is_some_and(|p| {
+                decode_base64(&p.signed_entry_timestamp).is_ok_and(|b| !b.is_empty())
+            });
+            let proof_ok = entry.inclusion_proof.as_ref().is_some_and(|p| {
+                decode_base64(&p.root_hash).is_ok_and(|b| !b.is_empty())
+                    && !p.tree_size.is_null()
+                    && p.checkpoint
+                        .as_ref()
+                        .is_some_and(|c| !c.envelope.trim().is_empty())
+            });
+            key_id_ok && (promise_ok || proof_ok)
+        });
+    if !all_tlogs_valid {
+        return Err(FetchError::SlsaVerificationFailed(
+            "tlogEntries contains an entry lacking valid logId.keyId or inclusionPromise/inclusionProof"
+                .into(),
+        ));
+    }
+
+    let dsse = &bundle.dsse_envelope;
+    if dsse.payload_type != "application/vnd.in-toto+json" {
+        return Err(FetchError::SlsaVerificationFailed(format!(
+            "unexpected dsseEnvelope.payloadType '{}'",
+            dsse.payload_type
+        )));
+    }
+    if dsse.signatures.is_empty() {
+        return Err(FetchError::SlsaVerificationFailed(
+            "dsseEnvelope missing non-empty signatures".into(),
+        ));
+    }
+
+    let mut decoded_sigs = Vec::with_capacity(dsse.signatures.len());
+    for sig_entry in &dsse.signatures {
+        let sig_bytes = decode_base64(&sig_entry.sig).map_err(|e| {
+            FetchError::SlsaVerificationFailed(format!(
+                "invalid dsseEnvelope signature base64: {e}"
+            ))
+        })?;
+        if sig_bytes.is_empty() {
+            return Err(FetchError::SlsaVerificationFailed(
+                "dsseEnvelope signature is empty".into(),
+            ));
+        }
+        decoded_sigs.push(sig_bytes);
+    }
+
+    let payload_bytes = decode_base64(&dsse.payload).map_err(|e| {
+        FetchError::SlsaVerificationFailed(format!("invalid dsseEnvelope payload base64: {e}"))
+    })?;
+
+    verify_dsse_signatures_with_openssl(
+        &cert_bytes,
+        &dsse.payload_type,
+        &payload_bytes,
+        &decoded_sigs,
+    )?;
+
+    let statement: InTotoStatement = serde_json::from_slice(&payload_bytes).map_err(|e| {
+        FetchError::SlsaVerificationFailed(format!(
+            "dsseEnvelope payload is not valid in-toto JSON: {e}"
+        ))
+    })?;
+
+    if !matches!(
+        statement.statement_type.as_str(),
+        "https://in-toto.io/Statement/v1" | "https://in-toto.io/Statement/v0.1"
+    ) {
+        return Err(FetchError::SlsaVerificationFailed(format!(
+            "unsupported in-toto statement _type '{}'",
+            statement.statement_type
+        )));
+    }
+    if !matches!(
+        statement.predicate_type.as_str(),
+        "https://slsa.dev/provenance/v1" | "https://slsa.dev/provenance/v0.2"
+    ) {
+        return Err(FetchError::SlsaVerificationFailed(format!(
+            "unsupported SLSA predicateType '{}'",
+            statement.predicate_type
+        )));
+    }
+    if !statement.predicate.is_object() {
+        return Err(FetchError::SlsaVerificationFailed(
+            "in-toto statement missing predicate object".into(),
+        ));
+    }
+    if statement.subject.is_empty() {
+        return Err(FetchError::SlsaVerificationFailed(
+            "in-toto statement missing non-empty subject".into(),
+        ));
+    }
+
+    let matched = statement.subject.iter().any(|subj| {
+        subj.digest
+            .get("sha256")
+            .and_then(|hex| normalize_sha256_hex(hex).ok())
+            .is_some_and(|actual| constant_time_eq(actual.as_bytes(), expected.as_bytes()))
+    });
+    if !matched {
+        return Err(FetchError::SlsaVerificationFailed(
+            "no in-toto subject digest.sha256 matches verified artifact SHA-256".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Cryptographically verifies at least one DSSE PAE signature against the DER X.509 certificate
+/// public key using macOS `/usr/bin/openssl` (zero network, ephemeral `0700` staging dir).
+fn verify_dsse_signatures_with_openssl(
+    cert_der: &[u8],
+    payload_type: &str,
+    payload_bytes: &[u8],
+    signatures: &[Vec<u8>],
+) -> Result<(), FetchError> {
+    let pubkey_pem = run_stdin_command(
+        "/usr/bin/openssl",
+        &["x509", "-inform", "DER", "-pubkey", "-noout"],
+        cert_der,
+        "openssl x509",
+    )
+    .map_err(|e| {
+        FetchError::SlsaVerificationFailed(format!("invalid X.509 DER certificate: {e}"))
+    })?;
+
+    // DSSEv1 Pre-Authentication Encoding (PAE):
+    // "DSSEv1 " + len(type) + " " + type + " " + len(body) + " " + body
+    let header = format!(
+        "DSSEv1 {} {} {} ",
+        payload_type.len(),
+        payload_type,
+        payload_bytes.len()
+    );
+    let mut pae = Vec::with_capacity(header.len() + payload_bytes.len());
+    pae.extend_from_slice(header.as_bytes());
+    pae.extend_from_slice(payload_bytes);
+
+    let stage_root = default_stage_root()?;
+    let stage = StagingDir::create(&stage_root)?;
+    let pubkey_path = stage.path().join("pubkey.pem");
+    fs::write(&pubkey_path, &pubkey_pem).map_err(|source| FetchError::Io {
+        path: pubkey_path.clone(),
+        source,
+    })?;
+    fs::set_permissions(&pubkey_path, fs::Permissions::from_mode(0o600)).map_err(|source| {
+        FetchError::Io {
+            path: pubkey_path.clone(),
+            source,
+        }
+    })?;
+
+    for (idx, sig) in signatures.iter().enumerate() {
+        let sig_path = stage.path().join(format!("sig-{idx}.bin"));
+        fs::write(&sig_path, sig).map_err(|source| FetchError::Io {
+            path: sig_path.clone(),
+            source,
+        })?;
+        fs::set_permissions(&sig_path, fs::Permissions::from_mode(0o600)).map_err(|source| {
+            FetchError::Io {
+                path: sig_path.clone(),
+                source,
+            }
+        })?;
+
+        let pubkey_arg = pubkey_path.to_str().ok_or_else(|| {
+            FetchError::SlsaVerificationFailed("non-UTF-8 staging pubkey path".into())
+        })?;
+        let sig_arg = sig_path.to_str().ok_or_else(|| {
+            FetchError::SlsaVerificationFailed("non-UTF-8 staging signature path".into())
+        })?;
+
+        if run_stdin_command(
+            "/usr/bin/openssl",
+            &[
+                "dgst",
+                "-sha256",
+                "-verify",
+                pubkey_arg,
+                "-signature",
+                sig_arg,
+            ],
+            &pae,
+            "openssl dgst -verify",
+        )
+        .is_ok()
+        {
+            return Ok(());
+        }
+    }
+
+    Err(FetchError::SlsaVerificationFailed(
+        "DSSE signature cryptographic verification failed against leaf X.509 certificate".into(),
+    ))
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return Err("invalid base64 length");
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        let v0 = decode_b64_char(chunk[0])?;
+        let v1 = decode_b64_char(chunk[1])?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        if (pad2 || pad3) && !is_last {
+            return Err("unexpected padding before end");
+        }
+        if pad2 && !pad3 {
+            return Err("invalid base64 padding");
+        }
+        let v2 = if pad2 { 0 } else { decode_b64_char(chunk[2])? };
+        let v3 = if pad3 { 0 } else { decode_b64_char(chunk[3])? };
+
+        out.push((v0 << 2) | (v1 >> 4));
+        if !pad2 {
+            out.push((v1 << 4) | (v2 >> 2));
+        } else if (v1 & 0x0f) != 0 {
+            return Err("non-zero trailing base64 bits");
+        }
+        if !pad3 {
+            out.push((v2 << 6) | v3);
+        } else if !pad2 && (v2 & 0x03) != 0 {
+            return Err("non-zero trailing base64 bits");
+        }
+    }
+    Ok(out)
+}
+
+fn decode_b64_char(b: u8) -> Result<u8, &'static str> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err("invalid base64 character"),
+    }
 }
 
 /// Verifies Apple notarization staple (`xcrun stapler validate`).
@@ -368,8 +1158,7 @@ pub fn verify_stapler(path: &Path) -> Result<(), FetchError> {
 pub fn verify_artifact(
     path: &Path,
     expected_sha256: &str,
-    check_codesign: bool,
-    check_stapler: bool,
+    opts: &VerificationOptions,
 ) -> Result<VerificationReport, FetchError> {
     let (sha256, bytes) = verify_sha256(path, expected_sha256)?;
 
@@ -381,15 +1170,30 @@ pub fn verify_artifact(
         (false, 0)
     };
 
-    let codesign_verified = if check_codesign {
-        verify_codesign(path)?;
+    let (codesign_verified, team_id_verified) =
+        if opts.check_codesign || opts.expected_team_id.is_some() {
+            verify_codesign(path, opts.expected_team_id.as_deref())?;
+            (Some(true), opts.expected_team_id.as_ref().map(|_| true))
+        } else {
+            (None, None)
+        };
+
+    let stapler_verified = if opts.check_stapler {
+        verify_stapler(path)?;
         Some(true)
     } else {
         None
     };
 
-    let stapler_verified = if check_stapler {
-        verify_stapler(path)?;
+    let slsa_verified = if let Some(bundle_path) = opts.slsa_bundle.as_deref() {
+        verify_slsa_bundle(bundle_path, &sha256)?;
+        Some(true)
+    } else {
+        None
+    };
+
+    let entitlements_verified = if let Some(policy) = opts.entitlement_policy {
+        verify_entitlements(path, policy)?;
         Some(true)
     } else {
         None
@@ -401,6 +1205,9 @@ pub fn verify_artifact(
         archive_checked,
         archive_entry_count,
         codesign_verified,
+        team_id_verified,
         stapler_verified,
+        slsa_verified,
+        entitlements_verified,
     })
 }

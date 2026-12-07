@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use owo_fetch::{DigestSpec, FetchRequest, FetchSource, ValidatedUrl, run_fetch};
+use owo_fetch::{
+    DigestSpec, EntitlementPolicy, FetchRequest, FetchSource, ValidatedUrl, run_fetch,
+};
 
 fn main() -> ExitCode {
     match run() {
@@ -16,8 +18,8 @@ fn main() -> ExitCode {
 fn usage() -> &'static str {
     "owo-fetch — Zone B2 isolated zero-TCC downloader & Zone B3 air-gap verifier\n\n\
 Usage:\n\
-  owo-fetch --from-file <path> (--sha256 <hex> | --sha256sums <file>) [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--verify-stapler] [--json]\n\
-  owo-fetch --url <https-url>  (--sha256 <hex> | --sha256sums <file>) [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--verify-stapler] [--json]\n\
+  owo-fetch --from-file <path> (--sha256 <hex> | --sha256sums <file>) [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--team-id <id>] [--verify-stapler] [--slsa-bundle <path>] [--entitlements-policy <zone-b1|zone-b2>] [--json]\n\
+  owo-fetch --url <https-url>  (--sha256 <hex> | --sha256sums <file>) [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--team-id <id>] [--verify-stapler] [--slsa-bundle <path>] [--entitlements-policy <zone-b1|zone-b2>] [--json]\n\
   owo-fetch verify-url <https-url>\n\
   owo-fetch --version | --help\n"
 }
@@ -56,7 +58,10 @@ fn run() -> Result<(), String> {
     let mut output_path: Option<PathBuf> = None;
     let mut stage_root: Option<PathBuf> = None;
     let mut verify_codesign = false;
+    let mut expected_team_id: Option<String> = None;
     let mut verify_stapler = false;
+    let mut slsa_bundle: Option<PathBuf> = None;
+    let mut entitlement_policy: Option<EntitlementPolicy> = None;
     let mut as_json = false;
 
     let mut i = 0usize;
@@ -97,7 +102,31 @@ fn run() -> Result<(), String> {
                 ));
             }
             "--verify-codesign" => verify_codesign = true,
+            "--team-id" => {
+                i += 1;
+                expected_team_id = Some(
+                    args.get(i)
+                        .ok_or("--team-id requires a 10-char Apple Developer ID Team ID")?
+                        .clone(),
+                );
+                verify_codesign = true;
+            }
             "--verify-stapler" => verify_stapler = true,
+            "--slsa-bundle" => {
+                i += 1;
+                slsa_bundle = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or("--slsa-bundle requires a .sigstore.json path")?,
+                ));
+            }
+            "--entitlements-policy" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--entitlements-policy requires 'zone-b1' or 'zone-b2'")?;
+                entitlement_policy =
+                    Some(EntitlementPolicy::parse(raw).map_err(|e| e.to_string())?);
+            }
             "--json" => as_json = true,
             other => return Err(format!("unknown argument '{other}'\n\n{}", usage())),
         }
@@ -134,7 +163,10 @@ fn run() -> Result<(), String> {
         output_path,
         stage_root,
         verify_codesign,
+        expected_team_id,
         verify_stapler,
+        slsa_bundle,
+        entitlement_policy,
     })
     .map_err(|e| e.to_string())?;
 

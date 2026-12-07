@@ -14,7 +14,10 @@ use crate::allowlist::ValidatedUrl;
 use crate::error::FetchError;
 use crate::sha256::{MAX_ARTIFACT_BYTES, normalize_sha256_hex};
 use crate::staging::{StagingDir, default_stage_root};
-use crate::verify::{VerificationReport, lookup_sha256sum_in_file, verify_artifact};
+use crate::verify::{
+    EntitlementPolicy, VerificationOptions, VerificationReport, lookup_sha256sum_in_file,
+    verify_artifact,
+};
 
 /// Source of an artifact for `owo-fetch`.
 #[derive(Debug, Clone)]
@@ -40,7 +43,10 @@ pub struct FetchRequest {
     pub output_path: Option<PathBuf>,
     pub stage_root: Option<PathBuf>,
     pub verify_codesign: bool,
+    pub expected_team_id: Option<String>,
     pub verify_stapler: bool,
+    pub slsa_bundle: Option<PathBuf>,
+    pub entitlement_policy: Option<EntitlementPolicy>,
 }
 
 /// Structured result emitted by `owo-fetch` (`--json` or human summary).
@@ -60,6 +66,13 @@ pub fn run_fetch(req: &FetchRequest) -> Result<FetchReport, FetchError> {
         None => default_stage_root()?,
     };
     let mut stage = StagingDir::create(&stage_root)?;
+    let verify_opts = VerificationOptions {
+        check_codesign: req.verify_codesign,
+        expected_team_id: req.expected_team_id.clone(),
+        check_stapler: req.verify_stapler,
+        slsa_bundle: req.slsa_bundle.clone(),
+        entitlement_policy: req.entitlement_policy,
+    };
 
     match &req.source {
         FetchSource::FromFile(input_path) => {
@@ -79,12 +92,7 @@ pub fn run_fetch(req: &FetchRequest) -> Result<FetchReport, FetchError> {
             let staged_path = stage.path().join(leaf);
             copy_regular_file_nofollow(input_path, &staged_path)?;
 
-            let verification = verify_artifact(
-                &staged_path,
-                &expected,
-                req.verify_codesign,
-                req.verify_stapler,
-            )?;
+            let verification = verify_artifact(&staged_path, &expected, &verify_opts)?;
 
             let final_path =
                 commit_staged_artifact(&staged_path, req.output_path.as_deref(), &mut stage)?;
@@ -113,12 +121,7 @@ pub fn run_fetch(req: &FetchRequest) -> Result<FetchReport, FetchError> {
                 }
             })?;
 
-            let verification = verify_artifact(
-                &staged_path,
-                &expected,
-                req.verify_codesign,
-                req.verify_stapler,
-            )?;
+            let verification = verify_artifact(&staged_path, &expected, &verify_opts)?;
 
             let final_path =
                 commit_staged_artifact(&staged_path, req.output_path.as_deref(), &mut stage)?;
