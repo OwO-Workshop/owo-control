@@ -949,14 +949,32 @@ const windowObj = {
                   remaining_secs: 90,
                   can_agent_self_approve: false,
                 },
+                {
+                  approval_id: 'apr-qclear-old',
+                  status: 'approved',
+                  tool: 'owo_print_queue_confirm_plate_cleared',
+                  summary: 'Old approved plate-clear card on x1c-lab',
+                  danger: false,
+                  printer: { id: 'x1c-lab', name: 'X1C Lab', model: 'bambu_x1c' },
+                  ams_mapping_diff: [],
+                  has_ams_mismatch: false,
+                  expires_at: '2026-12-07T18:00:00Z',
+                  expires_at_secs: 1699999000,
+                  remaining_secs: 0,
+                  can_agent_self_approve: false,
+                },
               ],
             });
           case 'queue_list':
             return wrapRpc({
-              plates: { 'h2c-desk': { state: 'awaiting_plate_clear' } },
+              plates: {
+                'h2c-desk': { state: 'awaiting_plate_clear' },
+                'x1c-lab': { state: 'ready' },
+              },
               jobs: [
                 { id: 'job-1', printer_id: 'h2c-desk', title: 'gearbox.gcode.3mf', file_path: 'prints/gearbox.gcode.3mf', position: 1 },
                 { id: 'job-2', printer_id: 'h2c-desk', title: 'lid.gcode.3mf', file_path: 'prints/lid.gcode.3mf', position: 2 },
+                { id: 'job-other', printer_id: 'x1c-lab', title: 'other.gcode.3mf', file_path: 'prints/other.gcode.3mf', position: 3 },
               ],
             });
           case 'queue_add':
@@ -1113,6 +1131,16 @@ assert.equal(
   rpcCalls.some((c) => c.action === 'get_plate_preview' && c.body.path === 'prints/gearbox.gcode.3mf' && c.body.printer_id === 'h2c-desk'),
   true,
   'expected automatic get_plate_preview fetch for head queued job next to plate-clear card'
+);
+assert.equal(
+  rpcCalls.some((c) => c.action === 'get_plate_preview' && c.body.path === 'prints/other.gcode.3mf'),
+  false,
+  'closed/approved plate-clear cards must not fetch get_plate_preview'
+);
+assert.equal(
+  main.findAll((e) => e.getAttribute('data-job-id') === 'job-other').length,
+  0,
+  'selected printer queue card must filter out jobs for other printers'
 );
 const nextJobPanels = main.findAll((e) => e.getAttribute('data-plate-clear-next-job') === 'job-1');
 assert.equal(nextJobPanels.length, 1, 'expected next-job preview panel inside plate-clear approval card');
