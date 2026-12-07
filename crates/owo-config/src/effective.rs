@@ -11,8 +11,8 @@ use crate::helper::{
     read_helper_actions, read_helper_hotkeys,
 };
 use crate::model::{
-    HardwareConfig, HarnessConfig, HotkeysConfig, MakerConfig, McpPolicyConfig, MuxConfig,
-    OwoConfig, ProfileOverlay, SpeakConfig, ThemeConfig,
+    HardwareConfig, HarnessConfig, HotkeysConfig, MacrosConfig, MakerConfig, McpPolicyConfig,
+    MuxConfig, OwoConfig, PrintConfig, ProfileOverlay, SpeakConfig, ThemeConfig,
 };
 use crate::paths::ConfigFile;
 use crate::schema::parse_and_validate_toml;
@@ -26,7 +26,7 @@ pub struct ConfigDiagnostic {
 
 /// Resolved, effective configuration across the shared hub and any installed product overlays.
 ///
-/// Optional overlays (`mux`, `speak`, `hardware`, `maker`, `harness`) remain `None` when their TOML files
+/// Optional overlays (`mux`, `speak`, `hardware`, `macros`, `print`, `maker`, `harness`) remain `None` when their TOML files
 /// are absent so single-product installations have zero dead config sections.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EffectiveConfig {
@@ -41,6 +41,10 @@ pub struct EffectiveConfig {
     pub speak: Option<SpeakConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hardware: Option<HardwareConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macros: Option<MacrosConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub print: Option<PrintConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maker: Option<MakerConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -66,6 +70,8 @@ impl Default for EffectiveConfig {
             mux: None,
             speak: None,
             hardware: None,
+            macros: None,
+            print: None,
             maker: None,
             harness: None,
             helper_hotkeys: None,
@@ -266,6 +272,34 @@ impl ConfigStore {
             None => None,
         };
 
+        let macros: Option<MacrosConfig> = match self.load_file_json(ConfigFile::Macros)? {
+            Some((val, fp)) => {
+                fingerprints.insert(ConfigFile::Macros, fp);
+                loaded_files.push(ConfigFile::Macros.filename().to_string());
+                Some(
+                    serde_json::from_value(val).map_err(|e| ConfigError::Decode {
+                        file: ConfigFile::Macros.filename().into(),
+                        message: e.to_string(),
+                    })?,
+                )
+            }
+            None => None,
+        };
+
+        let print: Option<PrintConfig> = match self.load_file_json(ConfigFile::Print)? {
+            Some((val, fp)) => {
+                fingerprints.insert(ConfigFile::Print, fp);
+                loaded_files.push(ConfigFile::Print.filename().to_string());
+                Some(
+                    serde_json::from_value(val).map_err(|e| ConfigError::Decode {
+                        file: ConfigFile::Print.filename().into(),
+                        message: e.to_string(),
+                    })?,
+                )
+            }
+            None => None,
+        };
+
         let maker: Option<MakerConfig> = match self.load_file_json(ConfigFile::Maker)? {
             Some((val, fp)) => {
                 fingerprints.insert(ConfigFile::Maker, fp);
@@ -334,6 +368,8 @@ impl ConfigStore {
                 mux,
                 speak,
                 hardware,
+                macros,
+                print,
                 maker,
                 harness,
                 helper_hotkeys,
@@ -582,6 +618,44 @@ impl LkgConfigStore {
             Ok(None) => next.hardware = None,
             Err(err) => diagnostics.push(ConfigDiagnostic {
                 file: ConfigFile::Hardware.filename().into(),
+                message: format!("retaining LKG: {err}"),
+            }),
+        }
+
+        match self.store.load_file_json(ConfigFile::Macros) {
+            Ok(Some((val, fp))) => {
+                new_fps.insert(ConfigFile::Macros, fp);
+                loaded_files.push(ConfigFile::Macros.filename().to_string());
+                match serde_json::from_value::<MacrosConfig>(val) {
+                    Ok(cfg) => next.macros = Some(cfg),
+                    Err(err) => diagnostics.push(ConfigDiagnostic {
+                        file: ConfigFile::Macros.filename().into(),
+                        message: format!("retaining LKG: {err}"),
+                    }),
+                }
+            }
+            Ok(None) => next.macros = None,
+            Err(err) => diagnostics.push(ConfigDiagnostic {
+                file: ConfigFile::Macros.filename().into(),
+                message: format!("retaining LKG: {err}"),
+            }),
+        }
+
+        match self.store.load_file_json(ConfigFile::Print) {
+            Ok(Some((val, fp))) => {
+                new_fps.insert(ConfigFile::Print, fp);
+                loaded_files.push(ConfigFile::Print.filename().to_string());
+                match serde_json::from_value::<PrintConfig>(val) {
+                    Ok(cfg) => next.print = Some(cfg),
+                    Err(err) => diagnostics.push(ConfigDiagnostic {
+                        file: ConfigFile::Print.filename().into(),
+                        message: format!("retaining LKG: {err}"),
+                    }),
+                }
+            }
+            Ok(None) => next.print = None,
+            Err(err) => diagnostics.push(ConfigDiagnostic {
+                file: ConfigFile::Print.filename().into(),
                 message: format!("retaining LKG: {err}"),
             }),
         }

@@ -39,10 +39,12 @@ pub const MAX_PENDING_APPROVALS: usize = 64;
 const RESOLVED_RETENTION_SECS: u64 = 86_400;
 
 /// Strict allowlist of modular OwO components installable via Micro-Approval Cards.
-pub const ALLOWED_COMPONENTS: [&str; 7] = [
+pub const ALLOWED_COMPONENTS: [&str; 9] = [
     "owo-mux",
     "owo-speak",
     "owo-hardware",
+    "owo-macros",
+    "owo-print",
     "owo-maker",
     "owo-harness",
     "owo-control",
@@ -50,8 +52,8 @@ pub const ALLOWED_COMPONENTS: [&str; 7] = [
 ];
 
 /// Strict allowlist of MCP policy service keys.
-pub const ALLOWED_POLICY_SERVICES: [&str; 8] = [
-    "control", "mux", "speak", "hardware", "print", "maker", "config", "harness",
+pub const ALLOWED_POLICY_SERVICES: [&str; 9] = [
+    "control", "mux", "speak", "hardware", "macros", "print", "maker", "config", "harness",
 ];
 
 /// Strict allowlist of MCP policy tiers.

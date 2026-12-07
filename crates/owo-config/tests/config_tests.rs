@@ -1238,3 +1238,365 @@ print = "read-only"
 
     Ok(())
 }
+
+#[test]
+fn validates_macros_toml_schema_and_loads_effective_and_lkg() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("macros-cfg")?;
+
+    // ConfigFile::from_name and metadata recognize macros.toml.
+    assert_eq!(ConfigFile::from_name("macros"), Some(ConfigFile::Macros));
+    assert_eq!(
+        ConfigFile::from_name("macros.toml"),
+        Some(ConfigFile::Macros)
+    );
+    assert_eq!(ConfigFile::Macros.filename(), "macros.toml");
+    assert_eq!(ConfigFile::Macros.short_name(), "macros");
+    assert!(ConfigFile::ALL.contains(&ConfigFile::Macros));
+
+    // Absent macros.toml leaves EffectiveConfig.macros = None.
+    let store = ConfigStore::new(&tmp.path);
+    let (eff_absent, _) = store.load_strict(None)?;
+    assert!(eff_absent.macros.is_none());
+
+    // Minimal valid macros.toml populates schema defaults.
+    let minimal_toml = "schema_version = 1\n";
+    let macros_path = ConfigFile::Macros.path_in(&tmp.path);
+    write_atomic_secure(&macros_path, minimal_toml.as_bytes())?;
+    let (eff_min, _) = store.load_strict(None)?;
+    let macros_min = eff_min
+        .macros
+        .as_ref()
+        .ok_or("expected macros config loaded")?;
+    assert_eq!(macros_min.schema_version, 1);
+    assert!(macros_min.macros.enabled);
+    assert_eq!(macros_min.macros.keypad_profile, "owo-pad");
+    assert_eq!(macros_min.macros.hop_hotkey, "F13");
+    assert_eq!(macros_min.macros.mux_probe_timeout_ms, 500);
+    assert_eq!(
+        macros_min.macros.fallback_terminals,
+        vec!["ghostty".to_string(), "iterm2".to_string()]
+    );
+    assert!(macros_min.macros.actions.is_empty());
+    assert!(eff_min.loaded_files.iter().any(|f| f == "macros.toml"));
+
+    // Full valid macros.toml with type, run, and script actions round-trips through LkgConfigStore.
+    let full_toml = r#"
+schema_version = 1
+
+[macros]
+enabled = true
+keypad_profile = "wooting-uwu"
+hop_hotkey = "F14"
+mux_probe_timeout_ms = 250
+fallback_terminals = ["iterm2", "terminal"]
+
+[macros.actions.f16]
+label = "Greet"
+type = "hello world"
+
+[macros.actions.f17]
+label = "Status"
+run = ["/usr/bin/env", "owo", "status"]
+
+[macros.actions.macro_1]
+label = "Custom script"
+script = "~/bin/my-macro.sh"
+"#;
+    write_atomic_secure(&macros_path, full_toml.as_bytes())?;
+    let lkg = LkgConfigStore::new(&tmp.path, None);
+    let snap = lkg.current()?;
+    let macros_full = snap.macros.as_ref().ok_or("expected LKG macros config")?;
+    assert_eq!(macros_full.macros.keypad_profile, "wooting-uwu");
+    assert_eq!(macros_full.macros.hop_hotkey, "F14");
+    assert_eq!(macros_full.macros.mux_probe_timeout_ms, 250);
+    assert_eq!(
+        macros_full.macros.actions.get("f16"),
+        Some(&owo_config::MacroAction::Type {
+            label: Some("Greet".into()),
+            text: "hello world".into(),
+        })
+    );
+    assert_eq!(
+        macros_full.macros.actions.get("f17"),
+        Some(&owo_config::MacroAction::Run {
+            label: Some("Status".into()),
+            run: vec!["/usr/bin/env".into(), "owo".into(), "status".into()],
+        })
+    );
+    assert_eq!(
+        macros_full.macros.actions.get("macro_1"),
+        Some(&owo_config::MacroAction::Script {
+            label: Some("Custom script".into()),
+            script: "~/bin/my-macro.sh".into(),
+        })
+    );
+
+    // Invalid edit retains LKG macros config and emits a diagnostic.
+    write_atomic_secure(
+        &macros_path,
+        b"schema_version = 1\n[macros]\nkeypad_profile = \"invalid-pad\"\n",
+    )?;
+    let _ = lkg.reload()?;
+    let after_bad = lkg.current()?;
+    assert_eq!(after_bad.macros.as_ref(), Some(macros_full));
+    assert!(lkg.diagnostics()?.iter().any(|d| d.file == "macros.toml"));
+
+    // Reject schema violations: invalid keypad_profile, out-of-range timeout, duplicate fallback,
+    // invalid action key, multi-action oneOf violation, empty run array, unknown field.
+    for (label, bad_toml) in [
+        (
+            "invalid keypad_profile",
+            "schema_version = 1\n[macros]\nkeypad_profile = \"streamdeck\"\n",
+        ),
+        (
+            "mux_probe_timeout_ms too low",
+            "schema_version = 1\n[macros]\nmux_probe_timeout_ms = 10\n",
+        ),
+        (
+            "duplicate fallback_terminals",
+            "schema_version = 1\n[macros]\nfallback_terminals = [\"ghostty\", \"ghostty\"]\n",
+        ),
+        (
+            "invalid action key",
+            "schema_version = 1\n[macros.actions.f19]\ntype = \"nope\"\n",
+        ),
+        (
+            "oneOf multiple action keys",
+            "schema_version = 1\n[macros.actions.f16]\ntype = \"hi\"\nscript = \"~/a.sh\"\n",
+        ),
+        (
+            "empty run array",
+            "schema_version = 1\n[macros.actions.macro_2]\nrun = []\n",
+        ),
+        (
+            "unknown field",
+            "schema_version = 1\n[macros]\nextra_flag = true\n",
+        ),
+    ] {
+        let res = parse_and_validate_toml(ConfigFile::Macros, bad_toml);
+        assert!(
+            matches!(res, Err(ConfigError::SchemaViolation { .. })),
+            "expected SchemaViolation for {label}, got {res:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn validates_print_toml_schema_and_loads_effective_and_lkg() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("print-cfg")?;
+
+    // ConfigFile::from_name and metadata recognize print.toml.
+    assert_eq!(ConfigFile::from_name("print"), Some(ConfigFile::Print));
+    assert_eq!(ConfigFile::from_name("print.toml"), Some(ConfigFile::Print));
+    assert_eq!(ConfigFile::Print.filename(), "print.toml");
+    assert_eq!(ConfigFile::Print.short_name(), "print");
+    assert!(ConfigFile::ALL.contains(&ConfigFile::Print));
+
+    // Absent print.toml leaves EffectiveConfig.print = None.
+    let store = ConfigStore::new(&tmp.path);
+    let (eff_absent, _) = store.load_strict(None)?;
+    assert!(eff_absent.print.is_none());
+
+    // Minimal valid print.toml populates schema defaults.
+    let minimal_toml = "schema_version = 1\n";
+    let print_path = ConfigFile::Print.path_in(&tmp.path);
+    write_atomic_secure(&print_path, minimal_toml.as_bytes())?;
+    let (eff_min, _) = store.load_strict(None)?;
+    let print_min = eff_min
+        .print
+        .as_ref()
+        .ok_or("expected print config loaded")?;
+    assert_eq!(print_min.schema_version, 1);
+    assert!(print_min.safety.lan_only);
+    assert!(!print_min.safety.allow_public_ips);
+    assert!(print_min.safety.require_approval_for_physical_actions);
+    assert_eq!(print_min.safety.approval_ttl_secs, 180);
+    assert!(print_min.safety.require_live_bed_frame);
+    assert_eq!(
+        print_min.daemon.socket_path,
+        "~/Library/Application Support/owo/print/control.sock"
+    );
+    assert_eq!(print_min.daemon.idle_timeout_secs, 600);
+    assert_eq!(print_min.slicer.backend, "orca-slicer");
+    assert!(!print_min.mux_bridge.enabled);
+    assert_eq!(print_min.mux_bridge.mode, "per_printer");
+    assert_eq!(print_min.mux_bridge.folder, "3D Print");
+    assert!(print_min.printers.is_empty());
+    assert!(eff_min.loaded_files.iter().any(|f| f == "print.toml"));
+
+    // Full valid print.toml with LAN printer profile round-trips through LkgConfigStore.
+    let full_toml = r#"
+schema_version = 1
+default_printer = "h2c_desk"
+
+[safety]
+lan_only = true
+allow_public_ips = false
+require_approval_for_physical_actions = true
+approval_ttl_secs = 120
+require_live_bed_frame = true
+
+[daemon]
+idle_timeout_secs = 300
+connect_timeout_ms = 2500
+
+[slicer]
+backend = "orca-slicer"
+timeout_secs = 180
+
+[mux_bridge]
+enabled = true
+mode = "fleet"
+folder = "Printers"
+debounce_ms = 500
+reconnect_initial_ms = 500
+reconnect_max_ms = 15000
+socket_path = "~/Library/Application Support/owo/mux/control.sock"
+
+[printers.h2c_desk]
+label = "Bambu H2C"
+lan_ip = "192.168.1.42"
+serial = "01P00A123456789"
+model = "bambu-h2c"
+backend = "bambu-lan"
+developer_mode = true
+mqtt_port = 8883
+ftps_port = 990
+vortek_hotends = 6
+ams_units = 2
+keychain_account = "h2c_desk"
+"#;
+    write_atomic_secure(&print_path, full_toml.as_bytes())?;
+    let lkg = LkgConfigStore::new(&tmp.path, None);
+    let snap = lkg.current()?;
+    let print_full = snap.print.as_ref().ok_or("expected LKG print config")?;
+    assert_eq!(print_full.default_printer.as_deref(), Some("h2c_desk"));
+    assert!(print_full.mux_bridge.enabled);
+    assert_eq!(print_full.mux_bridge.mode, "fleet");
+    let h2c = print_full
+        .printers
+        .get("h2c_desk")
+        .ok_or("expected h2c_desk printer profile")?;
+    assert_eq!(h2c.lan_ip, "192.168.1.42");
+    assert_eq!(h2c.model, "bambu-h2c");
+    assert_eq!(h2c.vortek_hotends, Some(6));
+    assert_eq!(h2c.ams_units, 2);
+
+    // Invalid edit retains LKG print config and emits a diagnostic.
+    write_atomic_secure(
+        &print_path,
+        b"schema_version = 1\n[safety]\nlan_only = false\n",
+    )?;
+    let _ = lkg.reload()?;
+    let after_bad = lkg.current()?;
+    assert_eq!(after_bad.print.as_ref(), Some(print_full));
+    assert!(lkg.diagnostics()?.iter().any(|d| d.file == "print.toml"));
+
+    // Reject schema violations: LAN/approval const invariants, public IP, cloud metadata IP,
+    // mux_bridge socket traversal, blank folder, unknown fields.
+    for (label, bad_toml) in [
+        (
+            "safety.lan_only=false",
+            "schema_version = 1\n[safety]\nlan_only = false\n",
+        ),
+        (
+            "safety.allow_public_ips=true",
+            "schema_version = 1\n[safety]\nallow_public_ips = true\n",
+        ),
+        (
+            "safety.require_approval_for_physical_actions=false",
+            "schema_version = 1\n[safety]\nrequire_approval_for_physical_actions = false\n",
+        ),
+        (
+            "public lan_ip rejected",
+            "schema_version = 1\n[printers.bad]\nlan_ip = \"8.8.8.8\"\nserial = \"ABCD1234\"\nmodel = \"bambu-h2c\"\nbackend = \"bambu-lan\"\n",
+        ),
+        (
+            "IMDS 169.254.169.254 rejected",
+            "schema_version = 1\n[printers.imds]\nlan_ip = \"169.254.169.254\"\nserial = \"ABCD1234\"\nmodel = \"bambu-h2c\"\nbackend = \"bambu-lan\"\n",
+        ),
+        (
+            "mux_bridge socket traversal ..",
+            "schema_version = 1\n[mux_bridge]\nsocket_path = \"~/Library/../evil.sock\"\n",
+        ),
+        (
+            "mux_bridge blank folder",
+            "schema_version = 1\n[mux_bridge]\nfolder = \"   \"\n",
+        ),
+        (
+            "unknown field in printer profile",
+            "schema_version = 1\n[printers.p1]\nlan_ip = \"10.0.0.5\"\nserial = \"ABCD1234\"\nmodel = \"bambu-h2c\"\nbackend = \"bambu-lan\"\naccess_code = \"12345678\"\n",
+        ),
+    ] {
+        let res = parse_and_validate_toml(ConfigFile::Print, bad_toml);
+        assert!(
+            matches!(res, Err(ConfigError::SchemaViolation { .. })),
+            "expected SchemaViolation for {label}, got {res:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn parses_macros_service_mcp_policy_and_enforces_const_invariants() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("macros-pol")?;
+    let policy_toml = r#"
+schema_version = 1
+default_action = "off"
+
+[services.macros]
+mode = "read-only"
+allow_unapproved_writes = false
+allow_unapproved_exec = false
+
+[profiles.dev.services]
+macros = "prompt-user"
+"#;
+    write_atomic_secure(
+        &ConfigFile::McpPolicy.path_in(&tmp.path),
+        policy_toml.as_bytes(),
+    )?;
+
+    let store = ConfigStore::new(&tmp.path);
+    let (eff, _) = store.load_strict(None)?;
+    assert!(eff.mcp_policy_valid);
+    assert_eq!(
+        eff.mcp_policy.effective_tier("macros", None),
+        PolicyTier::ReadOnly
+    );
+    assert_eq!(
+        eff.mcp_policy.effective_tier("macros", Some("dev")),
+        PolicyTier::PromptUser
+    );
+    assert_eq!(
+        eff.mcp_policy.effective_tier("macros", Some("unknown")),
+        PolicyTier::Off
+    );
+
+    // Omitted [services.macros] falls back to default_action.
+    let fallback_policy = owo_config::McpPolicyConfig::fail_closed_all_off();
+    assert_eq!(
+        fallback_policy.effective_tier("macros", None),
+        PolicyTier::Off
+    );
+
+    // Violating any macros const invariant must be rejected by schema validation.
+    for bad_line in [
+        "allow_unapproved_writes = true",
+        "allow_unapproved_exec = true",
+    ] {
+        let toml = format!(
+            "schema_version = 1\ndefault_action = \"off\"\n[services.macros]\nmode = \"read-only\"\n{bad_line}\n"
+        );
+        let res = parse_and_validate_toml(ConfigFile::McpPolicy, &toml);
+        assert!(
+            matches!(res, Err(ConfigError::SchemaViolation { .. })),
+            "expected SchemaViolation for {bad_line}"
+        );
+    }
+
+    Ok(())
+}

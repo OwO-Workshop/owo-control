@@ -11,6 +11,8 @@ pub enum ConfigFile {
     Mux,
     Speak,
     Hardware,
+    Macros,
+    Print,
     Maker,
     Harness,
     McpPolicy,
@@ -18,11 +20,13 @@ pub enum ConfigFile {
 
 impl ConfigFile {
     /// All canonical config files in load order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Owo,
         Self::Mux,
         Self::Speak,
         Self::Hardware,
+        Self::Macros,
+        Self::Print,
         Self::Maker,
         Self::Harness,
         Self::McpPolicy,
@@ -36,6 +40,8 @@ impl ConfigFile {
             Self::Mux => "mux.toml",
             Self::Speak => "speak.toml",
             Self::Hardware => "hardware.toml",
+            Self::Macros => "macros.toml",
+            Self::Print => "print.toml",
             Self::Maker => "maker.toml",
             Self::Harness => "harness.toml",
             Self::McpPolicy => "mcp-policy.toml",
@@ -50,6 +56,8 @@ impl ConfigFile {
             Self::Mux => "mux",
             Self::Speak => "speak",
             Self::Hardware => "hardware",
+            Self::Macros => "macros",
+            Self::Print => "print",
             Self::Maker => "maker",
             Self::Harness => "harness",
             Self::McpPolicy => "mcp-policy",
@@ -64,6 +72,8 @@ impl ConfigFile {
             "mux" | "mux.toml" => Some(Self::Mux),
             "speak" | "speak.toml" => Some(Self::Speak),
             "hardware" | "hardware.toml" => Some(Self::Hardware),
+            "macros" | "macros.toml" => Some(Self::Macros),
+            "print" | "print.toml" => Some(Self::Print),
             "maker" | "maker.toml" => Some(Self::Maker),
             "harness" | "harness.toml" => Some(Self::Harness),
             "mcp-policy" | "mcp_policy" | "mcp-policy.toml" => Some(Self::McpPolicy),
