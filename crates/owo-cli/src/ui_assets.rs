@@ -676,6 +676,10 @@ const APP_JS: &str = r#"
     printState.loaded = false;
     speakLive.approvalRequired = false;
     speakLive.policyDenied = false;
+    speakControl.permLoaded = false;
+    speakControl.permApprovalRequired = false;
+    speakControl.permPolicyDenied = false;
+    speakControl.actionApprovalRequired = false;
 
     const transportEl = document.getElementById('owo-transport-pill');
     if (transportEl) {
@@ -1917,7 +1921,7 @@ const APP_JS: &str = r#"
         renderSpeakLiveCard();
         return;
       }
-      if (raw && raw.is_error === true) {
+      if (raw && (raw.isError === true || raw.is_error === true)) {
         const errText =
           Array.isArray(raw.content) && raw.content[0] && typeof raw.content[0].text === 'string'
             ? raw.content[0].text
@@ -2175,6 +2179,444 @@ const APP_JS: &str = r#"
     }
   }
 
+  const speakControl = {
+    permLoaded: false,
+    permInFlight: false,
+    permissions: null,
+    permError: null,
+    permApprovalRequired: false,
+    permPolicyDenied: false,
+    permHostEl: null,
+    actionApprovalRequired: false,
+    actionMessage: null,
+    actionHostEl: null,
+  };
+
+  const SPEAK_TRIGGER_MODES = [
+    { value: 'fn-hold-or-double-tap', label: 'Fn (hold or double-tap)' },
+    { value: 'pad-talk-key', label: 'OwO Pad talk key' },
+    { value: 'custom', label: 'Custom' },
+  ];
+
+  const SPEAK_PILL_POSITIONS = [
+    { value: 'bottom-center', label: 'Bottom center' },
+    { value: 'top-center', label: 'Top center' },
+    { value: 'cursor', label: 'Near cursor' },
+  ];
+
+  const SPEAK_ASR_MODELS = [
+    { value: 'parakeet-tdt-0.6b-ane', label: 'Parakeet TDT 0.6B (ANE)' },
+    { value: 'whisper-large-v3-turbo-mlx', label: 'Whisper Large v3 Turbo (MLX)' },
+  ];
+
+  const SPEAK_CLEANUP_MODELS = [
+    { value: 'qwen3-0.6b', label: 'Qwen3 0.6B' },
+    { value: 'qwen3-1.7b', label: 'Qwen3 1.7B' },
+  ];
+
+  const SPEAK_PERMISSIONS = [
+    { id: 'microphone', label: 'Microphone' },
+    { id: 'accessibility', label: 'Accessibility' },
+    { id: 'audio_capture', label: 'System Audio' },
+  ];
+
+  function speakPermissionKind(status) {
+    switch (status) {
+      case 'granted':
+      case 'trusted':
+      case 'active_audio_detected':
+        return 'healthy';
+      case 'denied':
+      case 'not_trusted':
+      case 'tap_unavailable':
+      case 'silent_zero_detected':
+        return 'denied';
+      case 'not_determined':
+      case 'unverified_until_capture':
+        return 'pending';
+      default:
+        return 'idle';
+    }
+  }
+
+  function openApproveSurface() {
+    stopSpeakPolling();
+    state.surface = 'approve';
+    document.documentElement.dataset.owoSurface = 'approve';
+    renderNav();
+    refreshAll();
+  }
+
+  async function callSpeakRpc(tool, args) {
+    const raw = await window.OwOUI.call(`/api/svc/speak/${tool}`, args || {});
+    if (raw && raw.approval_required) {
+      return { approvalRequired: true, approval: raw.approval || null };
+    }
+    if (raw && (raw.isError === true || raw.is_error === true)) {
+      const errText =
+        Array.isArray(raw.content) && raw.content[0] && typeof raw.content[0].text === 'string'
+          ? raw.content[0].text
+          : `OwO Speak ${tool} returned an error.`;
+      throw new Error(errText);
+    }
+    return { approvalRequired: false, data: unwrapServicePayload(raw) };
+  }
+
+  async function saveSpeakSetting(key, value, label) {
+    try {
+      await window.OwOUI.call('/api/config/set', {
+        file: 'speak',
+        key,
+        value: String(value),
+      });
+      window.OwOUI.toast(`Saved ${label} to ~/.config/owo/speak.toml`, 'ok');
+      await refreshAll();
+    } catch (err) {
+      window.OwOUI.toast(err.message || `Failed to save ${key}`, 'error');
+    }
+  }
+
+  function makeSpeakSelectRow(label, key, options, currentValue) {
+    const row = el('div', 'owo-status-row');
+    const info = el('div', 'owo-stack');
+    info.appendChild(el('strong', '', label));
+    info.appendChild(el('span', 'owo-muted owo-mono', key));
+    row.appendChild(info);
+
+    const sel = el('select', 'owo-select');
+    sel.setAttribute('data-speak-key', key);
+    for (const optDef of options) {
+      const opt = document.createElement('option');
+      opt.value = optDef.value;
+      opt.textContent = optDef.label;
+      if (optDef.value === currentValue) {
+        opt.selected = true;
+      }
+      sel.appendChild(opt);
+    }
+    sel.addEventListener('change', () => {
+      saveSpeakSetting(key, sel.value, label);
+    });
+    row.appendChild(sel);
+    return row;
+  }
+
+  function makeSpeakToggleRow(label, key, currentBool) {
+    const row = el('div', 'owo-status-row');
+    const info = el('div', 'owo-stack');
+    info.appendChild(el('strong', '', label));
+    info.appendChild(el('span', 'owo-muted owo-mono', `${key} = ${currentBool}`));
+    row.appendChild(info);
+
+    const right = el('div', 'owo-row');
+    right.appendChild(el('span', pillClass(currentBool ? 'healthy' : 'idle'), currentBool ? 'on' : 'off'));
+    const btn = el('button', 'owo-btn owo-btn-sm', currentBool ? 'Disable' : 'Enable');
+    btn.type = 'button';
+    btn.setAttribute('data-speak-key', key);
+    btn.setAttribute('aria-pressed', String(currentBool));
+    btn.addEventListener('click', () => {
+      saveSpeakSetting(key, !currentBool, label);
+    });
+    right.appendChild(btn);
+    row.appendChild(right);
+    return row;
+  }
+
+  function renderSpeakSettingsCard() {
+    const speakCfg = (state.config && state.config.effective && state.config.effective.speak) || {};
+    const pillCfg = speakCfg.pill && typeof speakCfg.pill === 'object' ? speakCfg.pill : {};
+    const cleanupCfg = speakCfg.cleanup && typeof speakCfg.cleanup === 'object' ? speakCfg.cleanup : {};
+    const asrCfg = speakCfg.asr && typeof speakCfg.asr === 'object' ? speakCfg.asr : {};
+    const meetingsCfg = speakCfg.meetings && typeof speakCfg.meetings === 'object' ? speakCfg.meetings : {};
+    const glossary = Array.isArray(speakCfg.public_glossary) ? speakCfg.public_glossary : [];
+
+    const triggerMode = typeof pillCfg.trigger_mode === 'string' ? pillCfg.trigger_mode : 'fn-hold-or-double-tap';
+    const pillEnabled = pillCfg.enabled !== undefined ? Boolean(pillCfg.enabled) : true;
+    const pillPosition = typeof pillCfg.position === 'string' ? pillCfg.position : 'bottom-center';
+    const cleanupEnabled = cleanupCfg.enabled !== undefined ? Boolean(cleanupCfg.enabled) : true;
+    const cleanupModel = typeof cleanupCfg.model === 'string' ? cleanupCfg.model : 'qwen3-0.6b';
+    const asrModel = typeof asrCfg.model === 'string' ? asrCfg.model : 'parakeet-tdt-0.6b-ane';
+    const meetingsEnabled = meetingsCfg.enabled !== undefined ? Boolean(meetingsCfg.enabled) : true;
+
+    const { card, body } = makeCard('OwO Speak Settings (speak.toml)', '0600 atomic', 'healthy');
+    body.appendChild(
+      el('p', 'owo-muted', 'Canonical v1 settings in ~/.config/owo/speak.toml. OwO Speak hot-reloads changes automatically.')
+    );
+
+    const list = el('div', 'owo-status-list');
+    list.appendChild(makeSpeakSelectRow('Dictation Trigger Mode', 'pill.trigger_mode', SPEAK_TRIGGER_MODES, triggerMode));
+    list.appendChild(makeSpeakToggleRow('Floating Pill Overlay', 'pill.enabled', pillEnabled));
+    list.appendChild(makeSpeakSelectRow('Pill Position', 'pill.position', SPEAK_PILL_POSITIONS, pillPosition));
+    list.appendChild(makeSpeakToggleRow('Dictation Cleanup', 'cleanup.enabled', cleanupEnabled));
+    list.appendChild(makeSpeakSelectRow('Cleanup Model', 'cleanup.model', SPEAK_CLEANUP_MODELS, cleanupModel));
+    list.appendChild(makeSpeakSelectRow('ASR Model', 'asr.model', SPEAK_ASR_MODELS, asrModel));
+    list.appendChild(makeSpeakToggleRow('Meeting Mode', 'meetings.enabled', meetingsEnabled));
+
+    const glossaryRow = el('div', 'owo-status-row');
+    const glossaryInfo = el('div', 'owo-stack');
+    glossaryInfo.appendChild(el('strong', '', 'Public Glossary'));
+    glossaryInfo.appendChild(el('span', 'owo-muted owo-mono', 'public_glossary (comma-separated public terms)'));
+    glossaryRow.appendChild(glossaryInfo);
+
+    const glossaryRight = el('div', 'owo-row');
+    const glossaryInput = el('input', 'owo-input');
+    glossaryInput.type = 'text';
+    glossaryInput.value = glossary.join(', ');
+    glossaryInput.setAttribute('data-speak-key', 'public_glossary');
+    glossaryInput.setAttribute('placeholder', 'OwO, CoreML, Rust');
+    glossaryRight.appendChild(glossaryInput);
+
+    const glossaryBtn = el('button', 'owo-btn owo-btn-primary owo-btn-sm', 'Save');
+    glossaryBtn.type = 'button';
+    glossaryBtn.setAttribute('data-speak-save', 'public_glossary');
+    glossaryBtn.addEventListener('click', () => {
+      const seen = new Set();
+      const terms = [];
+      for (const raw of String(glossaryInput.value || '').split(/[,\n]/)) {
+        const term = raw.trim();
+        if (term.length > 0 && !seen.has(term)) {
+          seen.add(term);
+          terms.push(term);
+        }
+      }
+      saveSpeakSetting('public_glossary', JSON.stringify(terms), 'Public Glossary');
+    });
+    glossaryRight.appendChild(glossaryBtn);
+    glossaryRow.appendChild(glossaryRight);
+    list.appendChild(glossaryRow);
+
+    body.appendChild(list);
+    return card;
+  }
+
+  async function runSpeakAction(tool, label) {
+    try {
+      const res = await callSpeakRpc(tool, {});
+      if (res.approvalRequired) {
+        speakControl.actionApprovalRequired = true;
+        speakControl.actionMessage = `${label} staged for Concept C approval (prompt-user policy).`;
+        window.OwOUI.toast(speakControl.actionMessage, 'warn');
+        renderSpeakActionsCard();
+        return;
+      }
+      speakControl.actionApprovalRequired = false;
+      speakControl.actionMessage = null;
+      window.OwOUI.toast(`${label} succeeded`, 'ok');
+      renderSpeakActionsCard();
+      if (tool.startsWith('dictation.') || tool.startsWith('meeting.')) {
+        pollSpeakLive();
+      }
+    } catch (err) {
+      speakControl.actionApprovalRequired = false;
+      speakControl.actionMessage = err.message || `${label} failed`;
+      window.OwOUI.toast(speakControl.actionMessage, 'error');
+      renderSpeakActionsCard();
+    }
+  }
+
+  function renderSpeakActionsCard() {
+    const host = speakControl.actionHostEl;
+    if (!host || !host.isConnected) {
+      return;
+    }
+    clear(host);
+    const { card, body } = makeCard('OwO Speak Actions', 'control.sock', 'read-only');
+
+    if (speakControl.actionMessage) {
+      const notice = el('div', 'owo-status-row');
+      notice.appendChild(el('span', 'owo-muted', speakControl.actionMessage));
+      if (speakControl.actionApprovalRequired) {
+        const approveBtn = el('button', 'owo-btn owo-btn-primary owo-btn-sm', 'Review Approval');
+        approveBtn.type = 'button';
+        approveBtn.addEventListener('click', openApproveSurface);
+        notice.appendChild(approveBtn);
+      }
+      body.appendChild(notice);
+    }
+
+    const groups = [
+      {
+        title: 'Dictation',
+        buttons: [
+          { tool: 'dictation.start', label: 'Start Dictation', primary: true },
+          { tool: 'dictation.stop', label: 'Stop Dictation', primary: false },
+        ],
+      },
+      {
+        title: 'Meeting Mode',
+        buttons: [
+          { tool: 'meeting.start', label: 'Start Meeting', primary: true },
+          { tool: 'meeting.stop', label: 'Stop Meeting', primary: false },
+        ],
+      },
+      {
+        title: 'Last Transcript',
+        buttons: [
+          { tool: 'transcript.copy_last', label: 'Copy Last', primary: false },
+          { tool: 'transcript.flag_last', label: 'Flag Last', primary: false },
+        ],
+      },
+    ];
+
+    const list = el('div', 'owo-status-list');
+    for (const group of groups) {
+      const row = el('div', 'owo-status-row');
+      row.appendChild(el('strong', '', group.title));
+      const btns = el('div', 'owo-row');
+      for (const spec of group.buttons) {
+        const btn = el('button', spec.primary ? 'owo-btn owo-btn-primary owo-btn-sm' : 'owo-btn owo-btn-sm', spec.label);
+        btn.type = 'button';
+        btn.setAttribute('data-speak-action', spec.tool);
+        btn.addEventListener('click', () => runSpeakAction(spec.tool, spec.label));
+        btns.appendChild(btn);
+      }
+      row.appendChild(btns);
+      list.appendChild(row);
+    }
+    body.appendChild(list);
+    host.appendChild(card);
+  }
+
+  async function fetchSpeakPermissions() {
+    if (speakControl.permInFlight) {
+      return;
+    }
+    speakControl.permInFlight = true;
+    try {
+      const res = await callSpeakRpc('permissions.status', {});
+      speakControl.permLoaded = true;
+      if (res.approvalRequired) {
+        speakControl.permApprovalRequired = true;
+        speakControl.permError = 'Permissions check staged for Concept C approval (prompt-user policy).';
+        renderSpeakPermissionsCard();
+        return;
+      }
+      speakControl.permApprovalRequired = false;
+      speakControl.permPolicyDenied = false;
+      speakControl.permError = null;
+      speakControl.permissions = res.data && typeof res.data === 'object' ? res.data : null;
+      renderSpeakPermissionsCard();
+    } catch (err) {
+      speakControl.permLoaded = true;
+      if (err && err.status === 403) {
+        speakControl.permPolicyDenied = true;
+        speakControl.permError = err.message || 'OwO Speak service is disabled by mcp-policy.toml.';
+      } else {
+        speakControl.permError = 'OwO Speak control.sock unavailable for permissions check.';
+      }
+      renderSpeakPermissionsCard();
+    } finally {
+      speakControl.permInFlight = false;
+    }
+  }
+
+  async function requestSpeakPermission(permissionId, label) {
+    try {
+      const res = await callSpeakRpc('permissions.request', { permission: permissionId });
+      if (res.approvalRequired) {
+        speakControl.permApprovalRequired = true;
+        speakControl.permError = `Permission request (${label}) staged for Concept C approval.`;
+        window.OwOUI.toast(speakControl.permError, 'warn');
+        renderSpeakPermissionsCard();
+        return;
+      }
+      speakControl.permApprovalRequired = false;
+      speakControl.permError = null;
+      if (res.data && typeof res.data.status === 'string') {
+        speakControl.permissions = Object.assign({}, speakControl.permissions || {}, {
+          [permissionId]: res.data.status,
+        });
+      }
+      const actionLabel = res.data && res.data.action ? res.data.action : 'requested';
+      window.OwOUI.toast(`${label}: ${actionLabel}`, 'ok');
+      renderSpeakPermissionsCard();
+    } catch (err) {
+      speakControl.permError = err.message || `Failed to request ${label}`;
+      window.OwOUI.toast(speakControl.permError, 'error');
+      renderSpeakPermissionsCard();
+    }
+  }
+
+  async function openSpeakPermissionSettings(permissionId, label) {
+    try {
+      const res = await callSpeakRpc('permissions.open_settings', { permission: permissionId });
+      if (res.approvalRequired) {
+        speakControl.permApprovalRequired = true;
+        speakControl.permError = `Open Settings (${label}) staged for Concept C approval.`;
+        window.OwOUI.toast(speakControl.permError, 'warn');
+        renderSpeakPermissionsCard();
+        return;
+      }
+      window.OwOUI.toast(`Opened System Settings for ${label}`, 'ok');
+    } catch (err) {
+      window.OwOUI.toast(err.message || `Failed to open ${label} settings`, 'error');
+    }
+  }
+
+  function renderSpeakPermissionsCard() {
+    const host = speakControl.permHostEl;
+    if (!host || !host.isConnected) {
+      return;
+    }
+    clear(host);
+    const { card, body } = makeCard('macOS Permissions (TCC)', 'permissions', 'read-only');
+
+    const topRow = el('div', 'owo-status-row');
+    topRow.appendChild(
+      el('span', 'owo-muted', 'Permissions are requested directly by OwO Speak so macOS attributes TCC prompts to the Speak binary.')
+    );
+    const refreshBtn = el('button', 'owo-btn owo-btn-ghost owo-btn-sm', 'Refresh');
+    refreshBtn.type = 'button';
+    refreshBtn.addEventListener('click', () => {
+      speakControl.permApprovalRequired = false;
+      speakControl.permPolicyDenied = false;
+      fetchSpeakPermissions();
+    });
+    topRow.appendChild(refreshBtn);
+    body.appendChild(topRow);
+
+    if (speakControl.permError) {
+      const notice = el('div', 'owo-status-row');
+      notice.appendChild(el('span', 'owo-muted', speakControl.permError));
+      if (speakControl.permApprovalRequired) {
+        const approveBtn = el('button', 'owo-btn owo-btn-primary owo-btn-sm', 'Review Approval');
+        approveBtn.type = 'button';
+        approveBtn.addEventListener('click', openApproveSurface);
+        notice.appendChild(approveBtn);
+      }
+      body.appendChild(notice);
+    }
+
+    const perms = speakControl.permissions || {};
+    const list = el('div', 'owo-status-list');
+    for (const item of SPEAK_PERMISSIONS) {
+      const row = el('div', 'owo-status-row');
+      const statusText = typeof perms[item.id] === 'string' ? perms[item.id] : 'unknown';
+      const info = el('div', 'owo-row');
+      info.appendChild(el('strong', '', item.label));
+      info.appendChild(el('span', pillClass(speakPermissionKind(statusText)), statusText));
+      row.appendChild(info);
+
+      const btns = el('div', 'owo-row');
+      const reqBtn = el('button', 'owo-btn owo-btn-primary owo-btn-sm', 'Request');
+      reqBtn.type = 'button';
+      reqBtn.setAttribute('data-speak-perm-request', item.id);
+      reqBtn.addEventListener('click', () => requestSpeakPermission(item.id, item.label));
+      btns.appendChild(reqBtn);
+
+      const openBtn = el('button', 'owo-btn owo-btn-ghost owo-btn-sm', 'Open Settings');
+      openBtn.type = 'button';
+      openBtn.setAttribute('data-speak-perm-settings', item.id);
+      openBtn.addEventListener('click', () => openSpeakPermissionSettings(item.id, item.label));
+      btns.appendChild(openBtn);
+
+      row.appendChild(btns);
+      list.appendChild(row);
+    }
+    body.appendChild(list);
+    host.appendChild(card);
+  }
+
   function renderSpeakSurface(container) {
     const tab = speakTab();
     const wrap = el('div', 'owo-stack');
@@ -2193,10 +2635,33 @@ const APP_JS: &str = r#"
     }
     wrap.appendChild(seg);
 
+    if (tab !== 'meeting') {
+      wrap.appendChild(renderSpeakSettingsCard());
+
+      const actionHost = el('div', 'owo-stack');
+      speakControl.actionHostEl = actionHost;
+      wrap.appendChild(actionHost);
+
+      const permHost = el('div', 'owo-stack');
+      speakControl.permHostEl = permHost;
+      wrap.appendChild(permHost);
+    } else {
+      speakControl.actionHostEl = null;
+      speakControl.permHostEl = null;
+    }
+
     const liveHost = el('div', 'owo-stack');
     speakLive.hostEl = liveHost;
     wrap.appendChild(liveHost);
     container.appendChild(wrap);
+
+    if (tab !== 'meeting') {
+      renderSpeakActionsCard();
+      renderSpeakPermissionsCard();
+      if (!speakControl.permLoaded && !speakControl.permInFlight && !speakControl.permApprovalRequired && !speakControl.permPolicyDenied) {
+        fetchSpeakPermissions();
+      }
+    }
 
     renderSpeakLiveCard();
 
