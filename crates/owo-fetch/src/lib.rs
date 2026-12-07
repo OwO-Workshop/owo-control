@@ -16,7 +16,8 @@ pub use sha256::{
 };
 pub use staging::{StagingDir, default_stage_root};
 pub use verify::{
-    VerificationReport, inspect_tar_archive_safety, inspect_zip_archive_safety,
-    lookup_sha256sum_in_file, parse_sha256sums, verify_artifact, verify_codesign, verify_sha256,
-    verify_stapler,
+    EntitlementPolicy, VerificationOptions, VerificationReport, inspect_tar_archive_safety,
+    inspect_zip_archive_safety, lint_entitlements_plist, lookup_sha256sum_in_file,
+    parse_codesign_team_id, parse_sha256sums, verify_artifact, verify_codesign,
+    verify_entitlements, verify_sha256, verify_slsa_bundle, verify_slsa_bundle_str, verify_stapler,
 };

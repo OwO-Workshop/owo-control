@@ -45,6 +45,15 @@ pub enum FetchError {
     #[error("verification command '{tool}' failed: {message}")]
     VerificationFailed { tool: String, message: String },
 
+    #[error("Developer ID Team ID mismatch: expected '{expected}', got '{actual}'")]
+    TeamIdMismatch { expected: String, actual: String },
+
+    #[error("SLSA .sigstore.json verification failed: {0}")]
+    SlsaVerificationFailed(String),
+
+    #[error("forbidden entitlement '{entitlement}' under {policy} policy")]
+    ForbiddenEntitlement { entitlement: String, policy: String },
+
     #[error("download failed: {0}")]
     DownloadFailed(String),
 
