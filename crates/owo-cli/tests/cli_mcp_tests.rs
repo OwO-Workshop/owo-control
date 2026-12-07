@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use owo_cli::config_cmd::run_config_command;
 use owo_cli::discovery::collect_service_sockets;
-use owo_cli::mcp::{McpGateway, McpOptions};
+use owo_cli::mcp::{McpGateway, McpOptions, is_hard_denied};
 use owo_cli::mcp_doctor::{render_doctor_text, run_doctor};
 use owo_cli::mcp_print::{ALL_AGENTS, render_mcp_print};
 use owo_cli::status::{build_status_report, render_status_text};
-use owo_config::{ConfigFile, ensure_secure_dir, write_atomic_secure};
+use owo_config::{ConfigFile, PolicyTier, ensure_secure_dir, write_atomic_secure};
 use owo_ipc::{
     HealthResult, HealthStatus, IpcError, PeerCredentials, PingResult, SERVICE_RPC_VERSION,
     ServiceDescribeResult, ServiceHandler, ServiceToolDef, ToolCallParams, ToolCallResult,
@@ -1552,5 +1552,338 @@ dock = true
     assert_eq!(replies[3]["result"]["isError"], json!(true));
     assert_eq!(replies[4]["result"]["isError"], json!(true));
 
+    Ok(())
+}
+
+struct MockMakerService;
+
+impl ServiceHandler for MockMakerService {
+    fn ping(&self, _peer: &PeerCredentials) -> Result<PingResult, IpcError> {
+        Ok(PingResult {
+            ok: true,
+            service: "maker".into(),
+            version: "0.1.0".into(),
+            pid: std::process::id(),
+        })
+    }
+
+    fn health(&self, _peer: &PeerCredentials) -> Result<HealthResult, IpcError> {
+        Ok(HealthResult {
+            status: HealthStatus::Ok,
+            service: "maker".into(),
+            version: "0.1.0".into(),
+            uptime_secs: 5,
+            details: json!({ "local_only": true }),
+        })
+    }
+
+    fn describe(&self, _peer: &PeerCredentials) -> Result<ServiceDescribeResult, IpcError> {
+        Ok(ServiceDescribeResult {
+            service: "maker".into(),
+            version: "0.1.0".into(),
+            protocol_version: SERVICE_RPC_VERSION,
+            tools: vec![
+                ServiceToolDef {
+                    name: "check_dfm".into(),
+                    description: "Run offline local DFM checks".into(),
+                    input_schema: json!({"type": "object"}),
+                    read_only: true,
+                    destructive: false,
+                },
+                ServiceToolDef {
+                    name: "export_step".into(),
+                    description: "Export local STEP B-Rep model".into(),
+                    input_schema: json!({"type": "object"}),
+                    read_only: false,
+                    destructive: false,
+                },
+                ServiceToolDef {
+                    name: "cloud_upload".into(),
+                    description: "ADR-0014 hard-denied cloud upload".into(),
+                    input_schema: json!({"type": "object"}),
+                    read_only: true,
+                    destructive: false,
+                },
+                ServiceToolDef {
+                    name: "upload_gerber".into(),
+                    description: "ADR-0014 hard-denied fab upload".into(),
+                    input_schema: json!({"type": "object"}),
+                    read_only: false,
+                    destructive: false,
+                },
+                ServiceToolDef {
+                    name: "wipe_workspace".into(),
+                    description: "Destructive action must stay hard-denied".into(),
+                    input_schema: json!({"type": "object"}),
+                    read_only: false,
+                    destructive: true,
+                },
+            ],
+        })
+    }
+
+    fn call_tool(
+        &self,
+        _peer: &PeerCredentials,
+        params: ToolCallParams,
+    ) -> Result<ToolCallResult, IpcError> {
+        Ok(ToolCallResult {
+            content: vec![ToolContent::text(format!("maker:{}", params.name))],
+            is_error: false,
+        })
+    }
+}
+
+#[test]
+fn maker_is_hard_denied_enforces_adr0014_cloud_upload_guard() {
+    for denied in [
+        "upload",
+        "cloud_upload",
+        "remote_upload",
+        "fab_upload",
+        "upload_gerber",
+        "upload_bom",
+        "upload_step",
+        "gerber_upload_v2",
+        "pcbway_upload_bom",
+        "pcbway_upload",
+        "cloud_cad_sync",
+        "cloud_ecad_push",
+        "cloud_export",
+        "cloud_render",
+        "cloud_dfm",
+        "cloud_quote",
+        "remote_fab_submit",
+    ] {
+        assert!(
+            is_hard_denied("maker", denied, true, false, PolicyTier::Allow, false),
+            "expected maker action '{denied}' to be hard-denied even under Allow"
+        );
+    }
+
+    // Legitimate local actions containing "cloud" (e.g. point cloud) are not false-positived.
+    assert!(!is_hard_denied(
+        "maker",
+        "export_point_cloud",
+        true,
+        false,
+        PolicyTier::Allow,
+        false
+    ));
+
+    // Destructive actions remain hard-denied.
+    assert!(is_hard_denied(
+        "maker",
+        "overwrite_cad",
+        false,
+        true,
+        PolicyTier::Allow,
+        false
+    ));
+
+    // Local non-destructive operations are permitted per tier.
+    assert!(!is_hard_denied(
+        "maker",
+        "check_dfm",
+        true,
+        false,
+        PolicyTier::ReadOnly,
+        false
+    ));
+    assert!(is_hard_denied(
+        "maker",
+        "export_step",
+        false,
+        false,
+        PolicyTier::ReadOnly,
+        false
+    ));
+    assert!(!is_hard_denied(
+        "maker",
+        "export_step",
+        false,
+        false,
+        PolicyTier::PromptUser,
+        false
+    ));
+    assert!(!is_hard_denied(
+        "maker",
+        "render_preview",
+        false,
+        false,
+        PolicyTier::Allow,
+        false
+    ));
+}
+
+#[test]
+fn maker_service_policy_discovery_approvals_and_mcp_routing() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("mkr")?;
+
+    // 1. Canonical socket entry exists at <runtime_dir>/maker/control.sock.
+    let canonical_sockets = collect_service_sockets(&env.config_dir, &env.runtime_dir, &[]);
+    let (canonical_path, canonical_source) = canonical_sockets
+        .get("maker")
+        .ok_or("missing canonical maker socket entry")?;
+    assert_eq!(
+        canonical_path,
+        &env.runtime_dir.join("maker").join("control.sock")
+    );
+    assert_eq!(canonical_source, "canonical");
+
+    // 2. Bind a live mock owo-maker socket at the canonical path.
+    let maker_dir = env.runtime_dir.join("maker");
+    ensure_secure_dir(&maker_dir)?;
+    let maker_sock = maker_dir.join("control.sock");
+    let maker_listener = UnixIpcListener::bind(&maker_sock)?;
+    let maker_handle = thread::spawn(move || -> Result<(), String> {
+        // Expect 9 connections:
+        // 1) ro tools/list, 2) list_services resolve, 3) install_component resolve,
+        // 4) update_mcp_policy resolve, 5) pu tools/list, 6) pu tools/call resolve,
+        // 7) pu tools/call exec, 8) run_doctor probe, 9) build_status_report probe.
+        for _ in 0..9 {
+            let (stream, peer) = maker_listener
+                .accept_verified()
+                .map_err(|e| format!("mock maker accept failed: {e}"))?;
+            serve_rpc_connection(stream, &peer, &MockMakerService)
+                .map_err(|e| format!("mock maker serve failed: {e}"))?;
+        }
+        Ok(())
+    });
+
+    // 3. Policy with control=prompt-user and maker=read-only.
+    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let ro_policy = r#"
+schema_version = 1
+default_action = "off"
+
+[services.control]
+mode = "prompt-user"
+
+[services.maker]
+mode = "read-only"
+
+[audit]
+enabled = false
+"#;
+    write_atomic_secure(&policy_path, ro_policy.as_bytes())?;
+
+    let gw = McpGateway::new(McpOptions {
+        config_dir: env.config_dir.clone(),
+        runtime_dir: env.runtime_dir.clone(),
+        services_filter: Vec::new(),
+        profile: None,
+        watch_kqueue: false,
+    });
+
+    let ro_res = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "owo_control_list_services", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "owo_control_install_component", "arguments": {"component": "owo-maker"}}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "owo_control_update_mcp_policy", "arguments": {"service": "maker", "mode": "prompt-user"}}}),
+        ],
+    )?;
+    let ro_names: Vec<&str> = ro_res[0]["result"]["tools"]
+        .as_array()
+        .ok_or("expected tools array")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(ro_names.contains(&"owo_maker_check_dfm"));
+    assert!(!ro_names.contains(&"owo_maker_export_step"));
+    assert!(!ro_names.contains(&"owo_maker_cloud_upload"));
+    assert!(!ro_names.contains(&"owo_maker_upload_gerber"));
+    assert!(!ro_names.contains(&"owo_maker_wipe_workspace"));
+
+    // owo_control_list_services includes maker with tier read-only.
+    let list_txt = ro_res[1]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing list_services text")?;
+    let list_json: Value = serde_json::from_str(list_txt)?;
+    let maker_entry = list_json["services"]
+        .as_array()
+        .ok_or("expected services array")?
+        .iter()
+        .find(|s| s["service"] == json!("maker"))
+        .ok_or("list_services missing maker entry")?;
+    assert_eq!(maker_entry["tier"], json!("read-only"));
+
+    // owo_control_install_component stages a Micro-Approval Card for owo-maker.
+    assert_eq!(ro_res[2]["result"]["isError"], json!(false));
+    let install_txt = ro_res[2]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing install_component text")?;
+    let install_json: Value = serde_json::from_str(install_txt)?;
+    assert_eq!(install_json["status"], json!("prompt_user_required"));
+
+    // owo_control_update_mcp_policy stages a Micro-Approval Card for service=maker.
+    let stage_txt = ro_res[3]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing update_mcp_policy text")?;
+    let stage_json: Value = serde_json::from_str(stage_txt)?;
+    assert_eq!(stage_json["status"], json!("prompt_user_required"));
+    let approval_id = stage_json["approval_id"]
+        .as_str()
+        .ok_or("missing maker approval_id")?;
+
+    // Human approves -> mcp-policy.toml updated to services.maker.mode = "prompt-user".
+    let approvals = owo_cli::ui_approvals::ApprovalStore::new(env.runtime_dir.join("approvals"));
+    let resolved = approvals.resolve(
+        approval_id,
+        owo_cli::ui_approvals::ApprovalDecision::Approve,
+        &env.config_dir,
+    )?;
+    assert_eq!(
+        resolved.status,
+        owo_cli::ui_approvals::ApprovalStatus::Approved
+    );
+
+    // 4. Under prompt-user, local non-destructive maker tools are exposed while cloud_upload,
+    // upload_gerber, and destructive tools stay hard-denied.
+    let pu_res = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "owo_maker_export_step", "arguments": {}}}),
+        ],
+    )?;
+    let pu_names: Vec<&str> = pu_res[0]["result"]["tools"]
+        .as_array()
+        .ok_or("expected tools array")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(pu_names.contains(&"owo_maker_check_dfm"));
+    assert!(pu_names.contains(&"owo_maker_export_step"));
+    assert!(!pu_names.contains(&"owo_maker_cloud_upload"));
+    assert!(!pu_names.contains(&"owo_maker_upload_gerber"));
+    assert!(!pu_names.contains(&"owo_maker_wipe_workspace"));
+    assert_eq!(pu_res[1]["result"]["isError"], json!(false));
+    assert_eq!(
+        pu_res[1]["result"]["content"][0]["text"],
+        json!("maker:export_step")
+    );
+
+    // 5. Doctor and status reports also include maker tier.
+    let doctor = run_doctor(&env.config_dir, &env.runtime_dir);
+    assert!(
+        doctor
+            .service_tiers
+            .iter()
+            .any(|(svc, tier)| svc == "maker" && tier == "prompt-user")
+    );
+    let status = build_status_report(&env.config_dir, &env.runtime_dir, &[])?;
+    assert!(
+        status
+            .mcp_tiers
+            .iter()
+            .any(|(svc, tier)| svc == "maker" && tier == "prompt-user")
+    );
+
+    maker_handle
+        .join()
+        .map_err(|_| "mock maker server thread panicked")??;
     Ok(())
 }

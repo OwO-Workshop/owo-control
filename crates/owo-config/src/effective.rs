@@ -11,8 +11,8 @@ use crate::helper::{
     read_helper_actions, read_helper_hotkeys,
 };
 use crate::model::{
-    HardwareConfig, HarnessConfig, HotkeysConfig, McpPolicyConfig, MuxConfig, OwoConfig,
-    ProfileOverlay, SpeakConfig, ThemeConfig,
+    HardwareConfig, HarnessConfig, HotkeysConfig, MakerConfig, McpPolicyConfig, MuxConfig,
+    OwoConfig, ProfileOverlay, SpeakConfig, ThemeConfig,
 };
 use crate::paths::ConfigFile;
 use crate::schema::parse_and_validate_toml;
@@ -26,7 +26,7 @@ pub struct ConfigDiagnostic {
 
 /// Resolved, effective configuration across the shared hub and any installed product overlays.
 ///
-/// Optional overlays (`mux`, `speak`, `hardware`, `harness`) remain `None` when their TOML files
+/// Optional overlays (`mux`, `speak`, `hardware`, `maker`, `harness`) remain `None` when their TOML files
 /// are absent so single-product installations have zero dead config sections.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EffectiveConfig {
@@ -41,6 +41,8 @@ pub struct EffectiveConfig {
     pub speak: Option<SpeakConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hardware: Option<HardwareConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maker: Option<MakerConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub harness: Option<HarnessConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -64,6 +66,7 @@ impl Default for EffectiveConfig {
             mux: None,
             speak: None,
             hardware: None,
+            maker: None,
             harness: None,
             helper_hotkeys: None,
             helper_actions: None,
@@ -263,6 +266,20 @@ impl ConfigStore {
             None => None,
         };
 
+        let maker: Option<MakerConfig> = match self.load_file_json(ConfigFile::Maker)? {
+            Some((val, fp)) => {
+                fingerprints.insert(ConfigFile::Maker, fp);
+                loaded_files.push(ConfigFile::Maker.filename().to_string());
+                Some(
+                    serde_json::from_value(val).map_err(|e| ConfigError::Decode {
+                        file: ConfigFile::Maker.filename().into(),
+                        message: e.to_string(),
+                    })?,
+                )
+            }
+            None => None,
+        };
+
         let harness: Option<HarnessConfig> = match self.load_file_json(ConfigFile::Harness)? {
             Some((val, fp)) => {
                 fingerprints.insert(ConfigFile::Harness, fp);
@@ -317,6 +334,7 @@ impl ConfigStore {
                 mux,
                 speak,
                 hardware,
+                maker,
                 harness,
                 helper_hotkeys,
                 helper_actions,
@@ -564,6 +582,25 @@ impl LkgConfigStore {
             Ok(None) => next.hardware = None,
             Err(err) => diagnostics.push(ConfigDiagnostic {
                 file: ConfigFile::Hardware.filename().into(),
+                message: format!("retaining LKG: {err}"),
+            }),
+        }
+
+        match self.store.load_file_json(ConfigFile::Maker) {
+            Ok(Some((val, fp))) => {
+                new_fps.insert(ConfigFile::Maker, fp);
+                loaded_files.push(ConfigFile::Maker.filename().to_string());
+                match serde_json::from_value::<MakerConfig>(val) {
+                    Ok(cfg) => next.maker = Some(cfg),
+                    Err(err) => diagnostics.push(ConfigDiagnostic {
+                        file: ConfigFile::Maker.filename().into(),
+                        message: format!("retaining LKG: {err}"),
+                    }),
+                }
+            }
+            Ok(None) => next.maker = None,
+            Err(err) => diagnostics.push(ConfigDiagnostic {
+                file: ConfigFile::Maker.filename().into(),
                 message: format!("retaining LKG: {err}"),
             }),
         }

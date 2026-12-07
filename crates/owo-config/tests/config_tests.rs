@@ -1045,3 +1045,196 @@ fn mux_apps_rejects_python_and_osascript_inline_exec_but_allows_scripts() {
         );
     }
 }
+
+#[test]
+fn validates_maker_toml_schema_and_loads_effective_and_lkg() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("maker-cfg")?;
+
+    // ConfigFile::from_name and metadata recognize maker.toml.
+    assert_eq!(ConfigFile::from_name("maker"), Some(ConfigFile::Maker));
+    assert_eq!(ConfigFile::from_name("maker.toml"), Some(ConfigFile::Maker));
+    assert_eq!(ConfigFile::Maker.filename(), "maker.toml");
+    assert_eq!(ConfigFile::Maker.short_name(), "maker");
+    assert!(ConfigFile::ALL.contains(&ConfigFile::Maker));
+
+    // Absent maker.toml leaves EffectiveConfig.maker = None.
+    let store = ConfigStore::new(&tmp.path);
+    let (eff_absent, _) = store.load_strict(None)?;
+    assert!(eff_absent.maker.is_none());
+
+    // Minimal valid maker.toml populates ADR-0014 defaults.
+    let minimal_toml = "schema_version = 1\n";
+    let maker_path = ConfigFile::Maker.path_in(&tmp.path);
+    write_atomic_secure(&maker_path, minimal_toml.as_bytes())?;
+    let (eff_min, _) = store.load_strict(None)?;
+    let maker_min = eff_min
+        .maker
+        .as_ref()
+        .ok_or("expected maker config loaded")?;
+    assert_eq!(maker_min.schema_version, 1);
+    assert!(maker_min.local_only);
+    assert_eq!(
+        maker_min.control_socket_path,
+        "~/Library/Application Support/owo/maker/control.sock"
+    );
+    assert!(maker_min.mcad.enabled);
+    assert_eq!(maker_min.mcad.engine, "build123d");
+    assert!(maker_min.ecad.enabled);
+    assert_eq!(maker_min.ecad.engine, "kicad");
+    assert!(maker_min.blender.enabled);
+    assert!(maker_min.blender.metal_gpu);
+    assert!(maker_min.dfm.enabled);
+    assert!(!maker_min.dfm.allow_cloud_upload);
+    assert!(eff_min.loaded_files.iter().any(|f| f == "maker.toml"));
+
+    // Full valid maker.toml round-trips through LkgConfigStore.
+    let full_toml = r#"
+schema_version = 1
+local_only = true
+control_socket_path = "/tmp/owo-maker-test/control.sock"
+
+[mcad]
+enabled = true
+engine = "build123d"
+
+[ecad]
+enabled = false
+engine = "kicad"
+
+[blender]
+enabled = true
+metal_gpu = false
+
+[dfm]
+enabled = true
+allow_cloud_upload = false
+"#;
+    write_atomic_secure(&maker_path, full_toml.as_bytes())?;
+    let lkg = LkgConfigStore::new(&tmp.path, None);
+    let snap = lkg.current()?;
+    let maker_full = snap.maker.as_ref().ok_or("expected LKG maker config")?;
+    assert_eq!(
+        maker_full.control_socket_path,
+        "/tmp/owo-maker-test/control.sock"
+    );
+    assert!(!maker_full.ecad.enabled);
+    assert!(!maker_full.blender.metal_gpu);
+
+    // Invalid edit retains LKG maker config and emits a diagnostic.
+    write_atomic_secure(&maker_path, b"schema_version = 1\nlocal_only = false\n")?;
+    let _ = lkg.reload()?;
+    let after_bad = lkg.current()?;
+    assert_eq!(after_bad.maker.as_ref(), Some(maker_full));
+    assert!(lkg.diagnostics()?.iter().any(|d| d.file == "maker.toml"));
+
+    // Reject schema violations: ADR-0014 consts, path traversal/double-slash/trailing-slash,
+    // unknown engines, and unknown fields.
+    for (label, bad_toml) in [
+        (
+            "local_only=false",
+            "schema_version = 1\nlocal_only = false\n",
+        ),
+        (
+            "dfm.allow_cloud_upload=true",
+            "schema_version = 1\n[dfm]\nallow_cloud_upload = true\n",
+        ),
+        (
+            "socket traversal ..",
+            "schema_version = 1\ncontrol_socket_path = \"~/Library/../evil.sock\"\n",
+        ),
+        (
+            "socket double slash //",
+            "schema_version = 1\ncontrol_socket_path = \"/var//owo/control.sock\"\n",
+        ),
+        (
+            "socket trailing slash",
+            "schema_version = 1\ncontrol_socket_path = \"/var/owo/maker/\"\n",
+        ),
+        (
+            "socket relative path",
+            "schema_version = 1\ncontrol_socket_path = \"relative/control.sock\"\n",
+        ),
+        (
+            "invalid mcad engine",
+            "schema_version = 1\n[mcad]\nengine = \"fusion360\"\n",
+        ),
+        (
+            "invalid ecad engine",
+            "schema_version = 1\n[ecad]\nengine = \"altium\"\n",
+        ),
+        (
+            "unknown field",
+            "schema_version = 1\ncloud_endpoint = \"https://example.invalid\"\n",
+        ),
+    ] {
+        let res = parse_and_validate_toml(ConfigFile::Maker, bad_toml);
+        assert!(
+            matches!(res, Err(ConfigError::SchemaViolation { .. })),
+            "expected SchemaViolation for {label}, got {res:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn parses_maker_service_mcp_policy_and_enforces_const_invariants() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("maker-pol")?;
+    let policy_toml = r#"
+schema_version = 1
+default_action = "off"
+
+[services.maker]
+mode = "read-only"
+allow_cloud_upload = false
+allow_unapproved_writes = false
+
+[profiles.maker.services]
+maker = "prompt-user"
+print = "read-only"
+"#;
+    write_atomic_secure(
+        &ConfigFile::McpPolicy.path_in(&tmp.path),
+        policy_toml.as_bytes(),
+    )?;
+
+    let store = ConfigStore::new(&tmp.path);
+    let (eff, _) = store.load_strict(None)?;
+    assert!(eff.mcp_policy_valid);
+    assert_eq!(
+        eff.mcp_policy.effective_tier("maker", None),
+        PolicyTier::ReadOnly
+    );
+    assert_eq!(
+        eff.mcp_policy.effective_tier("maker", Some("maker")),
+        PolicyTier::PromptUser
+    );
+    assert_eq!(
+        eff.mcp_policy.effective_tier("maker", Some("unknown")),
+        PolicyTier::Off
+    );
+
+    // Omitted [services.maker] falls back to default_action.
+    let fallback_policy = owo_config::McpPolicyConfig::fail_closed_all_off();
+    assert_eq!(
+        fallback_policy.effective_tier("maker", None),
+        PolicyTier::Off
+    );
+
+    // Violating any maker const invariant must be rejected by schema validation.
+    for bad_line in [
+        "allow_cloud_upload = true",
+        "allow_unapproved_writes = true",
+    ] {
+        let toml = format!(
+            "schema_version = 1\ndefault_action = \"off\"\n[services.maker]\nmode = \"read-only\"\n{bad_line}\n"
+        );
+        let res = parse_and_validate_toml(ConfigFile::McpPolicy, &toml);
+        assert!(
+            matches!(res, Err(ConfigError::SchemaViolation { .. })),
+            "expected SchemaViolation for {bad_line}"
+        );
+    }
+
+    Ok(())
+}

@@ -699,6 +699,107 @@ pub struct HardwareConfig {
     pub pad: serde_json::Value,
 }
 
+/// Optional per-product overlay (`~/.config/owo/maker.toml`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MakerConfig {
+    pub schema_version: u32,
+    #[serde(default = "default_true")]
+    pub local_only: bool,
+    #[serde(default = "default_maker_control_socket_path")]
+    pub control_socket_path: String,
+    #[serde(default)]
+    pub mcad: MakerMcadConfig,
+    #[serde(default)]
+    pub ecad: MakerEcadConfig,
+    #[serde(default)]
+    pub blender: MakerBlenderConfig,
+    #[serde(default)]
+    pub dfm: MakerDfmConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MakerMcadConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_maker_mcad_engine")]
+    pub engine: String,
+}
+
+impl Default for MakerMcadConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            engine: default_maker_mcad_engine(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MakerEcadConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_maker_ecad_engine")]
+    pub engine: String,
+}
+
+impl Default for MakerEcadConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            engine: default_maker_ecad_engine(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MakerBlenderConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub metal_gpu: bool,
+}
+
+impl Default for MakerBlenderConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            metal_gpu: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MakerDfmConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub allow_cloud_upload: bool,
+}
+
+impl Default for MakerDfmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow_cloud_upload: false,
+        }
+    }
+}
+
+fn default_maker_control_socket_path() -> String {
+    "~/Library/Application Support/owo/maker/control.sock".to_string()
+}
+fn default_maker_mcad_engine() -> String {
+    "build123d".to_string()
+}
+fn default_maker_ecad_engine() -> String {
+    "kicad".to_string()
+}
+
 /// Optional per-product overlay (`~/.config/owo/harness.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HarnessConfig {
@@ -811,6 +912,11 @@ impl McpPolicyConfig {
                 .print
                 .as_ref()
                 .map_or(self.default_action, |s| s.mode),
+            "maker" => self
+                .services
+                .maker
+                .as_ref()
+                .map_or(self.default_action, |s| s.mode),
             "config" => self
                 .services
                 .config
@@ -832,6 +938,7 @@ impl McpPolicyConfig {
                     "speak" => prof.services.speak.unwrap_or(base),
                     "hardware" => prof.services.hardware.unwrap_or(base),
                     "print" => prof.services.print.unwrap_or(base),
+                    "maker" => prof.services.maker.unwrap_or(base),
                     "config" => prof.services.config.unwrap_or(base),
                     "harness" => prof.services.harness.unwrap_or(base),
                     _ => base,
@@ -865,6 +972,7 @@ pub struct McpServicesPolicy {
     pub speak: Option<McpSpeakServicePolicy>,
     pub hardware: Option<McpHardwareServicePolicy>,
     pub print: Option<McpPrintServicePolicy>,
+    pub maker: Option<McpMakerServicePolicy>,
     pub config: Option<McpReadOnlyServicePolicy>,
     pub harness: Option<McpHarnessServicePolicy>,
 }
@@ -944,6 +1052,16 @@ pub struct McpPrintServicePolicy {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct McpMakerServicePolicy {
+    pub mode: PolicyTier,
+    #[serde(default)]
+    pub allow_cloud_upload: bool,
+    #[serde(default)]
+    pub allow_unapproved_writes: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpReadOnlyServicePolicy {
     pub mode: PolicyTier,
     #[serde(default)]
@@ -978,6 +1096,7 @@ pub struct McpProfileServices {
     pub speak: Option<PolicyTier>,
     pub hardware: Option<PolicyTier>,
     pub print: Option<PolicyTier>,
+    pub maker: Option<PolicyTier>,
     pub config: Option<PolicyTier>,
     pub harness: Option<PolicyTier>,
 }

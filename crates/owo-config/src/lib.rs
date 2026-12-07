@@ -37,11 +37,12 @@ pub use helper::{
 };
 pub use model::{
     AgentProfile, HardwareConfig, HarnessConfig, HarnessWorkspaceConfig, HotkeysConfig,
+    MakerBlenderConfig, MakerConfig, MakerDfmConfig, MakerEcadConfig, MakerMcadConfig,
     McpAuditPolicy, McpControlServicePolicy, McpHardwareServicePolicy, McpHarnessServicePolicy,
-    McpMuxServicePolicy, McpPolicyConfig, McpPrintServicePolicy, McpProfilePolicy,
-    McpReadOnlyServicePolicy, McpServicesPolicy, McpSpeakServicePolicy, MuxAppPreset, MuxApps,
-    MuxConfig, OwoConfig, PolicyTier, ProfileOverlay, SecurityConfig, SpeakConfig, ThemeConfig,
-    validate_mux_app_id, validate_mux_app_preset,
+    McpMakerServicePolicy, McpMuxServicePolicy, McpPolicyConfig, McpPrintServicePolicy,
+    McpProfilePolicy, McpReadOnlyServicePolicy, McpServicesPolicy, McpSpeakServicePolicy,
+    MuxAppPreset, MuxApps, MuxConfig, OwoConfig, PolicyTier, ProfileOverlay, SecurityConfig,
+    SpeakConfig, ThemeConfig, validate_mux_app_id, validate_mux_app_preset,
 };
 pub use paths::{
     ConfigFile, default_app_support_dir, default_config_dir, expand_config_path, resolve_owo_home,
