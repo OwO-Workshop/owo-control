@@ -17,7 +17,7 @@ Host software in **The OwO Line** targets **Apple Silicon M-series Macs (`aarch6
 
 ## 2. Compiler & Build Standards
 
-### Rust (`owo-mux`, `owo-monitor`)
+### Rust (`owo-control`, `owo-mux`, `owo-print`, `owo-monitor`)
 - Build explicitly for `--target aarch64-apple-darwin` (or native Apple Silicon runner `macos-15`).
 - Recommended `[profile.release]` baseline for shipped binaries:
   ```toml

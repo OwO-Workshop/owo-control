@@ -4,7 +4,7 @@
   "meta": {
     "brand": "The OwO Line",
     "author": "constdecimalserrno",
-    "description": "Canonical shared theme presets for OwO Mux, OwO Control local WebViews, OwO Speak pill, OwO Studio, and OwO Monitor."
+    "description": "Canonical shared theme presets for OwO Mux, OwO Control local WebViews, OwO Speak pill, owo-hardware static web fallback, and OwO Monitor."
   },
   "presets": [
     {
