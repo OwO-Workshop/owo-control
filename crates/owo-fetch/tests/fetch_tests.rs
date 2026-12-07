@@ -340,7 +340,39 @@ fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
-fn build_valid_sigstore_bundle(subject_name: &str, subject_sha256: &str) -> String {
+fn build_valid_sigstore_bundle(
+    work_dir: &Path,
+    subject_name: &str,
+    subject_sha256: &str,
+    predicate_type: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let key_path = work_dir.join("ec-key.pem");
+    let cert_der_path = work_dir.join("cert.der");
+    let pae_path = work_dir.join("pae.bin");
+    let sig_path = work_dir.join("pae.sig");
+
+    let gen_key = Command::new("/usr/bin/openssl")
+        .args([
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+        ])
+        .arg(&key_path)
+        .status()?;
+    assert!(gen_key.success(), "openssl ecparam failed");
+
+    let gen_cert = Command::new("/usr/bin/openssl")
+        .args(["req", "-new", "-x509", "-key"])
+        .arg(&key_path)
+        .args(["-outform", "DER", "-out"])
+        .arg(&cert_der_path)
+        .args(["-days", "1", "-subj", "/CN=owo-test-slsa"])
+        .status()?;
+    assert!(gen_cert.success(), "openssl req x509 failed");
+
     let statement = serde_json::json!({
         "_type": "https://in-toto.io/Statement/v1",
         "subject": [
@@ -351,19 +383,42 @@ fn build_valid_sigstore_bundle(subject_name: &str, subject_sha256: &str) -> Stri
                 }
             }
         ],
-        "predicateType": "https://slsa.dev/provenance/v1",
+        "predicateType": predicate_type,
         "predicate": {
             "buildDefinition": {
                 "buildType": "https://actions.github.io/buildtypes/workflow/v1"
             }
         }
     });
-    let payload_b64 = encode_base64(statement.to_string().as_bytes());
+    let payload_type = "application/vnd.in-toto+json";
+    let payload_bytes = statement.to_string().into_bytes();
+    let header = format!(
+        "DSSEv1 {} {} {} ",
+        payload_type.len(),
+        payload_type,
+        payload_bytes.len()
+    );
+    let mut pae = Vec::with_capacity(header.len() + payload_bytes.len());
+    pae.extend_from_slice(header.as_bytes());
+    pae.extend_from_slice(&payload_bytes);
+    fs::write(&pae_path, &pae)?;
+
+    let sign = Command::new("/usr/bin/openssl")
+        .args(["dgst", "-sha256", "-sign"])
+        .arg(&key_path)
+        .arg("-out")
+        .arg(&sig_path)
+        .arg(&pae_path)
+        .status()?;
+    assert!(sign.success(), "openssl dgst -sign failed");
+
+    let cert_der = fs::read(&cert_der_path)?;
+    let sig_bytes = fs::read(&sig_path)?;
     let bundle = serde_json::json!({
         "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
         "verificationMaterial": {
             "certificate": {
-                "rawBytes": encode_base64(b"mock-der-x509-certificate")
+                "rawBytes": encode_base64(&cert_der)
             },
             "tlogEntries": [
                 {
@@ -378,16 +433,16 @@ fn build_valid_sigstore_bundle(subject_name: &str, subject_sha256: &str) -> Stri
             ]
         },
         "dsseEnvelope": {
-            "payloadType": "application/vnd.in-toto+json",
-            "payload": payload_b64,
+            "payloadType": payload_type,
+            "payload": encode_base64(&payload_bytes),
             "signatures": [
                 {
-                    "sig": encode_base64(b"mock-ecdsa-signature-bytes")
+                    "sig": encode_base64(&sig_bytes)
                 }
             ]
         }
     });
-    bundle.to_string()
+    Ok(bundle.to_string())
 }
 
 #[test]
@@ -418,6 +473,24 @@ fn codesign_team_id_pinning_rejects_adhoc_and_mismatch() -> Result<(), Box<dyn s
         Err(FetchError::TeamIdMismatch { .. })
     ));
 
+    // Non-Developer-ID authority (e.g. Apple Development) fails closed even with valid Team ID.
+    let dev_cert_output = "Executable=/tmp/sample\n\
+        Authority=Apple Development: dev@example.com (AB12CD34EF)\n\
+        TeamIdentifier=AB12CD34EF\n";
+    assert!(matches!(
+        parse_codesign_team_id(dev_cert_output),
+        Err(FetchError::TeamIdMismatch { .. })
+    ));
+
+    // Duplicate TeamIdentifier lines fail closed.
+    let dup_output = "Authority=Developer ID Application: OwO Workshop (AB12CD34EF)\n\
+        TeamIdentifier=AB12CD34EF\n\
+        TeamIdentifier=ZX98YW76VU\n";
+    assert!(matches!(
+        parse_codesign_team_id(dup_output),
+        Err(FetchError::TeamIdMismatch { .. })
+    ));
+
     // Real ad-hoc signed binary on macOS: passes without Team ID pin, fails closed with pin.
     let root = test_temp_dir("codesign-teamid")?;
     let bin_copy = root.join("ls-adhoc");
@@ -445,8 +518,12 @@ fn codesign_team_id_pinning_rejects_adhoc_and_mismatch() -> Result<(), Box<dyn s
 #[test]
 fn entitlements_lint_enforces_zone_b1_zero_network_and_zone_b2_exception()
 -> Result<(), Box<dyn std::error::Error>> {
-    // Empty entitlements pass Zone B1 zero-network.
+    // Empty entitlements pass Zone B1 zero-network, but fail Zone B2 (requires app-sandbox).
     assert!(lint_entitlements_plist("", EntitlementPolicy::ZoneB1ZeroNetwork).is_ok());
+    assert!(matches!(
+        lint_entitlements_plist("", EntitlementPolicy::ZoneB2Fetcher),
+        Err(FetchError::ForbiddenEntitlement { .. })
+    ));
 
     let sandbox_only = r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -491,12 +568,38 @@ fn entitlements_lint_enforces_zone_b1_zero_network_and_zone_b2_exception()
 
     let tcc_audio = r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
+    <key>com.apple.security.app-sandbox</key><true/>
     <key>com.apple.security.device.audio-input</key><true/>
 </dict></plist>"#;
     assert!(matches!(
         lint_entitlements_plist(tcc_audio, EntitlementPolicy::ZoneB2Fetcher),
         Err(FetchError::ForbiddenEntitlement { ref entitlement, .. })
             if entitlement == "com.apple.security.device.audio-input"
+    ));
+
+    // Unlisted entitlement (allowlist enforcement) is rejected under Zone B2.
+    let unlisted_b2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>com.apple.security.app-sandbox</key><true/>
+    <key>com.apple.security.personal-information.addressbook</key><true/>
+</dict></plist>"#;
+    assert!(matches!(
+        lint_entitlements_plist(unlisted_b2, EntitlementPolicy::ZoneB2Fetcher),
+        Err(FetchError::ForbiddenEntitlement { ref entitlement, .. })
+            if entitlement == "com.apple.security.personal-information.addressbook"
+    ));
+
+    // Comment-smuggling inside string values cannot hide a forbidden key from plutil.
+    let smuggled = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>com.example.a</key><string>&lt;!--</string>
+    <key>com.apple.security.network.client</key><true/>
+    <key>com.example.b</key><string>--&gt;</string>
+</dict></plist>"#;
+    assert!(matches!(
+        lint_entitlements_plist(smuggled, EntitlementPolicy::ZoneB1ZeroNetwork),
+        Err(FetchError::ForbiddenEntitlement { ref entitlement, .. })
+            if entitlement == "com.apple.security.network.client"
     ));
 
     let commented_out = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -539,6 +642,22 @@ fn entitlements_lint_enforces_zone_b1_zero_network_and_zone_b2_exception()
     ));
     assert!(verify_entitlements(&bin_copy, EntitlementPolicy::ZoneB2Fetcher).is_ok());
 
+    // End-to-end run_fetch reports entitlements_verified == Some(true).
+    let bin_sha = sha256_hex(&fs::read(&bin_copy)?);
+    let report = run_fetch(&FetchRequest {
+        source: FetchSource::FromFile(bin_copy),
+        digest: DigestSpec::Hex(bin_sha),
+        output_path: None,
+        stage_root: Some(root.join("stage")),
+        verify_codesign: true,
+        expected_team_id: None,
+        verify_stapler: false,
+        slsa_bundle: None,
+        entitlement_policy: Some(EntitlementPolicy::ZoneB2Fetcher),
+    })?;
+    assert_eq!(report.verification.codesign_verified, Some(true));
+    assert_eq!(report.verification.entitlements_verified, Some(true));
+
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }
@@ -546,19 +665,41 @@ fn entitlements_lint_enforces_zone_b1_zero_network_and_zone_b2_exception()
 #[test]
 fn slsa_sigstore_bundle_verifies_valid_and_rejects_failure_modes()
 -> Result<(), Box<dyn std::error::Error>> {
+    let root = test_temp_dir("slsa-e2e")?;
     let payload = b"verified release artifact bytes\n";
     let expected_sha = sha256_hex(payload);
-    let valid_bundle = build_valid_sigstore_bundle("owo-0.1.0.bin", &expected_sha);
+    let valid_bundle = build_valid_sigstore_bundle(
+        &root,
+        "owo-0.1.0.bin",
+        &expected_sha,
+        "https://slsa.dev/provenance/v1",
+    )?;
 
     assert!(verify_slsa_bundle_str(&valid_bundle, &expected_sha).is_ok());
 
-    // 1. Subject SHA-256 mismatch fails closed.
+    // 1. Forged/tampered DSSE signature fails cryptographic verification.
+    let mut forged_sig: serde_json::Value = serde_json::from_str(&valid_bundle)?;
+    if let Some(dsse) = forged_sig
+        .get_mut("dsseEnvelope")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        dsse.insert(
+            "signatures".into(),
+            serde_json::json!([{"sig": encode_base64(b"forged-signature-bytes")}]),
+        );
+    }
+    assert!(matches!(
+        verify_slsa_bundle_str(&forged_sig.to_string(), &expected_sha),
+        Err(FetchError::SlsaVerificationFailed(_))
+    ));
+
+    // 2. Subject SHA-256 mismatch fails closed.
     assert!(matches!(
         verify_slsa_bundle_str(&valid_bundle, &"0".repeat(64)),
         Err(FetchError::SlsaVerificationFailed(_))
     ));
 
-    // 2. Wrong mediaType fails closed.
+    // 3. Wrong mediaType fails closed.
     let bad_media = valid_bundle.replace(
         "application/vnd.dev.sigstore.bundle.v0.3+json",
         "application/json",
@@ -568,7 +709,7 @@ fn slsa_sigstore_bundle_verifies_valid_and_rejects_failure_modes()
         Err(FetchError::SlsaVerificationFailed(_))
     ));
 
-    // 3. Missing tlogEntries fails closed.
+    // 4. Missing tlogEntries fails closed.
     let mut no_tlog: serde_json::Value = serde_json::from_str(&valid_bundle)?;
     if let Some(vm) = no_tlog
         .get_mut("verificationMaterial")
@@ -581,7 +722,7 @@ fn slsa_sigstore_bundle_verifies_valid_and_rejects_failure_modes()
         Err(FetchError::SlsaVerificationFailed(_))
     ));
 
-    // 4. Empty DSSE signatures fails closed.
+    // 5. Empty DSSE signatures fails closed.
     let mut no_sig: serde_json::Value = serde_json::from_str(&valid_bundle)?;
     if let Some(dsse) = no_sig
         .get_mut("dsseEnvelope")
@@ -594,30 +735,19 @@ fn slsa_sigstore_bundle_verifies_valid_and_rejects_failure_modes()
         Err(FetchError::SlsaVerificationFailed(_))
     ));
 
-    // 5. Non-SLSA predicateType fails closed.
-    let non_slsa_stmt = serde_json::json!({
-        "_type": "https://in-toto.io/Statement/v1",
-        "subject": [{"name": "owo-0.1.0.bin", "digest": {"sha256": expected_sha}}],
-        "predicateType": "https://example.com/not-slsa/v1",
-        "predicate": {}
-    });
-    let mut bad_pred: serde_json::Value = serde_json::from_str(&valid_bundle)?;
-    if let Some(dsse) = bad_pred
-        .get_mut("dsseEnvelope")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        dsse.insert(
-            "payload".into(),
-            serde_json::json!(encode_base64(non_slsa_stmt.to_string().as_bytes())),
-        );
-    }
+    // 6. Non-SLSA predicateType (even validly signed) fails closed.
+    let non_slsa_bundle = build_valid_sigstore_bundle(
+        &root,
+        "owo-0.1.0.bin",
+        &expected_sha,
+        "https://example.com/not-slsa/v1",
+    )?;
     assert!(matches!(
-        verify_slsa_bundle_str(&bad_pred.to_string(), &expected_sha),
+        verify_slsa_bundle_str(&non_slsa_bundle, &expected_sha),
         Err(FetchError::SlsaVerificationFailed(_))
     ));
 
-    // 6. End-to-end air-gap fetch with valid bundle, missing bundle, and symlinked bundle.
-    let root = test_temp_dir("slsa-e2e")?;
+    // 7. End-to-end air-gap fetch with valid bundle, missing bundle, and symlinked bundle.
     let artifact = root.join("owo-0.1.0.bin");
     fs::write(&artifact, payload)?;
     let bundle_path = root.join("owo-0.1.0.bin.sigstore.json");

@@ -66,6 +66,13 @@ pub fn run_fetch(req: &FetchRequest) -> Result<FetchReport, FetchError> {
         None => default_stage_root()?,
     };
     let mut stage = StagingDir::create(&stage_root)?;
+    let verify_opts = VerificationOptions {
+        check_codesign: req.verify_codesign,
+        expected_team_id: req.expected_team_id.clone(),
+        check_stapler: req.verify_stapler,
+        slsa_bundle: req.slsa_bundle.clone(),
+        entitlement_policy: req.entitlement_policy,
+    };
 
     match &req.source {
         FetchSource::FromFile(input_path) => {
@@ -85,13 +92,6 @@ pub fn run_fetch(req: &FetchRequest) -> Result<FetchReport, FetchError> {
             let staged_path = stage.path().join(leaf);
             copy_regular_file_nofollow(input_path, &staged_path)?;
 
-            let verify_opts = VerificationOptions {
-                check_codesign: req.verify_codesign,
-                expected_team_id: req.expected_team_id.clone(),
-                check_stapler: req.verify_stapler,
-                slsa_bundle: req.slsa_bundle.clone(),
-                entitlement_policy: req.entitlement_policy,
-            };
             let verification = verify_artifact(&staged_path, &expected, &verify_opts)?;
 
             let final_path =
@@ -121,13 +121,6 @@ pub fn run_fetch(req: &FetchRequest) -> Result<FetchReport, FetchError> {
                 }
             })?;
 
-            let verify_opts = VerificationOptions {
-                check_codesign: req.verify_codesign,
-                expected_team_id: req.expected_team_id.clone(),
-                check_stapler: req.verify_stapler,
-                slsa_bundle: req.slsa_bundle.clone(),
-                entitlement_policy: req.entitlement_policy,
-            };
             let verification = verify_artifact(&staged_path, &expected, &verify_opts)?;
 
             let final_path =
