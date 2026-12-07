@@ -3,6 +3,8 @@ use std::process::ExitCode;
 
 use owo_cli::config_cmd::run_config_command;
 use owo_cli::discovery::default_app_search_dirs;
+use owo_cli::doctor::run_doctor_command;
+use owo_cli::install::{run_install_command, run_uninstall_command};
 use owo_cli::mcp::{McpGateway, McpOptions};
 use owo_cli::mcp_doctor::{render_doctor_text, run_doctor};
 use owo_cli::mcp_print::render_mcp_print;
@@ -30,6 +32,9 @@ Usage:\n\
   owo mcp [--service <svc>...] [--profile <dev|maker|hardware|name>]\n\
   owo mcp print [--agent <claude|codex|agy|opencode|goose|cursor|all>] [--service <svc>...] [--profile <dev|maker|hardware|name>]\n\
   owo mcp doctor [--json]\n\
+  owo install <component> (--from-file <bundle>.owo-pkg | --url <https-url>) (--sha256 <hex> | --sha256sums <file>) [options...]\n\
+  owo uninstall <component> [--purge-data] [--dry-run] [--yes|-y] [--json]\n\
+  owo doctor [--json]\n\
   owo --version | --help\n"
 }
 
@@ -76,6 +81,28 @@ fn run() -> Result<(), String> {
             run_ui_command(&config_dir, &runtime_dir, &default_app_search_dirs(), rest)
         }
         "mcp" => run_mcp_subcommand(rest),
+        "install" => {
+            let config_dir = default_config_dir().map_err(|e| e.to_string())?;
+            let runtime_dir = default_app_support_dir().map_err(|e| e.to_string())?;
+            let out = run_install_command(&config_dir, &runtime_dir, rest)?;
+            print!("{out}");
+            Ok(())
+        }
+        "uninstall" => {
+            let config_dir = default_config_dir().map_err(|e| e.to_string())?;
+            let runtime_dir = default_app_support_dir().map_err(|e| e.to_string())?;
+            let out = run_uninstall_command(&config_dir, &runtime_dir, rest)?;
+            print!("{out}");
+            Ok(())
+        }
+        "doctor" => {
+            let config_dir = default_config_dir().map_err(|e| e.to_string())?;
+            let runtime_dir = default_app_support_dir().map_err(|e| e.to_string())?;
+            let out =
+                run_doctor_command(&config_dir, &runtime_dir, &default_app_search_dirs(), rest)?;
+            print!("{out}");
+            Ok(())
+        }
         other => Err(format!("unknown command '{other}'\n\n{}", usage())),
     }
 }
