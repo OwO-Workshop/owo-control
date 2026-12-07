@@ -56,11 +56,14 @@ impl ShortEnv {
     }
 
     fn ui_state(&self) -> UiAppState {
-        UiAppState::new(
+        let mut state = UiAppState::new(
             self.config_dir.clone(),
             self.runtime_dir.clone(),
             vec![self.apps_dir.clone()],
-        )
+        );
+        // Keep existing UI tests hermetic regardless of caller's OWO_APPROVE_TOUCH_ID env.
+        state.approvals = state.approvals.with_touch_id(false);
+        state
     }
 }
 
@@ -957,5 +960,204 @@ fn mux_surface_js_edits_every_issue_listed_setting() -> Result<(), Box<dyn Error
         missing.is_empty(),
         "mux surface JS lost settings: {missing:?}"
     );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct FakePresenceVerifier {
+    calls: std::sync::Mutex<Vec<String>>,
+    outcome: Result<(), String>,
+}
+
+impl FakePresenceVerifier {
+    fn allow() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            calls: std::sync::Mutex::new(Vec::new()),
+            outcome: Ok(()),
+        })
+    }
+
+    fn deny(msg: &str) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            calls: std::sync::Mutex::new(Vec::new()),
+            outcome: Err(msg.to_string()),
+        })
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    fn reasons(&self) -> Vec<String> {
+        self.calls.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+impl owo_cli::touch_id::PresenceVerifier for FakePresenceVerifier {
+    fn verify_human_presence(&self, reason: &str) -> Result<(), String> {
+        if let Ok(mut guard) = self.calls.lock() {
+            guard.push(reason.to_string());
+        }
+        self.outcome.clone()
+    }
+}
+
+#[test]
+fn touch_id_env_parser_defaults_off_and_accepts_truthy_values() {
+    use owo_cli::touch_id::parse_touch_id_env;
+    assert!(!parse_touch_id_env(None));
+    assert!(!parse_touch_id_env(Some("")));
+    assert!(!parse_touch_id_env(Some("0")));
+    assert!(!parse_touch_id_env(Some("false")));
+    assert!(!parse_touch_id_env(Some("no")));
+    assert!(!parse_touch_id_env(Some("off")));
+    assert!(parse_touch_id_env(Some("1")));
+    assert!(parse_touch_id_env(Some("true")));
+    assert!(parse_touch_id_env(Some("TRUE")));
+    assert!(parse_touch_id_env(Some(" yes ")));
+    assert!(parse_touch_id_env(Some("on")));
+}
+
+#[test]
+fn touch_id_presence_is_off_by_default_and_gates_high_risk_approvals_when_enabled()
+-> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("tid")?;
+    let approvals_dir = env.runtime_dir.join("approvals");
+
+    // 1. Default (off): high-risk card approves without invoking verifier.
+    let fail_verifier = FakePresenceVerifier::deny("should not be called");
+    let default_store =
+        ApprovalStore::new(approvals_dir.clone()).with_presence_verifier(fail_verifier.clone());
+    assert!(!default_store.touch_id_enabled());
+    let default_card = default_store.stage(ApprovalKind::UpdateMcpPolicy {
+        service: "control".into(),
+        mode: "allow".into(),
+    })?;
+    assert!(default_card.is_high_risk());
+    let resolved =
+        default_store.resolve(&default_card.id, ApprovalDecision::Approve, &env.config_dir)?;
+    assert_eq!(resolved.status, ApprovalStatus::Approved);
+    assert_eq!(fail_verifier.call_count(), 0);
+
+    // 2. Enabled + non-high-risk card: approves without invoking verifier.
+    let low_verifier = FakePresenceVerifier::deny("low risk should not prompt");
+    let enabled_store = ApprovalStore::new(approvals_dir.clone())
+        .with_touch_id(true)
+        .with_presence_verifier(low_verifier.clone());
+    assert!(enabled_store.touch_id_enabled());
+    let low_card = enabled_store.stage(ApprovalKind::InstallComponent {
+        component: "owo-mux".into(),
+    })?;
+    assert!(!low_card.is_high_risk());
+    let low_ok = enabled_store.resolve(&low_card.id, ApprovalDecision::Approve, &env.config_dir)?;
+    assert_eq!(low_ok.status, ApprovalStatus::Approved);
+    assert_eq!(low_verifier.call_count(), 0);
+
+    // 3. Enabled + high-risk card + verifier cancel/fail: returns error AND card stays Pending!
+    let cancel_verifier = FakePresenceVerifier::deny("canceled by user");
+    let cancel_store = ApprovalStore::new(approvals_dir.clone())
+        .with_touch_id(true)
+        .with_presence_verifier(cancel_verifier.clone());
+    let hr_card = cancel_store.stage(ApprovalKind::UpdateMcpPolicy {
+        service: "speak".into(),
+        mode: "prompt-user".into(),
+    })?;
+    assert!(hr_card.is_high_risk());
+    let err = cancel_store
+        .resolve(&hr_card.id, ApprovalDecision::Approve, &env.config_dir)
+        .err()
+        .ok_or("expected presence check failure")?;
+    assert!(err.contains("canceled by user"), "unexpected err: {err}");
+    assert_eq!(cancel_verifier.call_count(), 1);
+    assert!(
+        cancel_verifier.reasons()[0].contains(&hr_card.title),
+        "reason should mention card title: {:?}",
+        cancel_verifier.reasons()
+    );
+    // Card MUST remain Pending on disk!
+    let still_pending = cancel_store.get(&hr_card.id)?;
+    assert_eq!(still_pending.status, ApprovalStatus::Pending);
+
+    // 4. Enabled + high-risk card + Deny: resolves to Denied without prompting Touch ID.
+    let deny_verifier = FakePresenceVerifier::deny("deny must not prompt");
+    let deny_store = ApprovalStore::new(approvals_dir.clone())
+        .with_touch_id(true)
+        .with_presence_verifier(deny_verifier.clone());
+    let denied = deny_store.resolve(&hr_card.id, ApprovalDecision::Deny, &env.config_dir)?;
+    assert_eq!(denied.status, ApprovalStatus::Denied);
+    assert_eq!(deny_verifier.call_count(), 0);
+
+    // 5. Enabled + card explicitly marked high_risk=true (even if danger=false) + verifier ok -> Approved.
+    let ok_verifier = FakePresenceVerifier::allow();
+    let ok_store = ApprovalStore::new(approvals_dir.clone())
+        .with_touch_id(true)
+        .with_presence_verifier(ok_verifier.clone());
+    let mut custom_hr = ok_store.stage(ApprovalKind::InstallComponent {
+        component: "owo-speak".into(),
+    })?;
+    assert!(!custom_hr.danger);
+    custom_hr.high_risk = true;
+    let card_path = approvals_dir.join(format!("{}.json", custom_hr.id));
+    write_atomic_secure(&card_path, &serde_json::to_vec_pretty(&custom_hr)?)?;
+    let approved = ok_store.resolve(&custom_hr.id, ApprovalDecision::Approve, &env.config_dir)?;
+    assert_eq!(approved.status, ApprovalStatus::Approved);
+    assert_eq!(ok_verifier.call_count(), 1);
+
+    // 6. Legacy serialized card JSON without `high_risk` field deserializes cleanly.
+    let mut legacy_val = serde_json::to_value(&custom_hr)?;
+    if let Some(obj) = legacy_val.as_object_mut() {
+        obj.remove("high_risk");
+    }
+    let legacy_card: owo_cli::ui_approvals::ApprovalCard = serde_json::from_value(legacy_val)?;
+    assert!(!legacy_card.high_risk);
+    assert!(!legacy_card.is_high_risk());
+
+    // 7. API dispatch returns 403 Forbidden on Touch ID cancel and leaves card Pending.
+    let mut state = env.ui_state();
+    state.approvals = ApprovalStore::new(approvals_dir)
+        .with_touch_id(true)
+        .with_presence_verifier(FakePresenceVerifier::deny("Touch ID cancelled"));
+    let api_card = state.approvals.stage(ApprovalKind::UpdateMcpPolicy {
+        service: "hardware".into(),
+        mode: "allow".into(),
+    })?;
+    let body = serde_json::to_vec(&json!({
+        "id": api_card.id,
+        "decision": "approve",
+    }))?;
+    let reply = state.dispatch_api(ApiEndpoint::ApproveConfirm, &body);
+    assert_eq!(reply.status, 403, "expected 403, got: {}", reply.body);
+    assert_eq!(
+        state.approvals.get(&api_card.id)?.status,
+        ApprovalStatus::Pending
+    );
+
+    // 8. Tampered card with danger=false, high_risk=false on a high-risk action still prompts Touch ID.
+    let tamper_verifier = FakePresenceVerifier::deny("tampered card still requires Touch ID");
+    let tamper_store = ApprovalStore::new(env.runtime_dir.join("approvals"))
+        .with_touch_id(true)
+        .with_presence_verifier(tamper_verifier.clone());
+    let mut tampered = tamper_store.stage(ApprovalKind::UpdateMcpPolicy {
+        service: "speak".into(),
+        mode: "allow".into(),
+    })?;
+    tampered.danger = false;
+    tampered.high_risk = false;
+    let tamper_path = env
+        .runtime_dir
+        .join("approvals")
+        .join(format!("{}.json", tampered.id));
+    write_atomic_secure(&tamper_path, &serde_json::to_vec_pretty(&tampered)?)?;
+    assert!(
+        tamper_store
+            .resolve(&tampered.id, ApprovalDecision::Approve, &env.config_dir)
+            .is_err()
+    );
+    assert_eq!(tamper_verifier.call_count(), 1);
+    assert_eq!(
+        tamper_store.get(&tampered.id)?.status,
+        ApprovalStatus::Pending
+    );
+
     Ok(())
 }

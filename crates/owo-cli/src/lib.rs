@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod mcp_doctor;
 pub mod mcp_print;
 pub mod status;
+pub mod touch_id;
 pub mod ui_api;
 pub mod ui_approvals;
 pub mod ui_assets;

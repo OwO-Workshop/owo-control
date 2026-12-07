@@ -9,6 +9,7 @@ use std::fs::{self, File};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use owo_config::{
@@ -16,7 +17,12 @@ use owo_config::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::touch_id::{LocalAuthPresenceVerifier, PresenceVerifier};
 use crate::ui_assets::normalize_theme_preset;
+
+/// Error prefix returned when the optional Touch ID / device-owner human-presence check fails
+/// or is cancelled (the approval card remains `Pending`).
+pub const PRESENCE_CHECK_FAILED_PREFIX: &str = "human-presence check failed (card stays pending): ";
 
 /// Default lifetime (10 minutes) for a staged Micro-Approval Card.
 pub const APPROVAL_TTL_SECS: u64 = 600;
@@ -91,10 +97,21 @@ pub struct ApprovalCard {
     pub scope: String,
     pub diff_lines: Vec<String>,
     pub danger: bool,
+    #[serde(default)]
+    pub high_risk: bool,
     pub action: ApprovalKind,
     pub created_at_secs: u64,
     pub expires_at_secs: u64,
     pub result_message: Option<String>,
+}
+
+impl ApprovalCard {
+    /// Returns `true` when this card is marked high-risk (`high_risk` or `danger`) and
+    /// therefore requires Touch ID human-presence verification when enabled.
+    #[must_use]
+    pub fn is_high_risk(&self) -> bool {
+        self.high_risk || self.danger
+    }
 }
 
 /// Generates `byte_len` bytes of cryptographically secure random hex (2 * `byte_len` lowercase hex chars)
@@ -178,13 +195,41 @@ impl ApprovalsLock {
 #[derive(Debug, Clone)]
 pub struct ApprovalStore {
     dir: PathBuf,
+    require_touch_id_for_high_risk: bool,
+    presence_verifier: Arc<dyn PresenceVerifier>,
 }
 
 impl ApprovalStore {
     /// Creates a store rooted at `dir` (typically `~/Library/Application Support/owo/approvals`).
+    /// Touch ID human-presence verification for high-risk cards defaults to off.
     #[must_use]
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            require_touch_id_for_high_risk: false,
+            presence_verifier: Arc::new(LocalAuthPresenceVerifier),
+        }
+    }
+
+    /// Enables or disables optional Touch ID (`LAContext` `deviceOwnerAuthentication`)
+    /// human-presence checks before approving high-risk cards.
+    #[must_use]
+    pub fn with_touch_id(mut self, enabled: bool) -> Self {
+        self.require_touch_id_for_high_risk = enabled;
+        self
+    }
+
+    /// Overrides the human-presence verifier (used by tests to inject deterministic verifiers).
+    #[must_use]
+    pub fn with_presence_verifier(mut self, verifier: Arc<dyn PresenceVerifier>) -> Self {
+        self.presence_verifier = verifier;
+        self
+    }
+
+    /// Returns whether Touch ID human-presence verification is enabled for high-risk cards.
+    #[must_use]
+    pub fn touch_id_enabled(&self) -> bool {
+        self.require_touch_id_for_high_risk
     }
 
     /// Stages a validated privileged action as a `Pending` `0600` Micro-Approval Card.
@@ -217,6 +262,7 @@ impl ApprovalStore {
             scope,
             diff_lines,
             danger,
+            high_risk: danger,
             action: normalized_kind,
             created_at_secs: now,
             expires_at_secs: now.saturating_add(APPROVAL_TTL_SECS),
@@ -226,8 +272,8 @@ impl ApprovalStore {
         Ok(card)
     }
 
-    /// Loads one card by validated ID, enforcing ID match and marking expired pending cards as `Expired`.
-    pub fn get(&self, id: &str) -> Result<ApprovalCard, String> {
+    /// Loads one card by validated ID without writing to disk (safe to call unlocked).
+    fn load_card_readonly(&self, id: &str) -> Result<ApprovalCard, String> {
         if !is_valid_approval_id(id) {
             return Err(format!("invalid approval id '{id}'"));
         }
@@ -242,6 +288,16 @@ impl ApprovalStore {
         if card.status == ApprovalStatus::Pending && now_secs() > card.expires_at_secs {
             card.status = ApprovalStatus::Expired;
             card.result_message = Some("approval card expired (fail-closed)".into());
+        }
+        Ok(card)
+    }
+
+    /// Loads one card by validated ID, enforcing ID match and marking expired pending cards as `Expired`.
+    pub fn get(&self, id: &str) -> Result<ApprovalCard, String> {
+        let card = self.load_card_readonly(id)?;
+        if card.status == ApprovalStatus::Expired
+            && card.result_message.as_deref() == Some("approval card expired (fail-closed)")
+        {
             let _ = self.save_card(&card);
         }
         Ok(card)
@@ -280,12 +336,36 @@ impl ApprovalStore {
     }
 
     /// Applies or denies a `Pending` Micro-Approval Card under exclusive lock (human UI transport only).
+    ///
+    /// When Touch ID human-presence verification is enabled and `decision == ApprovalDecision::Approve`
+    /// on a high-risk card, runs `LocalAuthentication` (`LAContext` `deviceOwnerAuthentication`)
+    /// before taking the lock and applying the action. On cancel or failure, returns an error and
+    /// leaves the card `Pending`.
     pub fn resolve(
         &self,
         id: &str,
         decision: ApprovalDecision,
         config_dir: &Path,
     ) -> Result<ApprovalCard, String> {
+        let mut verified_preview: Option<ApprovalCard> = None;
+        if decision == ApprovalDecision::Approve && self.require_touch_id_for_high_risk {
+            let preview = self.load_card_readonly(id)?;
+            if preview.status != ApprovalStatus::Pending {
+                return Err(format!(
+                    "approval '{id}' is no longer pending (status: {:?})",
+                    preview.status
+                ));
+            }
+            let (_, _, _, _, _, action_danger, _) = validate_and_describe(preview.action.clone())?;
+            if preview.is_high_risk() || action_danger {
+                let reason = format!("approve high-risk OwO action: {}", preview.title);
+                self.presence_verifier
+                    .verify_human_presence(&reason)
+                    .map_err(|e| format!("{PRESENCE_CHECK_FAILED_PREFIX}{e}"))?;
+                verified_preview = Some(preview);
+            }
+        }
+
         let _lock = ApprovalsLock::acquire(&self.dir)?;
         let mut card = self.get(id)?;
         if card.status != ApprovalStatus::Pending {
@@ -302,9 +382,24 @@ impl ApprovalStore {
                 self.save_card(&card)?;
             }
             ApprovalDecision::Approve => {
-                // Re-validate action against allowlists before applying.
-                let (_, _, _, _, _, _, normalized_action) =
+                // Re-validate action against allowlists and re-derive risk before applying.
+                let (_, _, _, _, _, action_danger, normalized_action) =
                     validate_and_describe(card.action.clone())?;
+                if self.require_touch_id_for_high_risk && (card.is_high_risk() || action_danger) {
+                    let Some(prev) = verified_preview else {
+                        return Err(format!(
+                            "{PRESENCE_CHECK_FAILED_PREFIX}card became high-risk before approval"
+                        ));
+                    };
+                    if card.action != prev.action
+                        || card.title != prev.title
+                        || card.created_at_secs != prev.created_at_secs
+                    {
+                        return Err(format!(
+                            "{PRESENCE_CHECK_FAILED_PREFIX}card changed during authentication"
+                        ));
+                    }
+                }
                 // Mark resolved on disk before or immediately after applying to eliminate replay on crash.
                 let outcome = apply_approved_action(&normalized_action, config_dir)?;
                 card.status = ApprovalStatus::Approved;
