@@ -138,6 +138,9 @@ impl ServiceHandler for FakePrintService {
                 Self::tool_def("owo_print_stop_print", false, false),
                 Self::tool_def("owo_print_list_approvals", true, false),
                 Self::tool_def("owo_print_queue_list", true, false),
+                Self::tool_def("owo_print_queue_add", false, false),
+                Self::tool_def("owo_print_queue_remove", false, false),
+                Self::tool_def("owo_print_queue_reorder", false, false),
                 Self::tool_def("owo_print_queue_start_next", false, false),
                 Self::tool_def("owo_print_queue_confirm_plate_cleared", false, false),
             ],
@@ -321,9 +324,27 @@ impl ServiceHandler for FakePrintService {
                         "id": "job-1",
                         "printer_id": "h2c-desk",
                         "title": "bracket_v2.gcode.3mf",
+                        "file_path": "prints/bracket_v2.gcode.3mf",
                         "position": 1
                     }
                 ]
+            }),
+            "owo_print_queue_add" => json!({
+                "job_id": "job-2",
+                "printer_id": params.arguments["printer_id"].as_str().unwrap_or("h2c-desk"),
+                "title": params.arguments["title"].as_str().unwrap_or("lid.gcode.3mf"),
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            }),
+            "owo_print_queue_reorder" => json!({
+                "job_id": params.arguments["job_id"].as_str().unwrap_or("job-2"),
+                "position": params.arguments["position"].as_u64().unwrap_or(1)
+            }),
+            "owo_print_queue_remove" => json!({
+                "removed": {
+                    "id": params.arguments["job_id"].as_str().unwrap_or("job-2"),
+                    "printer_id": "h2c-desk",
+                    "title": "lid.gcode.3mf"
+                }
             }),
             "owo_print_queue_start_next" => json!({
                 "approval_id": "apr-qstart-1",
@@ -476,7 +497,7 @@ fn print_service_rpc_over_unix_server_covers_dashboard_and_print_08d_contract()
     let handler = FakePrintService {
         calls: Arc::clone(&calls),
     };
-    let expected_calls = 9;
+    let expected_calls = 12;
     let print_handle = thread::spawn(move || {
         for _ in 0..expected_calls {
             if let Ok((stream, peer)) = listener.accept_verified() {
@@ -541,6 +562,23 @@ fn print_service_rpc_over_unix_server_covers_dashboard_and_print_08d_contract()
     let queue = post_svc(&ui_sock, "queue_list", &json!({ "printer_id": "h2c-desk" }))?;
     assert_eq!(queue["jobs"][0]["id"], "job-1");
 
+    let q_add = post_svc(
+        &ui_sock,
+        "queue_add",
+        &json!({ "file_path": "prints/lid.gcode.3mf", "printer_id": "h2c-desk", "title": "Lid" }),
+    )?;
+    assert_eq!(q_add["job_id"], "job-2");
+
+    let q_reorder = post_svc(
+        &ui_sock,
+        "queue_reorder",
+        &json!({ "job_id": "job-2", "position": 1 }),
+    )?;
+    assert_eq!(q_reorder["position"], 1);
+
+    let q_remove = post_svc(&ui_sock, "queue_remove", &json!({ "job_id": "job-2" }))?;
+    assert_eq!(q_remove["removed"]["id"], "job-2");
+
     let r_bye = send_unix_request(
         &ui_sock,
         "POST /api/bye HTTP/1.1\r\nHost: owo-ui\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
@@ -570,6 +608,7 @@ fn embedded_print_ui_assets_strict_csp_and_contract() -> Result<(), Box<dyn Erro
         ".owo-print-sparkline",
         ".owo-print-ams-grid",
         ".owo-print-diff-row",
+        ".owo-print-next-job",
     ] {
         assert!(css.contains(selector), "missing CSS selector {selector}");
     }
@@ -591,6 +630,9 @@ fn embedded_print_ui_assets_strict_csp_and_contract() -> Result<(), Box<dyn Erro
         "upload_and_start_print",
         "list_approvals",
         "queue_list",
+        "queue_add",
+        "queue_remove",
+        "queue_reorder",
         "queue_start_next",
         "queue_confirm_plate_cleared",
         "thermal_history",
@@ -836,7 +878,7 @@ const windowObj = {
             });
           case 'get_plate_preview':
             return wrapRpc({
-              file: body.slice_name,
+              file: body.slice_name || body.path || 'plate.gcode.3mf',
               plate_count: 1,
               plate: {
                 index: 1,
@@ -887,13 +929,42 @@ const windowObj = {
                   remaining_secs: 2,
                   can_agent_self_approve: false,
                 },
+                {
+                  approval_id: 'apr-qclear-1',
+                  status: 'pending',
+                  tool: 'owo_print_queue_confirm_plate_cleared',
+                  summary: 'Confirm the build plate on h2c-desk is clear (now awaiting_plate_clear)',
+                  danger: false,
+                  printer: { id: 'h2c-desk', name: 'H2C Desk', model: 'bambu_h2c' },
+                  current_telemetry: {
+                    bed_temp_c: 55.0,
+                    bed_target_temp_c: 55.0,
+                    chamber_temp_c: 32.0,
+                    nozzles: [{ index: 0, is_active: true, temp_c: 220.0, target_temp_c: 220.0 }],
+                  },
+                  ams_mapping_diff: [],
+                  has_ams_mismatch: false,
+                  expires_at: '2026-12-07T19:05:00Z',
+                  expires_at_secs: 1800000120,
+                  remaining_secs: 90,
+                  can_agent_self_approve: false,
+                },
               ],
             });
           case 'queue_list':
             return wrapRpc({
               plates: { 'h2c-desk': { state: 'awaiting_plate_clear' } },
-              jobs: [{ id: 'job-1', printer_id: 'h2c-desk', title: 'gearbox.gcode.3mf', position: 1 }],
+              jobs: [
+                { id: 'job-1', printer_id: 'h2c-desk', title: 'gearbox.gcode.3mf', file_path: 'prints/gearbox.gcode.3mf', position: 1 },
+                { id: 'job-2', printer_id: 'h2c-desk', title: 'lid.gcode.3mf', file_path: 'prints/lid.gcode.3mf', position: 2 },
+              ],
             });
+          case 'queue_add':
+            return wrapRpc({ job_id: 'job-3', printer_id: body.printer_id || 'h2c-desk', title: body.title || 'cover.gcode.3mf', sha256: 'abc' });
+          case 'queue_reorder':
+            return wrapRpc({ job_id: body.job_id, position: body.position });
+          case 'queue_remove':
+            return wrapRpc({ removed: { id: body.job_id, printer_id: 'h2c-desk' } });
           case 'queue_start_next':
             return wrapRpc({ approval_id: 'apr-q-next', status: 'pending', remaining_secs: 120, expires_at_secs: 1800000120 });
           case 'queue_confirm_plate_cleared':
@@ -966,9 +1037,9 @@ assert.equal(statusCall.body.printer_id, 'h2c-desk');
 
 const main = byId['owo-main'];
 
-// 2. Alert banners, thermal sparklines, camera image, AMS mismatch diff rendered.
+// 2. Alert banners (2 telemetry + 1 next-job plate preview warning), thermal sparklines, camera image, AMS mismatch diff rendered.
 const alerts = main.findAll((e) => e.classList.contains('owo-print-alert'));
-assert.equal(alerts.length, 2, 'expected 2 alert banners (spaghetti + runout)');
+assert.equal(alerts.length, 3, 'expected 3 alert banners (spaghetti + runout + next-job warning)');
 
 const sparklines = main.findAll((e) => e.classList.contains('owo-print-sparkline'));
 assert.ok(sparklines.length >= 2, 'expected nozzle and bed thermal sparklines');
@@ -1027,7 +1098,7 @@ assert.equal(
   true
 );
 
-// 6. Queue actions.
+// 6. Queue actions (all 6 owo_print_queue_* tools).
 const startNextBtn = main.findAll((e) => e.tagName === 'BUTTON' && e.getAttribute('data-print-action') === 'queue-start-next')[0];
 const clearPlateBtn = main.findAll((e) => e.tagName === 'BUTTON' && e.getAttribute('data-print-action') === 'queue-confirm-plate-cleared')[0];
 assert.ok(startNextBtn && clearPlateBtn, 'expected queue action buttons');
@@ -1036,6 +1107,51 @@ clearPlateBtn.dispatch('click');
 await flush();
 assert.equal(rpcCalls.some((c) => c.action === 'queue_start_next' && c.body.printer_id === 'h2c-desk'), true);
 assert.equal(rpcCalls.some((c) => c.action === 'queue_confirm_plate_cleared' && c.body.printer_id === 'h2c-desk'), true);
+
+// 6b. Plate-clear Micro-Approval Card displays next queued job's plate preview, temps, and Vortek/AMS filament mapping.
+assert.equal(
+  rpcCalls.some((c) => c.action === 'get_plate_preview' && c.body.path === 'prints/gearbox.gcode.3mf' && c.body.printer_id === 'h2c-desk'),
+  true,
+  'expected automatic get_plate_preview fetch for head queued job next to plate-clear card'
+);
+const nextJobPanels = main.findAll((e) => e.getAttribute('data-plate-clear-next-job') === 'job-1');
+assert.equal(nextJobPanels.length, 1, 'expected next-job preview panel inside plate-clear approval card');
+const nextJobImgs = nextJobPanels[0].findAll((e) => e.tagName === 'IMG' && e.classList.contains('owo-print-preview-img'));
+assert.equal(nextJobImgs.length, 1, 'expected next-job plate preview thumbnail inside plate-clear card');
+assert.equal(nextJobImgs[0].src.startsWith('data:image/png;base64,'), true);
+const nextJobText = nextJobPanels[0].findAll(() => true).map((n) => n.textContent).join(' ');
+assert.equal(nextJobText.includes('220°C'), true, `expected nozzle temp in next-job panel: ${nextJobText}`);
+assert.equal(nextJobText.includes('Bed 0°C'), true, `expected 0°C cool-plate bed temp in next-job panel: ${nextJobText}`);
+assert.equal(nextJobText.includes('PLA'), true, `expected filament material in next-job panel: ${nextJobText}`);
+assert.equal(nextJobText.includes('AMS 0 : Slot 0'), true, `expected loaded AMS tray in next-job panel: ${nextJobText}`);
+assert.equal(nextJobText.includes('Slot 0 has PETG loaded'), true, `expected AMS/Vortek warning in next-job panel: ${nextJobText}`);
+
+// 6c. Queue add, reorder (up/down), and remove controls.
+const addPathInput = main.findAll((e) => e.tagName === 'INPUT' && e.getAttribute('data-print-input') === 'queue-add-path')[0];
+const addTitleInput = main.findAll((e) => e.tagName === 'INPUT' && e.getAttribute('data-print-input') === 'queue-add-title')[0];
+const addQueueBtn = main.findAll((e) => e.tagName === 'BUTTON' && e.getAttribute('data-print-action') === 'queue-add')[0];
+assert.ok(addPathInput && addTitleInput && addQueueBtn, 'expected queue add inputs and button');
+addPathInput.value = 'prints/cover.gcode.3mf';
+addTitleInput.value = 'Cover';
+addQueueBtn.dispatch('click');
+await flush();
+assert.equal(
+  rpcCalls.some((c) => c.action === 'queue_add' && c.body.file_path === 'prints/cover.gcode.3mf' && c.body.printer_id === 'h2c-desk' && c.body.title === 'Cover'),
+  true,
+  'expected queue_add RPC call'
+);
+
+const moveDownBtn = main.findAll((e) => e.tagName === 'BUTTON' && e.getAttribute('data-print-action') === 'queue-move-down' && e.getAttribute('data-job-id') === 'job-1')[0];
+const moveUpBtn = main.findAll((e) => e.tagName === 'BUTTON' && e.getAttribute('data-print-action') === 'queue-move-up' && e.getAttribute('data-job-id') === 'job-2')[0];
+const removeJobBtn = main.findAll((e) => e.tagName === 'BUTTON' && e.getAttribute('data-print-action') === 'queue-remove' && e.getAttribute('data-job-id') === 'job-2')[0];
+assert.ok(moveDownBtn && moveUpBtn && removeJobBtn, 'expected queue reorder and remove buttons');
+moveDownBtn.dispatch('click');
+moveUpBtn.dispatch('click');
+removeJobBtn.dispatch('click');
+await flush();
+assert.equal(rpcCalls.some((c) => c.action === 'queue_reorder' && c.body.job_id === 'job-1' && c.body.position === 2), true, 'expected queue_reorder down call');
+assert.equal(rpcCalls.some((c) => c.action === 'queue_reorder' && c.body.job_id === 'job-2' && c.body.position === 1), true, 'expected queue_reorder up call');
+assert.equal(rpcCalls.some((c) => c.action === 'queue_remove' && c.body.job_id === 'job-2'), true, 'expected queue_remove call');
 
 // 7. Live TTL countdown ticks down to 0s and marks approval expired (and stays expired across re-renders).
 assert.ok(intervals.size >= 1, 'expected 1s TTL countdown interval');
@@ -1051,10 +1167,11 @@ const copyCmdBtn = main.findAll((e) => e.tagName === 'BUTTON' && e.getAttribute(
 assert.ok(copyCmdBtn, 'expected approval copy button');
 assert.equal(copyCmdBtn.disabled, true, 'expired approval action must be disabled client-side');
 
-// Verify plate preview thumbnail rendered from real `thumbnail` field and 0C cool plate bed temp is not lost.
+// Verify plate preview thumbnails rendered from real `thumbnail` field (slice preview + plate-clear next-job preview) and 0C cool plate bed temp is not lost.
 const previewImgs = main.findAll((e) => e.tagName === 'IMG' && e.classList.contains('owo-print-preview-img'));
-assert.equal(previewImgs.length, 1, 'expected plate preview thumbnail image');
+assert.equal(previewImgs.length, 2, 'expected 2 plate preview thumbnail images (slice + plate-clear next job)');
 assert.equal(previewImgs[0].src.startsWith('data:image/png;base64,'), true);
+assert.equal(previewImgs[1].src.startsWith('data:image/png;base64,'), true);
 const bedZeroNodes = main.findAll((e) => e.textContent.includes('Bed 0°C'));
 assert.ok(bedZeroNodes.length >= 1, 'expected 0°C cool-plate bed temp to render as 0°C');
 

@@ -444,6 +444,23 @@ const APP_CSS: &str = r#"
 .owo-print-card-expired {
   opacity: 0.65;
 }
+
+.owo-print-next-job {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--owo-radius-md, 6px);
+  border: 1px solid var(--owo-border-subtle, #262930);
+  background: var(--owo-bg-surface, #121417);
+}
+
+.owo-print-queue-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
 "#;
 
 const APP_JS: &str = r#"
@@ -2502,6 +2519,8 @@ const APP_JS: &str = r#"
     ttlIntervalId: null,
     ttlControls: new Map(),
     approvalCameraUrls: {},
+    nextJobPreviews: {},
+    nextJobPreviewErrors: {},
   };
 
   function stopPrintTimers() {
@@ -2608,6 +2627,24 @@ const APP_JS: &str = r#"
     }
   }
 
+  async function runQueueMutation(action, args, okMsg) {
+    try {
+      await printCall(action, args);
+      window.OwOUI.toast(okMsg, 'ok');
+      await reloadPrintAndRender();
+    } catch (err) {
+      window.OwOUI.toast(err.message, 'error');
+    }
+  }
+
+  function nextQueuedJobForPrinter(printerId) {
+    const jobs = printState.queue && Array.isArray(printState.queue.jobs) ? printState.queue.jobs : [];
+    if (!printerId) {
+      return jobs[0] || null;
+    }
+    return jobs.find((j) => j && j.printer_id === printerId) || null;
+  }
+
   function resolveSelectedPrinter(printers) {
     const fromHash = printHashPrinterId();
     if (fromHash && printers.some((p) => p.id === fromHash)) {
@@ -2689,6 +2726,46 @@ const APP_JS: &str = r#"
         }
       }
     });
+
+    printState.nextJobPreviews = {};
+    printState.nextJobPreviewErrors = {};
+    const previewTargets = new Map();
+    for (const item of printState.approvals) {
+      if (!item || item.tool !== 'owo_print_queue_confirm_plate_cleared') {
+        continue;
+      }
+      const cardPrinterId = (item.printer && item.printer.id) || printerId;
+      const nextJob = nextQueuedJobForPrinter(cardPrinterId);
+      if (nextJob && nextJob.id && nextJob.file_path && !previewTargets.has(nextJob.id)) {
+        previewTargets.set(nextJob.id, { job: nextJob, printerId: cardPrinterId });
+      }
+    }
+    if (previewTargets.size > 0) {
+      const entries = Array.from(previewTargets.entries());
+      const pvResults = await Promise.allSettled(
+        entries.map(([, target]) =>
+          printCall(
+            'get_plate_preview',
+            target.printerId
+              ? { path: target.job.file_path, printer_id: target.printerId }
+              : { path: target.job.file_path }
+          )
+        )
+      );
+      if (seq !== printState.loadSeq) {
+        return;
+      }
+      entries.forEach(([jobId], idx) => {
+        const res = pvResults[idx];
+        if (res.status === 'fulfilled') {
+          printState.nextJobPreviews[jobId] = res.value;
+        } else {
+          printState.nextJobPreviewErrors[jobId] =
+            res.reason && res.reason.message ? res.reason.message : 'Plate preview unavailable.';
+        }
+      });
+    }
+
     printState.loaded = true;
   }
 
@@ -3015,6 +3092,156 @@ const APP_JS: &str = r#"
     container.appendChild(amsCard.card);
   }
 
+  function renderPlatePreviewSummary(wrap, pv, fallbackName) {
+    const thumbUrl = pv.thumbnail;
+    if (isSafeDataUrl(thumbUrl, 'data:image/png;base64,')) {
+      const img = el('img', 'owo-print-preview-img');
+      img.src = thumbUrl;
+      img.alt = `Plate preview for ${pv.file || fallbackName || 'plate'}`;
+      wrap.appendChild(img);
+    }
+    if (pv.plate && typeof pv.plate === 'object') {
+      const kv = el('div', 'owo-kv');
+      const layerText =
+        typeof pv.plate.layer_count === 'number' && Number.isFinite(pv.plate.layer_count)
+          ? String(pv.plate.layer_count)
+          : '—';
+      const weightText =
+        typeof pv.plate.weight_grams === 'number' && Number.isFinite(pv.plate.weight_grams)
+          ? `${pv.plate.weight_grams} g`
+          : '—';
+      const nozzleText =
+        typeof pv.plate.gcode_nozzle_temp_c === 'number' && Number.isFinite(pv.plate.gcode_nozzle_temp_c)
+          ? `${pv.plate.gcode_nozzle_temp_c}°C`
+          : '—';
+      const bedText =
+        typeof pv.plate.gcode_bed_temp_c === 'number' && Number.isFinite(pv.plate.gcode_bed_temp_c)
+          ? `${pv.plate.gcode_bed_temp_c}°C`
+          : '—';
+      kv.appendChild(el('div', 'owo-kv-key', 'Layers / Weight'));
+      kv.appendChild(
+        el(
+          'div',
+          'owo-kv-val owo-mono',
+          `${layerText} layers · ${weightText} · ${formatDurationSecs(pv.plate.prediction_secs)}`
+        )
+      );
+      kv.appendChild(el('div', 'owo-kv-key', 'Sliced Temps'));
+      kv.appendChild(el('div', 'owo-kv-val owo-mono', `Nozzle ${nozzleText} · Bed ${bedText}`));
+      if (Array.isArray(pv.plate.filaments) && pv.plate.filaments.length > 0) {
+        const filSummary = pv.plate.filaments
+          .map((f) => {
+            const mat = f.type || 'Unknown';
+            const grams =
+              typeof f.used_g === 'number' && Number.isFinite(f.used_g) ? ` (${f.used_g} g)` : '';
+            return `#${f.id !== undefined ? f.id : '?'} ${mat}${grams}`;
+          })
+          .join(' · ');
+        kv.appendChild(el('div', 'owo-kv-key', 'Plate Filaments'));
+        kv.appendChild(el('div', 'owo-kv-val owo-mono', filSummary));
+      }
+      wrap.appendChild(kv);
+    }
+    if (Array.isArray(pv.warnings) && pv.warnings.length > 0) {
+      for (const warn of pv.warnings) {
+        const box = el('div', 'owo-print-alert owo-print-alert--warning');
+        box.appendChild(el('span', '', String(warn)));
+        wrap.appendChild(box);
+      }
+    }
+  }
+
+  function renderPlateClearNextJob(box, item, fallbackPrinterId) {
+    const cardPrinterId = (item.printer && item.printer.id) || fallbackPrinterId;
+    const nextJob = nextQueuedJobForPrinter(cardPrinterId);
+    const wrap = el('div', 'owo-print-next-job');
+
+    if (!nextJob) {
+      wrap.appendChild(
+        el('span', 'owo-muted', `No next job queued for ${cardPrinterId || 'this printer'}.`)
+      );
+      box.appendChild(wrap);
+      return;
+    }
+
+    wrap.setAttribute('data-plate-clear-next-job', nextJob.id || '');
+    wrap.appendChild(
+      el('strong', 'owo-mono', `Next Queued Job: #${nextJob.position || '?'} ${nextJob.title || nextJob.id}`)
+    );
+
+    const pv = nextJob.id ? printState.nextJobPreviews[nextJob.id] : null;
+    if (pv) {
+      renderPlatePreviewSummary(wrap, pv, nextJob.title || nextJob.id);
+    } else if (nextJob.id && printState.nextJobPreviewErrors[nextJob.id]) {
+      wrap.appendChild(el('span', 'owo-muted', printState.nextJobPreviewErrors[nextJob.id]));
+    }
+
+    const telem =
+      item.current_telemetry ||
+      (cardPrinterId && cardPrinterId === printState.selectedPrinterId ? printState.status : null);
+    if (telem && typeof telem === 'object') {
+      const kv = el('div', 'owo-kv');
+      const nozzles = Array.isArray(telem.nozzles) ? telem.nozzles : [];
+      const activeNozzle = nozzles.find((n) => n && n.is_active) || nozzles[0] || null;
+      const nozNow =
+        activeNozzle && typeof activeNozzle.temp_c === 'number' && Number.isFinite(activeNozzle.temp_c)
+          ? `${activeNozzle.temp_c}°C`
+          : '—';
+      const nozTgt =
+        activeNozzle &&
+        typeof activeNozzle.target_temp_c === 'number' &&
+        Number.isFinite(activeNozzle.target_temp_c)
+          ? `${activeNozzle.target_temp_c}°C`
+          : '—';
+      const bedNow =
+        typeof telem.bed_temp_c === 'number' && Number.isFinite(telem.bed_temp_c)
+          ? `${telem.bed_temp_c}°C`
+          : '—';
+      const bedTgt =
+        typeof telem.bed_target_temp_c === 'number' && Number.isFinite(telem.bed_target_temp_c)
+          ? `${telem.bed_target_temp_c}°C`
+          : '—';
+      const chText =
+        typeof telem.chamber_temp_c === 'number' && Number.isFinite(telem.chamber_temp_c)
+          ? ` · Chamber ${telem.chamber_temp_c}°C`
+          : '';
+      kv.appendChild(el('div', 'owo-kv-key', 'Live Temps'));
+      kv.appendChild(
+        el('div', 'owo-kv-val owo-mono', `Nozzle ${nozNow}/${nozTgt} · Bed ${bedNow}/${bedTgt}${chText}`)
+      );
+      wrap.appendChild(kv);
+    }
+
+    const amsSrc =
+      (telem && Array.isArray(telem.ams_units) ? telem : null) ||
+      (cardPrinterId && cardPrinterId === printState.selectedPrinterId ? printState.ams : null);
+    if (amsSrc && typeof amsSrc === 'object') {
+      const units = Array.isArray(amsSrc.ams_units) ? amsSrc.ams_units : [];
+      const trayParts = [];
+      for (const unit of units) {
+        const trays = Array.isArray(unit.trays) ? unit.trays : [];
+        for (const tray of trays) {
+          const slotId = tray.id !== undefined && tray.id !== null ? tray.id : tray.slot_id;
+          const rem = typeof tray.remain_percent === 'number' ? ` (${tray.remain_percent}%)` : '';
+          trayParts.push(
+            `AMS ${unit.id} : Slot ${slotId !== undefined && slotId !== null ? slotId : '?'} ${tray.material || 'Empty'}${rem}`
+          );
+        }
+      }
+      if (amsSrc.vt_tray) {
+        trayParts.push(`External Spool ${amsSrc.vt_tray.material || 'Empty'}`);
+      }
+      if (trayParts.length > 0) {
+        const kv = el('div', 'owo-kv');
+        kv.appendChild(el('div', 'owo-kv-key', 'Vortek / AMS'));
+        kv.appendChild(el('div', 'owo-kv-val owo-mono', trayParts.join(' · ')));
+        wrap.appendChild(kv);
+      }
+    }
+
+    box.appendChild(wrap);
+  }
+
   function renderPrintSlicesCard(container, printerId) {
     const slices = printState.slices;
     const { card, body } = makeCard('UI-Staged Prints (slices/)', String(slices.length), 'read-only');
@@ -3079,50 +3306,7 @@ const APP_JS: &str = r#"
       const pv = printState.preview;
       const pvWrap = el('div', 'owo-stack');
       pvWrap.appendChild(el('h3', '', `Plate Preview: ${pv.file || printState.previewSlice || ''}`));
-      const thumbUrl = pv.thumbnail;
-      if (isSafeDataUrl(thumbUrl, 'data:image/png;base64,')) {
-        const img = el('img', 'owo-print-preview-img');
-        img.src = thumbUrl;
-        img.alt = `Plate preview for ${pv.file || 'slice'}`;
-        pvWrap.appendChild(img);
-      }
-      if (pv.plate && typeof pv.plate === 'object') {
-        const kv = el('div', 'owo-kv');
-        const layerText =
-          typeof pv.plate.layer_count === 'number' && Number.isFinite(pv.plate.layer_count)
-            ? String(pv.plate.layer_count)
-            : '—';
-        const weightText =
-          typeof pv.plate.weight_grams === 'number' && Number.isFinite(pv.plate.weight_grams)
-            ? `${pv.plate.weight_grams} g`
-            : '—';
-        const nozzleText =
-          typeof pv.plate.gcode_nozzle_temp_c === 'number' && Number.isFinite(pv.plate.gcode_nozzle_temp_c)
-            ? `${pv.plate.gcode_nozzle_temp_c}°C`
-            : '—';
-        const bedText =
-          typeof pv.plate.gcode_bed_temp_c === 'number' && Number.isFinite(pv.plate.gcode_bed_temp_c)
-            ? `${pv.plate.gcode_bed_temp_c}°C`
-            : '—';
-        kv.appendChild(el('div', 'owo-kv-key', 'Layers / Weight'));
-        kv.appendChild(
-          el(
-            'div',
-            'owo-kv-val owo-mono',
-            `${layerText} layers · ${weightText} · ${formatDurationSecs(pv.plate.prediction_secs)}`
-          )
-        );
-        kv.appendChild(el('div', 'owo-kv-key', 'Temps'));
-        kv.appendChild(el('div', 'owo-kv-val owo-mono', `Nozzle ${nozzleText} · Bed ${bedText}`));
-        pvWrap.appendChild(kv);
-      }
-      if (Array.isArray(pv.warnings) && pv.warnings.length > 0) {
-        for (const warn of pv.warnings) {
-          const box = el('div', 'owo-print-alert owo-print-alert--warning');
-          box.appendChild(el('span', '', String(warn)));
-          pvWrap.appendChild(box);
-        }
-      }
+      renderPlatePreviewSummary(pvWrap, pv, printState.previewSlice);
       body.appendChild(pvWrap);
     }
 
@@ -3209,6 +3393,10 @@ const APP_JS: &str = r#"
           diffList.appendChild(row);
         }
         box.appendChild(diffList);
+      }
+
+      if (item.tool === 'owo_print_queue_confirm_plate_cleared') {
+        renderPlateClearNextJob(box, item, printState.selectedPrinterId);
       }
 
       const cachedSnap = printState.approvalCameraUrls[id];
@@ -3299,6 +3487,39 @@ const APP_JS: &str = r#"
       actions.appendChild(startNextBtn);
       actions.appendChild(clearBtn);
       body.appendChild(actions);
+
+      const addRow = el('div', 'owo-print-queue-add');
+      const pathInput = el('input', 'owo-input');
+      pathInput.type = 'text';
+      pathInput.placeholder = 'Path to .gcode.3mf or .gcode';
+      pathInput.setAttribute('data-print-input', 'queue-add-path');
+
+      const titleInput = el('input', 'owo-input');
+      titleInput.type = 'text';
+      titleInput.placeholder = 'Optional title';
+      titleInput.setAttribute('data-print-input', 'queue-add-title');
+
+      const addBtn = el('button', 'owo-btn owo-btn-sm', 'Add to Queue');
+      addBtn.type = 'button';
+      addBtn.setAttribute('data-print-action', 'queue-add');
+      addBtn.addEventListener('click', () => {
+        const filePath = (pathInput.value || '').trim();
+        if (!filePath) {
+          window.OwOUI.toast('Enter a file path to add to the queue.', 'error');
+          return;
+        }
+        const title = (titleInput.value || '').trim();
+        const args = { file_path: filePath, printer_id: printerId };
+        if (title) {
+          args.title = title;
+        }
+        runQueueMutation('queue_add', args, `Queued ${title || filePath}`);
+      });
+
+      addRow.appendChild(pathInput);
+      addRow.appendChild(titleInput);
+      addRow.appendChild(addBtn);
+      body.appendChild(addRow);
     }
 
     if (jobs.length === 0) {
@@ -3306,14 +3527,49 @@ const APP_JS: &str = r#"
       body.appendChild(el('div', 'owo-empty', msg));
     } else {
       const list = el('div', 'owo-status-list');
-      for (const job of jobs) {
+      jobs.forEach((job, idx) => {
         const row = el('div', 'owo-status-row');
         const info = el('div', 'owo-stack');
         info.appendChild(el('strong', 'owo-mono', `#${job.position || '?'} ${job.title || job.id}`));
         info.appendChild(el('span', 'owo-muted owo-mono', `${job.id} · ${job.printer_id || ''}`));
         row.appendChild(info);
+
+        const jobActions = el('div', 'owo-row');
+        const upBtn = el('button', 'owo-btn owo-btn-ghost owo-btn-sm', 'Up');
+        upBtn.type = 'button';
+        upBtn.setAttribute('data-print-action', 'queue-move-up');
+        upBtn.setAttribute('data-job-id', job.id || '');
+        upBtn.disabled = idx === 0;
+        upBtn.addEventListener('click', () => {
+          const targetPos = jobs[idx - 1] && typeof jobs[idx - 1].position === 'number' ? jobs[idx - 1].position : idx;
+          runQueueMutation('queue_reorder', { job_id: job.id, position: targetPos }, `Moved ${job.id} up`);
+        });
+
+        const downBtn = el('button', 'owo-btn owo-btn-ghost owo-btn-sm', 'Down');
+        downBtn.type = 'button';
+        downBtn.setAttribute('data-print-action', 'queue-move-down');
+        downBtn.setAttribute('data-job-id', job.id || '');
+        downBtn.disabled = idx === jobs.length - 1;
+        downBtn.addEventListener('click', () => {
+          const targetPos =
+            jobs[idx + 1] && typeof jobs[idx + 1].position === 'number' ? jobs[idx + 1].position : idx + 2;
+          runQueueMutation('queue_reorder', { job_id: job.id, position: targetPos }, `Moved ${job.id} down`);
+        });
+
+        const removeBtn = el('button', 'owo-btn owo-btn-ghost owo-btn-sm', 'Remove');
+        removeBtn.type = 'button';
+        removeBtn.setAttribute('data-print-action', 'queue-remove');
+        removeBtn.setAttribute('data-job-id', job.id || '');
+        removeBtn.addEventListener('click', () => {
+          runQueueMutation('queue_remove', { job_id: job.id }, `Removed ${job.id}`);
+        });
+
+        jobActions.appendChild(upBtn);
+        jobActions.appendChild(downBtn);
+        jobActions.appendChild(removeBtn);
+        row.appendChild(jobActions);
         list.appendChild(row);
-      }
+      });
       body.appendChild(list);
     }
     container.appendChild(card);
