@@ -7,6 +7,7 @@ use owo_config::{
 use serde::Serialize;
 
 use crate::discovery::{SocketProbe, collect_service_sockets, probe_socket};
+use crate::ui_approvals::ALLOWED_POLICY_SERVICES;
 
 /// Read-only status of a single known third-party agent config file (ADR-0004: never modified).
 #[derive(Debug, Serialize)]
@@ -69,8 +70,7 @@ pub fn run_doctor(config_dir: &Path, runtime_dir: &Path) -> DoctorReport {
         ));
     }
 
-    let services = ["control", "mux", "speak", "hardware", "config", "harness"];
-    let service_tiers: Vec<(String, String)> = services
+    let service_tiers: Vec<(String, String)> = ALLOWED_POLICY_SERVICES
         .iter()
         .map(|s| {
             let tier = if policy_valid {

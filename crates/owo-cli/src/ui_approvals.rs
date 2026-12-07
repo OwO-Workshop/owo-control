@@ -44,8 +44,9 @@ pub const ALLOWED_COMPONENTS: [&str; 6] = [
 ];
 
 /// Strict allowlist of MCP policy service keys.
-pub const ALLOWED_POLICY_SERVICES: [&str; 6] =
-    ["control", "mux", "speak", "hardware", "config", "harness"];
+pub const ALLOWED_POLICY_SERVICES: [&str; 7] = [
+    "control", "mux", "speak", "hardware", "print", "config", "harness",
+];
 
 /// Strict allowlist of MCP policy tiers.
 pub const ALLOWED_POLICY_MODES: [&str; 4] = ["off", "read-only", "prompt-user", "allow"];

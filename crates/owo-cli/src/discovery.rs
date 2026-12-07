@@ -289,6 +289,13 @@ pub fn collect_service_sockets(
             "canonical".into(),
         ),
     );
+    map.insert(
+        "print".into(),
+        (
+            runtime_dir.join("print").join("control.sock"),
+            "canonical".into(),
+        ),
+    );
 
     // Signed app bundle `OwOComponent` socket declarations.
     for app in apps {

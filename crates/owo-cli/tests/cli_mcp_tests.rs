@@ -8,6 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use owo_cli::config_cmd::run_config_command;
+use owo_cli::discovery::collect_service_sockets;
 use owo_cli::mcp::{McpGateway, McpOptions};
 use owo_cli::mcp_doctor::{render_doctor_text, run_doctor};
 use owo_cli::mcp_print::{ALL_AGENTS, render_mcp_print};
@@ -761,5 +762,228 @@ enabled = false
     let got_theme = run_config_command(&env.config_dir, &["get".into(), "theme.preset".into()])?;
     assert_eq!(got_theme.trim(), "gruvbox");
 
+    Ok(())
+}
+
+struct MockPrintService;
+
+impl ServiceHandler for MockPrintService {
+    fn ping(&self, _peer: &PeerCredentials) -> Result<PingResult, IpcError> {
+        Ok(PingResult {
+            ok: true,
+            service: "print".into(),
+            version: "0.1.0".into(),
+            pid: std::process::id(),
+        })
+    }
+
+    fn health(&self, _peer: &PeerCredentials) -> Result<HealthResult, IpcError> {
+        Ok(HealthResult {
+            status: HealthStatus::Ok,
+            service: "print".into(),
+            version: "0.1.0".into(),
+            uptime_secs: 5,
+            details: json!({ "printer": "mock" }),
+        })
+    }
+
+    fn describe(&self, _peer: &PeerCredentials) -> Result<ServiceDescribeResult, IpcError> {
+        Ok(ServiceDescribeResult {
+            service: "print".into(),
+            version: "0.1.0".into(),
+            protocol_version: SERVICE_RPC_VERSION,
+            tools: vec![
+                ServiceToolDef {
+                    name: "get_status".into(),
+                    description: "Read printer telemetry".into(),
+                    input_schema: json!({"type": "object"}),
+                    read_only: true,
+                    destructive: false,
+                },
+                ServiceToolDef {
+                    name: "start_print".into(),
+                    description: "Stage physical print Micro-Approval Card".into(),
+                    input_schema: json!({"type": "object"}),
+                    read_only: false,
+                    destructive: false,
+                },
+                ServiceToolDef {
+                    name: "wipe_calibration".into(),
+                    description: "Destructive action must stay hard-denied".into(),
+                    input_schema: json!({"type": "object"}),
+                    read_only: false,
+                    destructive: true,
+                },
+            ],
+        })
+    }
+
+    fn call_tool(
+        &self,
+        _peer: &PeerCredentials,
+        params: ToolCallParams,
+    ) -> Result<ToolCallResult, IpcError> {
+        Ok(ToolCallResult {
+            content: vec![ToolContent::text(format!("print:{}", params.name))],
+            is_error: false,
+        })
+    }
+}
+
+#[test]
+fn print_service_policy_discovery_and_mcp_routing() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("prt")?;
+
+    // 1. Canonical socket entry exists at <runtime_dir>/print/control.sock.
+    let canonical_sockets = collect_service_sockets(&env.config_dir, &env.runtime_dir, &[]);
+    let (canonical_path, canonical_source) = canonical_sockets
+        .get("print")
+        .ok_or("missing canonical print socket entry")?;
+    assert_eq!(
+        canonical_path,
+        &env.runtime_dir.join("print").join("control.sock")
+    );
+    assert_eq!(canonical_source, "canonical");
+
+    // 2. Bind a live mock owo-printd socket at the canonical path.
+    let print_dir = env.runtime_dir.join("print");
+    ensure_secure_dir(&print_dir)?;
+    let print_sock = print_dir.join("control.sock");
+    let print_listener = UnixIpcListener::bind(&print_sock)?;
+    let print_handle = thread::spawn(move || -> Result<(), String> {
+        // Expect 8 connections:
+        // 1) ro tools/list, 2) list_services resolve, 3) update_mcp_policy resolve,
+        // 4) pu tools/list, 5) pu tools/call resolve, 6) pu tools/call exec,
+        // 7) run_doctor probe, 8) build_status_report probe.
+        for _ in 0..8 {
+            let (stream, peer) = print_listener
+                .accept_verified()
+                .map_err(|e| format!("mock print accept failed: {e}"))?;
+            serve_rpc_connection(stream, &peer, &MockPrintService)
+                .map_err(|e| format!("mock print serve failed: {e}"))?;
+        }
+        Ok(())
+    });
+
+    // 3. Policy with control=prompt-user and print=read-only: only read-only print tools exposed.
+    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let ro_policy = r#"
+schema_version = 1
+default_action = "off"
+
+[services.control]
+mode = "prompt-user"
+
+[services.print]
+mode = "read-only"
+
+[audit]
+enabled = false
+"#;
+    write_atomic_secure(&policy_path, ro_policy.as_bytes())?;
+
+    let gw = McpGateway::new(McpOptions {
+        config_dir: env.config_dir.clone(),
+        runtime_dir: env.runtime_dir.clone(),
+        services_filter: Vec::new(),
+        profile: None,
+        watch_kqueue: false,
+    });
+
+    let ro_res = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "owo_control_list_services", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "owo_control_update_mcp_policy", "arguments": {"service": "print", "mode": "prompt-user"}}}),
+        ],
+    )?;
+    let ro_names: Vec<&str> = ro_res[0]["result"]["tools"]
+        .as_array()
+        .ok_or("expected tools array")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(ro_names.contains(&"owo_print_get_status"));
+    assert!(!ro_names.contains(&"owo_print_start_print"));
+    assert!(!ro_names.contains(&"owo_print_wipe_calibration"));
+
+    // owo_control_list_services includes print with tier read-only.
+    let list_txt = ro_res[1]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing list_services text")?;
+    let list_json: Value = serde_json::from_str(list_txt)?;
+    let print_entry = list_json["services"]
+        .as_array()
+        .ok_or("expected services array")?
+        .iter()
+        .find(|s| s["service"] == json!("print"))
+        .ok_or("list_services missing print entry")?;
+    assert_eq!(print_entry["tier"], json!("read-only"));
+
+    // owo_control_update_mcp_policy stages a Micro-Approval Card for service=print.
+    let stage_txt = ro_res[2]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing update_mcp_policy text")?;
+    let stage_json: Value = serde_json::from_str(stage_txt)?;
+    assert_eq!(stage_json["status"], json!("prompt_user_required"));
+    let approval_id = stage_json["approval_id"]
+        .as_str()
+        .ok_or("missing print approval_id")?;
+
+    // Human approves -> mcp-policy.toml updated to services.print.mode = "prompt-user".
+    let approvals = owo_cli::ui_approvals::ApprovalStore::new(env.runtime_dir.join("approvals"));
+    let resolved = approvals.resolve(
+        approval_id,
+        owo_cli::ui_approvals::ApprovalDecision::Approve,
+        &env.config_dir,
+    )?;
+    assert_eq!(
+        resolved.status,
+        owo_cli::ui_approvals::ApprovalStatus::Approved
+    );
+
+    // 4. Under prompt-user, physical non-destructive print tools are exposed while destructive stays denied.
+    let pu_res = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "owo_print_start_print", "arguments": {}}}),
+        ],
+    )?;
+    let pu_names: Vec<&str> = pu_res[0]["result"]["tools"]
+        .as_array()
+        .ok_or("expected tools array")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(pu_names.contains(&"owo_print_get_status"));
+    assert!(pu_names.contains(&"owo_print_start_print"));
+    assert!(!pu_names.contains(&"owo_print_wipe_calibration"));
+    assert_eq!(pu_res[1]["result"]["isError"], json!(false));
+    assert_eq!(
+        pu_res[1]["result"]["content"][0]["text"],
+        json!("print:start_print")
+    );
+
+    // 5. Doctor and status reports also include print tier.
+    let doctor = run_doctor(&env.config_dir, &env.runtime_dir);
+    assert!(
+        doctor
+            .service_tiers
+            .iter()
+            .any(|(svc, tier)| svc == "print" && tier == "prompt-user")
+    );
+    let status = build_status_report(&env.config_dir, &env.runtime_dir, &[])?;
+    assert!(
+        status
+            .mcp_tiers
+            .iter()
+            .any(|(svc, tier)| svc == "print" && tier == "prompt-user")
+    );
+
+    print_handle
+        .join()
+        .map_err(|_| "mock print server thread panicked")??;
     Ok(())
 }

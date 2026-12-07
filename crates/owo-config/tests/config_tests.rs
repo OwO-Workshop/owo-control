@@ -423,3 +423,72 @@ fn resolve_owo_home_follows_four_step_contract() -> Result<(), Box<dyn Error>> {
     assert_eq!(resolve_owo_home(Some(OsStr::new("")), None), None);
     Ok(())
 }
+
+#[test]
+fn parses_print_service_mcp_policy_and_enforces_const_invariants() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("print-pol")?;
+    let policy_toml = r#"
+schema_version = 1
+default_action = "off"
+
+[services.print]
+mode = "prompt-user"
+require_approval_for_physical_actions = true
+allow_unapproved_start_print = false
+allow_unapproved_temps = false
+allow_unapproved_stop_print = false
+allow_unapproved_gcode = false
+allow_public_ip_connections = false
+
+[profiles.slicer.services]
+print = "read-only"
+"#;
+    write_atomic_secure(
+        &ConfigFile::McpPolicy.path_in(&tmp.path),
+        policy_toml.as_bytes(),
+    )?;
+
+    let store = ConfigStore::new(&tmp.path);
+    let (eff, _) = store.load_strict(None)?;
+    assert!(eff.mcp_policy_valid);
+    assert_eq!(
+        eff.mcp_policy.effective_tier("print", None),
+        PolicyTier::PromptUser
+    );
+    assert_eq!(
+        eff.mcp_policy.effective_tier("print", Some("slicer")),
+        PolicyTier::ReadOnly
+    );
+    assert_eq!(
+        eff.mcp_policy.effective_tier("print", Some("unknown")),
+        PolicyTier::Off
+    );
+
+    // Omitted [services.print] falls back to default_action.
+    let fallback_policy = owo_config::McpPolicyConfig::fail_closed_all_off();
+    assert_eq!(
+        fallback_policy.effective_tier("print", None),
+        PolicyTier::Off
+    );
+
+    // Violating any print const invariant must be rejected by schema validation.
+    for bad_line in [
+        "require_approval_for_physical_actions = false",
+        "allow_unapproved_start_print = true",
+        "allow_unapproved_temps = true",
+        "allow_unapproved_stop_print = true",
+        "allow_unapproved_gcode = true",
+        "allow_public_ip_connections = true",
+    ] {
+        let toml = format!(
+            "schema_version = 1\ndefault_action = \"off\"\n[services.print]\nmode = \"prompt-user\"\n{bad_line}\n"
+        );
+        let res = parse_and_validate_toml(ConfigFile::McpPolicy, &toml);
+        assert!(
+            matches!(res, Err(ConfigError::SchemaViolation { .. })),
+            "expected SchemaViolation for {bad_line}"
+        );
+    }
+
+    Ok(())
+}
