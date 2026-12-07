@@ -36,16 +36,16 @@ pub use helper::{
     write_helper_actions, write_helper_hotkeys,
 };
 pub use model::{
-    AgentProfile, CANONICAL_MCP_PROFILES, HardwareConfig, HarnessConfig, HarnessWorkspaceConfig,
-    HotkeysConfig, MacroAction, MacrosConfig, MacrosSettings, MakerBlenderConfig, MakerConfig,
-    MakerDfmConfig, MakerEcadConfig, MakerMcadConfig, McpAuditPolicy, McpControlServicePolicy,
+    AgentProfile, HardwareConfig, HarnessConfig, HarnessWorkspaceConfig, HotkeysConfig,
+    MacroAction, MacrosConfig, MacrosSettings, MakerBlenderConfig, MakerConfig, MakerDfmConfig,
+    MakerEcadConfig, MakerMcadConfig, McpAuditPolicy, McpControlServicePolicy,
     McpHardwareServicePolicy, McpHarnessServicePolicy, McpMacrosServicePolicy,
     McpMakerServicePolicy, McpMuxServicePolicy, McpPolicyConfig, McpPrintServicePolicy,
     McpProfilePolicy, McpReadOnlyServicePolicy, McpServicesPolicy, McpSpeakServicePolicy,
     MuxAppPreset, MuxApps, MuxConfig, OwoConfig, PolicyTier, PrintConfig, PrintDaemonConfig,
     PrintMuxBridgeConfig, PrintPrinterProfile, PrintSafetyConfig, PrintSlicerConfig,
-    ProfileOverlay, SecurityConfig, SpeakConfig, ThemeConfig, canonical_mcp_profile_services,
-    validate_mux_app_id, validate_mux_app_preset,
+    ProfileOverlay, SecurityConfig, SpeakConfig, ThemeConfig, validate_mux_app_id,
+    validate_mux_app_preset,
 };
 pub use paths::{
     ConfigFile, default_app_support_dir, default_config_dir, expand_config_path, resolve_owo_home,

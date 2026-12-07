@@ -1147,20 +1147,11 @@ fn default_merge_level() -> String {
 }
 
 /// Fail-closed MCP policy (`~/.config/owo/mcp-policy.toml`).
-/// Canonical Persona Suite MCP profile names (`products/owo-control.md` §3, `CHARTER.md` Pillar 5).
-pub const CANONICAL_MCP_PROFILES: [&str; 3] = ["dev", "maker", "hardware"];
-
-const DEV_PROFILE_SERVICES: [&str; 6] = ["control", "config", "harness", "mux", "speak", "macros"];
-const MAKER_PROFILE_SERVICES: [&str; 2] = ["maker", "print"];
-const HARDWARE_PROFILE_SERVICES: [&str; 1] = ["hardware"];
-
-/// Returns the built-in service allowlist for a canonical Persona Suite profile, if `profile` is one.
-#[must_use]
-pub fn canonical_mcp_profile_services(profile: &str) -> Option<&'static [&'static str]> {
+fn canonical_mcp_profile_services(profile: &str) -> Option<&'static [&'static str]> {
     match profile {
-        "dev" => Some(&DEV_PROFILE_SERVICES),
-        "maker" => Some(&MAKER_PROFILE_SERVICES),
-        "hardware" => Some(&HARDWARE_PROFILE_SERVICES),
+        "dev" => Some(&["control", "config", "harness", "mux", "speak", "macros"]),
+        "maker" => Some(&["maker", "print"]),
+        "hardware" => Some(&["hardware"]),
         _ => None,
     }
 }
@@ -1265,15 +1256,10 @@ impl McpPolicyConfig {
                 // Unknown profile fails closed to off!
                 return PolicyTier::Off;
             }
-            let profile_default = match builtin {
-                Some(allowed) => {
-                    if allowed.contains(&service) {
-                        base
-                    } else {
-                        PolicyTier::Off
-                    }
-                }
-                None => base,
+            let profile_default = if builtin.is_some_and(|a| !a.contains(&service)) {
+                PolicyTier::Off
+            } else {
+                base
             };
             if let Some(prof) = user_prof {
                 match service {
