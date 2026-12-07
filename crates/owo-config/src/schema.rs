@@ -15,6 +15,7 @@ const MUX_SCHEMA_JSON: &str = include_str!("../../../.owo-spec/schemas/v1/mux.sc
 const SPEAK_SCHEMA_JSON: &str = include_str!("../../../.owo-spec/schemas/v1/speak.schema.json");
 const HARDWARE_SCHEMA_JSON: &str =
     include_str!("../../../.owo-spec/schemas/v1/hardware.schema.json");
+const MAKER_SCHEMA_JSON: &str = include_str!("../../../.owo-spec/schemas/v1/maker.schema.json");
 const HARNESS_SCHEMA_JSON: &str = include_str!("../../../.owo-spec/schemas/v1/harness.schema.json");
 const MCP_POLICY_SCHEMA_JSON: &str =
     include_str!("../../../.owo-spec/schemas/v1/mcp-policy.schema.json");
@@ -27,6 +28,7 @@ pub const fn raw_schema_json(file: ConfigFile) -> &'static str {
         ConfigFile::Mux => MUX_SCHEMA_JSON,
         ConfigFile::Speak => SPEAK_SCHEMA_JSON,
         ConfigFile::Hardware => HARDWARE_SCHEMA_JSON,
+        ConfigFile::Maker => MAKER_SCHEMA_JSON,
         ConfigFile::Harness => HARNESS_SCHEMA_JSON,
         ConfigFile::McpPolicy => MCP_POLICY_SCHEMA_JSON,
     }
@@ -53,6 +55,7 @@ fn parsed_schema(file: ConfigFile) -> Result<&'static Value, ConfigError> {
     static MUX: OnceLock<Result<Value, String>> = OnceLock::new();
     static SPEAK: OnceLock<Result<Value, String>> = OnceLock::new();
     static HARDWARE: OnceLock<Result<Value, String>> = OnceLock::new();
+    static MAKER: OnceLock<Result<Value, String>> = OnceLock::new();
     static HARNESS: OnceLock<Result<Value, String>> = OnceLock::new();
     static MCP_POLICY: OnceLock<Result<Value, String>> = OnceLock::new();
 
@@ -61,6 +64,7 @@ fn parsed_schema(file: ConfigFile) -> Result<&'static Value, ConfigError> {
         ConfigFile::Mux => parse_once(&MUX, MUX_SCHEMA_JSON, file.filename()),
         ConfigFile::Speak => parse_once(&SPEAK, SPEAK_SCHEMA_JSON, file.filename()),
         ConfigFile::Hardware => parse_once(&HARDWARE, HARDWARE_SCHEMA_JSON, file.filename()),
+        ConfigFile::Maker => parse_once(&MAKER, MAKER_SCHEMA_JSON, file.filename()),
         ConfigFile::Harness => parse_once(&HARNESS, HARNESS_SCHEMA_JSON, file.filename()),
         ConfigFile::McpPolicy => parse_once(&MCP_POLICY, MCP_POLICY_SCHEMA_JSON, file.filename()),
     }

@@ -11,17 +11,19 @@ pub enum ConfigFile {
     Mux,
     Speak,
     Hardware,
+    Maker,
     Harness,
     McpPolicy,
 }
 
 impl ConfigFile {
     /// All canonical config files in load order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Owo,
         Self::Mux,
         Self::Speak,
         Self::Hardware,
+        Self::Maker,
         Self::Harness,
         Self::McpPolicy,
     ];
@@ -34,6 +36,7 @@ impl ConfigFile {
             Self::Mux => "mux.toml",
             Self::Speak => "speak.toml",
             Self::Hardware => "hardware.toml",
+            Self::Maker => "maker.toml",
             Self::Harness => "harness.toml",
             Self::McpPolicy => "mcp-policy.toml",
         }
@@ -47,6 +50,7 @@ impl ConfigFile {
             Self::Mux => "mux",
             Self::Speak => "speak",
             Self::Hardware => "hardware",
+            Self::Maker => "maker",
             Self::Harness => "harness",
             Self::McpPolicy => "mcp-policy",
         }
@@ -60,6 +64,7 @@ impl ConfigFile {
             "mux" | "mux.toml" => Some(Self::Mux),
             "speak" | "speak.toml" => Some(Self::Speak),
             "hardware" | "hardware.toml" => Some(Self::Hardware),
+            "maker" | "maker.toml" => Some(Self::Maker),
             "harness" | "harness.toml" => Some(Self::Harness),
             "mcp-policy" | "mcp_policy" | "mcp-policy.toml" => Some(Self::McpPolicy),
             _ => None,

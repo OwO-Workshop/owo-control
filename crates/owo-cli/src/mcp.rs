@@ -1078,6 +1078,18 @@ pub fn is_hard_denied(
             );
             is_orch && !mux_allow_orchestrate
         }
+        "maker" => {
+            destructive
+                || action == "upload"
+                || action.contains("cloud_upload")
+                || action.contains("remote_upload")
+                || action.contains("fab_upload")
+                || action.starts_with("upload_")
+                || action.ends_with("_upload")
+                || action.contains("cloud_cad")
+                || action.contains("cloud_ecad")
+                || action.contains("cloud_export")
+        }
         "config" | "harness" => !read_only || destructive,
         _ => destructive,
     }
