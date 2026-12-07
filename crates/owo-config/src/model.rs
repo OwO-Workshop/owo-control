@@ -800,6 +800,304 @@ fn default_maker_ecad_engine() -> String {
     "kicad".to_string()
 }
 
+/// Optional per-product overlay (`~/.config/owo/macros.toml`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MacrosConfig {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub macros: MacrosSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MacrosSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_macros_keypad_profile")]
+    pub keypad_profile: String,
+    #[serde(default = "default_macros_hop_hotkey")]
+    pub hop_hotkey: String,
+    #[serde(default = "default_macros_mux_probe_timeout_ms")]
+    pub mux_probe_timeout_ms: u32,
+    #[serde(default = "default_macros_fallback_terminals")]
+    pub fallback_terminals: Vec<String>,
+    #[serde(default)]
+    pub actions: BTreeMap<String, MacroAction>,
+}
+
+impl Default for MacrosSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            keypad_profile: default_macros_keypad_profile(),
+            hop_hotkey: default_macros_hop_hotkey(),
+            mux_probe_timeout_ms: default_macros_mux_probe_timeout_ms(),
+            fallback_terminals: default_macros_fallback_terminals(),
+            actions: BTreeMap::new(),
+        }
+    }
+}
+
+/// Macro action entry in `macros.toml` (`type`, `run`, or `script`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum MacroAction {
+    Type {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(rename = "type")]
+        text: String,
+    },
+    Run {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        run: Vec<String>,
+    },
+    Script {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        script: String,
+    },
+}
+
+fn default_macros_keypad_profile() -> String {
+    "owo-pad".to_string()
+}
+fn default_macros_hop_hotkey() -> String {
+    "F13".to_string()
+}
+const fn default_macros_mux_probe_timeout_ms() -> u32 {
+    500
+}
+fn default_macros_fallback_terminals() -> Vec<String> {
+    vec!["ghostty".to_string(), "iterm2".to_string()]
+}
+
+/// Optional per-product overlay (`~/.config/owo/print.toml`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrintConfig {
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_printer: Option<String>,
+    #[serde(default)]
+    pub safety: PrintSafetyConfig,
+    #[serde(default)]
+    pub daemon: PrintDaemonConfig,
+    #[serde(default)]
+    pub slicer: PrintSlicerConfig,
+    #[serde(default)]
+    pub mux_bridge: PrintMuxBridgeConfig,
+    #[serde(default)]
+    pub printers: BTreeMap<String, PrintPrinterProfile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrintSafetyConfig {
+    #[serde(default = "default_true")]
+    pub lan_only: bool,
+    #[serde(default)]
+    pub allow_public_ips: bool,
+    #[serde(default = "default_true")]
+    pub require_approval_for_physical_actions: bool,
+    #[serde(default = "default_print_approval_ttl_secs")]
+    pub approval_ttl_secs: u32,
+    #[serde(default = "default_true")]
+    pub require_live_bed_frame: bool,
+}
+
+impl Default for PrintSafetyConfig {
+    fn default() -> Self {
+        Self {
+            lan_only: true,
+            allow_public_ips: false,
+            require_approval_for_physical_actions: true,
+            approval_ttl_secs: default_print_approval_ttl_secs(),
+            require_live_bed_frame: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrintDaemonConfig {
+    #[serde(default = "default_print_socket_path")]
+    pub socket_path: String,
+    #[serde(default = "default_print_idle_timeout_secs")]
+    pub idle_timeout_secs: u32,
+    #[serde(default = "default_print_camera_frame_max_bytes")]
+    pub camera_frame_max_bytes: u64,
+    #[serde(default = "default_print_connect_timeout_ms")]
+    pub connect_timeout_ms: u32,
+}
+
+impl Default for PrintDaemonConfig {
+    fn default() -> Self {
+        Self {
+            socket_path: default_print_socket_path(),
+            idle_timeout_secs: default_print_idle_timeout_secs(),
+            camera_frame_max_bytes: default_print_camera_frame_max_bytes(),
+            connect_timeout_ms: default_print_connect_timeout_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrintSlicerConfig {
+    #[serde(default = "default_print_slicer_backend")]
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiles_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_machine_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_process_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_filament_profile: Option<String>,
+    #[serde(default = "default_print_slicer_output_dir")]
+    pub output_dir: String,
+    #[serde(default = "default_print_slicer_timeout_secs")]
+    pub timeout_secs: u32,
+}
+
+impl Default for PrintSlicerConfig {
+    fn default() -> Self {
+        Self {
+            backend: default_print_slicer_backend(),
+            binary_path: None,
+            profiles_dir: None,
+            default_machine_profile: None,
+            default_process_profile: None,
+            default_filament_profile: None,
+            output_dir: default_print_slicer_output_dir(),
+            timeout_secs: default_print_slicer_timeout_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrintMuxBridgeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_print_mux_bridge_mode")]
+    pub mode: String,
+    #[serde(default = "default_print_mux_bridge_folder")]
+    pub folder: String,
+    #[serde(default = "default_print_mux_bridge_debounce_ms")]
+    pub debounce_ms: u32,
+    #[serde(default = "default_print_mux_bridge_reconnect_initial_ms")]
+    pub reconnect_initial_ms: u32,
+    #[serde(default = "default_print_mux_bridge_reconnect_max_ms")]
+    pub reconnect_max_ms: u32,
+    #[serde(default = "default_print_mux_bridge_socket_path")]
+    pub socket_path: String,
+}
+
+impl Default for PrintMuxBridgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: default_print_mux_bridge_mode(),
+            folder: default_print_mux_bridge_folder(),
+            debounce_ms: default_print_mux_bridge_debounce_ms(),
+            reconnect_initial_ms: default_print_mux_bridge_reconnect_initial_ms(),
+            reconnect_max_ms: default_print_mux_bridge_reconnect_max_ms(),
+            socket_path: default_print_mux_bridge_socket_path(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrintPrinterProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub lan_ip: String,
+    pub serial: String,
+    pub model: String,
+    #[serde(default = "default_print_printer_backend")]
+    pub backend: String,
+    #[serde(default = "default_true")]
+    pub developer_mode: bool,
+    #[serde(default = "default_print_mqtt_port")]
+    pub mqtt_port: u16,
+    #[serde(default = "default_print_ftps_port")]
+    pub ftps_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vortek_hotends: Option<u8>,
+    #[serde(default = "default_print_ams_units")]
+    pub ams_units: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_profile: Option<String>,
+}
+
+const fn default_print_approval_ttl_secs() -> u32 {
+    180
+}
+fn default_print_socket_path() -> String {
+    "~/Library/Application Support/owo/print/control.sock".to_string()
+}
+const fn default_print_idle_timeout_secs() -> u32 {
+    600
+}
+const fn default_print_camera_frame_max_bytes() -> u64 {
+    2_097_152
+}
+const fn default_print_connect_timeout_ms() -> u32 {
+    3000
+}
+fn default_print_slicer_backend() -> String {
+    "orca-slicer".to_string()
+}
+fn default_print_slicer_output_dir() -> String {
+    "~/Library/Application Support/owo/print/slices".to_string()
+}
+const fn default_print_slicer_timeout_secs() -> u32 {
+    300
+}
+fn default_print_mux_bridge_mode() -> String {
+    "per_printer".to_string()
+}
+fn default_print_mux_bridge_folder() -> String {
+    "3D Print".to_string()
+}
+const fn default_print_mux_bridge_debounce_ms() -> u32 {
+    250
+}
+const fn default_print_mux_bridge_reconnect_initial_ms() -> u32 {
+    1000
+}
+const fn default_print_mux_bridge_reconnect_max_ms() -> u32 {
+    30_000
+}
+fn default_print_mux_bridge_socket_path() -> String {
+    "~/Library/Application Support/owo/mux/control.sock".to_string()
+}
+fn default_print_printer_backend() -> String {
+    "bambu-lan".to_string()
+}
+const fn default_print_mqtt_port() -> u16 {
+    8883
+}
+const fn default_print_ftps_port() -> u16 {
+    990
+}
+const fn default_print_ams_units() -> u8 {
+    1
+}
+
 /// Optional per-product overlay (`~/.config/owo/harness.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HarnessConfig {
@@ -907,6 +1205,11 @@ impl McpPolicyConfig {
                 .hardware
                 .as_ref()
                 .map_or(self.default_action, |s| s.mode),
+            "macros" => self
+                .services
+                .macros
+                .as_ref()
+                .map_or(self.default_action, |s| s.mode),
             "print" => self
                 .services
                 .print
@@ -937,6 +1240,7 @@ impl McpPolicyConfig {
                     "mux" => prof.services.mux.unwrap_or(base),
                     "speak" => prof.services.speak.unwrap_or(base),
                     "hardware" => prof.services.hardware.unwrap_or(base),
+                    "macros" => prof.services.macros.unwrap_or(base),
                     "print" => prof.services.print.unwrap_or(base),
                     "maker" => prof.services.maker.unwrap_or(base),
                     "config" => prof.services.config.unwrap_or(base),
@@ -971,6 +1275,7 @@ pub struct McpServicesPolicy {
     pub mux: Option<McpMuxServicePolicy>,
     pub speak: Option<McpSpeakServicePolicy>,
     pub hardware: Option<McpHardwareServicePolicy>,
+    pub macros: Option<McpMacrosServicePolicy>,
     pub print: Option<McpPrintServicePolicy>,
     pub maker: Option<McpMakerServicePolicy>,
     pub config: Option<McpReadOnlyServicePolicy>,
@@ -1030,6 +1335,16 @@ pub struct McpHardwareServicePolicy {
     pub allow_firmware_flash: bool,
     #[serde(default)]
     pub allow_vial_eeprom_write: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpMacrosServicePolicy {
+    pub mode: PolicyTier,
+    #[serde(default)]
+    pub allow_unapproved_writes: bool,
+    #[serde(default)]
+    pub allow_unapproved_exec: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1095,6 +1410,7 @@ pub struct McpProfileServices {
     pub mux: Option<PolicyTier>,
     pub speak: Option<PolicyTier>,
     pub hardware: Option<PolicyTier>,
+    pub macros: Option<PolicyTier>,
     pub print: Option<PolicyTier>,
     pub maker: Option<PolicyTier>,
     pub config: Option<PolicyTier>,

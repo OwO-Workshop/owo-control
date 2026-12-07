@@ -290,6 +290,13 @@ pub fn collect_service_sockets(
         ),
     );
     map.insert(
+        "macros".into(),
+        (
+            runtime_dir.join("macros").join("control.sock"),
+            "canonical".into(),
+        ),
+    );
+    map.insert(
         "print".into(),
         (
             runtime_dir.join("print").join("control.sock"),

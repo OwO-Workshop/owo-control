@@ -1887,3 +1887,243 @@ enabled = false
         .map_err(|_| "mock maker server thread panicked")??;
     Ok(())
 }
+
+struct MockMacrosService;
+
+impl ServiceHandler for MockMacrosService {
+    fn ping(&self, _peer: &PeerCredentials) -> Result<PingResult, IpcError> {
+        Ok(PingResult {
+            ok: true,
+            service: "macros".into(),
+            version: "0.1.0".into(),
+            pid: std::process::id(),
+        })
+    }
+
+    fn health(&self, _peer: &PeerCredentials) -> Result<HealthResult, IpcError> {
+        Ok(HealthResult {
+            status: HealthStatus::Ok,
+            service: "macros".into(),
+            version: "0.1.0".into(),
+            uptime_secs: 5,
+            details: json!({ "keypad_profile": "owo-pad" }),
+        })
+    }
+
+    fn describe(&self, _peer: &PeerCredentials) -> Result<ServiceDescribeResult, IpcError> {
+        Ok(ServiceDescribeResult {
+            service: "macros".into(),
+            version: "0.1.0".into(),
+            protocol_version: SERVICE_RPC_VERSION,
+            tools: vec![
+                ServiceToolDef {
+                    name: "list_actions".into(),
+                    description: "List configured macro actions (read-only)".into(),
+                    input_schema: json!({"type": "object"}),
+                    read_only: true,
+                    destructive: false,
+                },
+                ServiceToolDef {
+                    name: "trigger_action".into(),
+                    description: "Execute a configured macro action".into(),
+                    input_schema: json!({"type": "object"}),
+                    read_only: false,
+                    destructive: false,
+                },
+                ServiceToolDef {
+                    name: "reset_all_macros".into(),
+                    description: "Destructive reset of all macros".into(),
+                    input_schema: json!({"type": "object"}),
+                    read_only: false,
+                    destructive: true,
+                },
+            ],
+        })
+    }
+
+    fn call_tool(
+        &self,
+        _peer: &PeerCredentials,
+        params: ToolCallParams,
+    ) -> Result<ToolCallResult, IpcError> {
+        Ok(ToolCallResult {
+            content: vec![ToolContent::text(format!("macros:{}", params.name))],
+            is_error: false,
+        })
+    }
+}
+
+#[test]
+fn macros_service_policy_discovery_approvals_and_mcp_routing() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("mac")?;
+
+    // 1. Canonical socket entry exists at <runtime_dir>/macros/control.sock.
+    let canonical_sockets = collect_service_sockets(&env.config_dir, &env.runtime_dir, &[]);
+    let (canonical_path, canonical_source) = canonical_sockets
+        .get("macros")
+        .ok_or("missing canonical macros socket entry")?;
+    assert_eq!(
+        canonical_path,
+        &env.runtime_dir.join("macros").join("control.sock")
+    );
+    assert_eq!(canonical_source, "canonical");
+
+    // 2. Bind a live mock owo-macros socket at the canonical path.
+    let macros_dir = env.runtime_dir.join("macros");
+    ensure_secure_dir(&macros_dir)?;
+    let macros_sock = macros_dir.join("control.sock");
+    let macros_listener = UnixIpcListener::bind(&macros_sock)?;
+    let macros_handle = thread::spawn(move || -> Result<(), String> {
+        // Expect 10 connections:
+        // 1) ro tools/list, 2) list_services resolve, 3) install owo-macros resolve,
+        // 4) install owo-print resolve, 5) update_mcp_policy resolve,
+        // 6) pu tools/list, 7) pu tools/call resolve, 8) pu tools/call exec,
+        // 9) run_doctor probe, 10) build_status_report probe.
+        for _ in 0..10 {
+            let (stream, peer) = macros_listener
+                .accept_verified()
+                .map_err(|e| format!("mock macros accept failed: {e}"))?;
+            serve_rpc_connection(stream, &peer, &MockMacrosService)
+                .map_err(|e| format!("mock macros serve failed: {e}"))?;
+        }
+        Ok(())
+    });
+
+    // 3. Policy with control=prompt-user and macros=read-only.
+    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let ro_policy = r#"
+schema_version = 1
+default_action = "off"
+
+[services.control]
+mode = "prompt-user"
+
+[services.macros]
+mode = "read-only"
+
+[audit]
+enabled = false
+"#;
+    write_atomic_secure(&policy_path, ro_policy.as_bytes())?;
+
+    let gw = McpGateway::new(McpOptions {
+        config_dir: env.config_dir.clone(),
+        runtime_dir: env.runtime_dir.clone(),
+        services_filter: Vec::new(),
+        profile: None,
+        watch_kqueue: false,
+    });
+
+    let ro_res = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "owo_control_list_services", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "owo_control_install_component", "arguments": {"component": "owo-macros"}}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "owo_control_install_component", "arguments": {"component": "owo-print"}}}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "owo_control_update_mcp_policy", "arguments": {"service": "macros", "mode": "prompt-user"}}}),
+        ],
+    )?;
+    let ro_names: Vec<&str> = ro_res[0]["result"]["tools"]
+        .as_array()
+        .ok_or("expected tools array")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(ro_names.contains(&"owo_macros_list_actions"));
+    assert!(!ro_names.contains(&"owo_macros_trigger_action"));
+    assert!(!ro_names.contains(&"owo_macros_reset_all_macros"));
+
+    // owo_control_list_services includes macros with tier read-only.
+    let list_txt = ro_res[1]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing list_services text")?;
+    let list_json: Value = serde_json::from_str(list_txt)?;
+    let macros_entry = list_json["services"]
+        .as_array()
+        .ok_or("expected services array")?
+        .iter()
+        .find(|s| s["service"] == json!("macros"))
+        .ok_or("list_services missing macros entry")?;
+    assert_eq!(macros_entry["tier"], json!("read-only"));
+
+    // owo_control_install_component stages Micro-Approval Cards for owo-macros and owo-print.
+    for (idx, comp) in [(2usize, "owo-macros"), (3usize, "owo-print")] {
+        assert_eq!(
+            ro_res[idx]["result"]["isError"],
+            json!(false),
+            "expected install_component {comp} to stage without error"
+        );
+        let install_txt = ro_res[idx]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing install_component text")?;
+        let install_json: Value = serde_json::from_str(install_txt)?;
+        assert_eq!(install_json["status"], json!("prompt_user_required"));
+    }
+
+    // owo_control_update_mcp_policy stages a Micro-Approval Card for service=macros.
+    let stage_txt = ro_res[4]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing update_mcp_policy text")?;
+    let stage_json: Value = serde_json::from_str(stage_txt)?;
+    assert_eq!(stage_json["status"], json!("prompt_user_required"));
+    let approval_id = stage_json["approval_id"]
+        .as_str()
+        .ok_or("missing macros approval_id")?;
+
+    // Human approves -> mcp-policy.toml updated to services.macros.mode = "prompt-user".
+    let approvals = owo_cli::ui_approvals::ApprovalStore::new(env.runtime_dir.join("approvals"));
+    let resolved = approvals.resolve(
+        approval_id,
+        owo_cli::ui_approvals::ApprovalDecision::Approve,
+        &env.config_dir,
+    )?;
+    assert_eq!(
+        resolved.status,
+        owo_cli::ui_approvals::ApprovalStatus::Approved
+    );
+
+    // 4. Under prompt-user, non-destructive macros tools are exposed while destructive stays denied.
+    let pu_res = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "owo_macros_trigger_action", "arguments": {}}}),
+        ],
+    )?;
+    let pu_names: Vec<&str> = pu_res[0]["result"]["tools"]
+        .as_array()
+        .ok_or("expected tools array")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(pu_names.contains(&"owo_macros_list_actions"));
+    assert!(pu_names.contains(&"owo_macros_trigger_action"));
+    assert!(!pu_names.contains(&"owo_macros_reset_all_macros"));
+    assert_eq!(pu_res[1]["result"]["isError"], json!(false));
+    assert_eq!(
+        pu_res[1]["result"]["content"][0]["text"],
+        json!("macros:trigger_action")
+    );
+
+    // 5. Doctor and status reports also include macros tier.
+    let doctor = run_doctor(&env.config_dir, &env.runtime_dir);
+    assert!(
+        doctor
+            .service_tiers
+            .iter()
+            .any(|(svc, tier)| svc == "macros" && tier == "prompt-user")
+    );
+    let status = build_status_report(&env.config_dir, &env.runtime_dir, &[])?;
+    assert!(
+        status
+            .mcp_tiers
+            .iter()
+            .any(|(svc, tier)| svc == "macros" && tier == "prompt-user")
+    );
+
+    macros_handle
+        .join()
+        .map_err(|_| "mock macros server thread panicked")??;
+    Ok(())
+}
