@@ -841,7 +841,7 @@ impl Default for MacrosSettings {
 
 /// Macro action entry in `macros.toml` (`type`, `run`, or `script`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum MacroAction {
     Type {
         #[serde(default, skip_serializing_if = "Option::is_none")]
