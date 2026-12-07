@@ -1080,15 +1080,15 @@ pub fn is_hard_denied(
         }
         "maker" => {
             destructive
-                || action == "upload"
-                || action.contains("cloud_upload")
-                || action.contains("remote_upload")
-                || action.contains("fab_upload")
-                || action.starts_with("upload_")
-                || action.ends_with("_upload")
+                || action.contains("upload")
+                || action.starts_with("cloud_")
                 || action.contains("cloud_cad")
                 || action.contains("cloud_ecad")
                 || action.contains("cloud_export")
+                || action.contains("cloud_render")
+                || action.contains("cloud_dfm")
+                || action.contains("cloud_quote")
+                || action.contains("remote_fab")
         }
         "config" | "harness" => !read_only || destructive,
         _ => destructive,

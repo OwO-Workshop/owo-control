@@ -1644,16 +1644,32 @@ fn maker_is_hard_denied_enforces_adr0014_cloud_upload_guard() {
         "upload_gerber",
         "upload_bom",
         "upload_step",
+        "gerber_upload_v2",
+        "pcbway_upload_bom",
         "pcbway_upload",
         "cloud_cad_sync",
         "cloud_ecad_push",
         "cloud_export",
+        "cloud_render",
+        "cloud_dfm",
+        "cloud_quote",
+        "remote_fab_submit",
     ] {
         assert!(
             is_hard_denied("maker", denied, true, false, PolicyTier::Allow, false),
             "expected maker action '{denied}' to be hard-denied even under Allow"
         );
     }
+
+    // Legitimate local actions containing "cloud" (e.g. point cloud) are not false-positived.
+    assert!(!is_hard_denied(
+        "maker",
+        "export_point_cloud",
+        true,
+        false,
+        PolicyTier::Allow,
+        false
+    ));
 
     // Destructive actions remain hard-denied.
     assert!(is_hard_denied(
