@@ -1,6 +1,11 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+
+use crate::error::ConfigError;
+use crate::paths::validate_no_traversal;
+use crate::secrets::detect_secret_in_str;
 
 /// Fail-closed MCP capability tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -220,6 +225,7 @@ pub struct ProfileOverlay {
 
 /// Optional per-product overlay (`~/.config/owo/mux.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MuxConfig {
     pub schema_version: u32,
     #[serde(default)]
@@ -236,6 +242,394 @@ pub struct MuxConfig {
     pub bridges: serde_json::Value,
     #[serde(default)]
     pub terminal_bridge: serde_json::Value,
+    #[serde(default)]
+    pub mux: MuxApps,
+}
+
+impl MuxConfig {
+    /// Returns the configured `[mux.apps.*]` declarative external app presets.
+    #[must_use]
+    pub fn apps(&self) -> &BTreeMap<String, MuxAppPreset> {
+        &self.mux.apps
+    }
+}
+
+/// Typed `[mux]` namespace inside `mux.toml` holding `[mux.apps.<id>]` external app launchers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct MuxApps {
+    #[serde(default)]
+    pub apps: BTreeMap<String, MuxAppPreset>,
+}
+
+/// Declarative `[mux.apps.<id>]` external desktop app launcher preset matching `mux.schema.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MuxAppPreset {
+    pub title: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default = "default_true")]
+    pub dock: bool,
+}
+
+/// Validates a `[mux.apps.<id>]` preset slug (`^[a-z0-9][a-z0-9_-]{0,47}$`).
+pub fn validate_mux_app_id(id: &str) -> Result<(), ConfigError> {
+    let bytes = id.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= 48
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-');
+    if !valid {
+        return Err(ConfigError::SchemaViolation {
+            file: "mux.toml".into(),
+            json_path: format!("$.mux.apps.{id}"),
+            message: "preset id must match ^[a-z0-9][a-z0-9_-]{0,47}$".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates a `[mux.apps.<id>]` preset against schema bounds, argv-only command rules,
+/// path traversal refusal, shell invocation denial, and secret scanning.
+pub fn validate_mux_app_preset(id: &str, preset: &MuxAppPreset) -> Result<(), ConfigError> {
+    validate_mux_app_id(id)?;
+    let base_path = format!("$.mux.apps.{id}");
+
+    validate_non_empty_display_str(&preset.title, 128, &format!("{base_path}.title"), "title")?;
+    validate_mux_app_command(&preset.command, &format!("{base_path}.command"))?;
+
+    if preset.args.len() > 64 {
+        return Err(ConfigError::SchemaViolation {
+            file: "mux.toml".into(),
+            json_path: format!("{base_path}.args"),
+            message: format!(
+                "args has {} items, exceeding maxItems 64",
+                preset.args.len()
+            ),
+        });
+    }
+    for (idx, arg) in preset.args.iter().enumerate() {
+        let arg_path = format!("{base_path}.args[{idx}]");
+        if arg.chars().count() > 4096 {
+            return Err(ConfigError::SchemaViolation {
+                file: "mux.toml".into(),
+                json_path: arg_path,
+                message: "argument exceeds maxLength 4096".into(),
+            });
+        }
+        if arg.contains('\0') {
+            return Err(ConfigError::SchemaViolation {
+                file: "mux.toml".into(),
+                json_path: arg_path,
+                message: "argument contains a NUL byte".into(),
+            });
+        }
+        check_no_secret(arg, &arg_path)?;
+    }
+
+    reject_shell_command_invocation(
+        &preset.command,
+        &preset.args,
+        &format!("{base_path}.command"),
+    )?;
+
+    if let Some(ref bundle_id) = preset.bundle_id {
+        validate_bundle_id(bundle_id, &format!("{base_path}.bundle_id"))?;
+    }
+    if let Some(ref app_name) = preset.app_name {
+        validate_app_name(app_name, &format!("{base_path}.app_name"))?;
+    }
+    if let Some(ref folder) = preset.folder {
+        validate_non_empty_display_str(folder, 64, &format!("{base_path}.folder"), "folder")?;
+    }
+
+    Ok(())
+}
+
+fn has_control_byte(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn check_no_secret(val: &str, location: &str) -> Result<(), ConfigError> {
+    if let Some(pattern) = detect_secret_in_str(val) {
+        return Err(ConfigError::SecretDetected {
+            file: "mux.toml".into(),
+            pattern: pattern.into(),
+            location: location.into(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_non_empty_display_str(
+    val: &str,
+    max_chars: usize,
+    json_path: &str,
+    field: &str,
+) -> Result<(), ConfigError> {
+    let count = val.chars().count();
+    if count == 0 || count > max_chars || has_control_byte(val) || val.trim().is_empty() {
+        return Err(ConfigError::SchemaViolation {
+            file: "mux.toml".into(),
+            json_path: json_path.into(),
+            message: format!(
+                "{field} must be 1..={max_chars} non-control characters with non-whitespace content"
+            ),
+        });
+    }
+    check_no_secret(val, json_path)
+}
+
+fn is_disallowed_cmd_char(c: char) -> bool {
+    matches!(
+        c,
+        '~' | ';'
+            | '|'
+            | '&'
+            | '$'
+            | '`'
+            | '>'
+            | '<'
+            | '('
+            | ')'
+            | '{'
+            | '}'
+            | '\\'
+            | '"'
+            | '\''
+            | '*'
+            | '?'
+            | '!'
+    )
+}
+
+fn is_disallowed_target_char(c: char) -> bool {
+    matches!(
+        c,
+        ';' | '|'
+            | '&'
+            | '$'
+            | '`'
+            | '('
+            | ')'
+            | '<'
+            | '>'
+            | '\\'
+            | '{'
+            | '}'
+            | '"'
+            | '\''
+            | '*'
+            | '?'
+            | '~'
+            | '!'
+            | '/'
+    )
+}
+
+fn validate_mux_app_command(cmd: &str, json_path: &str) -> Result<(), ConfigError> {
+    let count = cmd.chars().count();
+    if !(2..=1024).contains(&count) {
+        return Err(ConfigError::SchemaViolation {
+            file: "mux.toml".into(),
+            json_path: json_path.into(),
+            message: "command length must be between 2 and 1024 characters".into(),
+        });
+    }
+    if has_control_byte(cmd) {
+        return Err(ConfigError::SchemaViolation {
+            file: "mux.toml".into(),
+            json_path: json_path.into(),
+            message: "command contains NUL or control characters".into(),
+        });
+    }
+    let rest = if let Some(r) = cmd.strip_prefix("~/") {
+        r
+    } else if let Some(r) = cmd.strip_prefix('/') {
+        r
+    } else {
+        return Err(ConfigError::SchemaViolation {
+            file: "mux.toml".into(),
+            json_path: json_path.into(),
+            message: "command must be an absolute (/...) or home-relative (~/...) path".into(),
+        });
+    };
+    if rest.is_empty() {
+        return Err(ConfigError::SchemaViolation {
+            file: "mux.toml".into(),
+            json_path: json_path.into(),
+            message: "command path must name an executable or .app bundle".into(),
+        });
+    }
+    let is_app_bundle = rest.len() > 4
+        && rest
+            .get(rest.len() - 4..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".app"));
+    if rest
+        .chars()
+        .any(|c| is_disallowed_cmd_char(c) || (!is_app_bundle && c == ' '))
+    {
+        return Err(ConfigError::SchemaViolation {
+            file: "mux.toml".into(),
+            json_path: json_path.into(),
+            message:
+                "command contains disallowed shell metacharacters or spaces outside .app bundle"
+                    .into(),
+        });
+    }
+    if cmd.contains("//")
+        || cmd.contains(" -")
+        || cmd.contains("/ ")
+        || cmd.contains(" /")
+        || cmd.ends_with(' ')
+        || cmd
+            .rsplit('/')
+            .next()
+            .is_some_and(|seg| seg.eq_ignore_ascii_case(".app"))
+    {
+        return Err(ConfigError::SchemaViolation {
+            file: "mux.toml".into(),
+            json_path: json_path.into(),
+            message: "command contains disallowed path syntax".into(),
+        });
+    }
+    validate_no_traversal(Path::new(cmd))?;
+    check_no_secret(cmd, json_path)
+}
+
+fn is_shell_binary(name: &str) -> bool {
+    matches!(
+        name,
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "csh" | "tcsh" | "fish" | "ash"
+    )
+}
+
+fn is_shell_exec_flag(arg: &str) -> bool {
+    if arg == "--command" || arg.starts_with("--command=") {
+        return true;
+    }
+    arg.starts_with('-')
+        && !arg.starts_with("--")
+        && arg.len() >= 2
+        && arg[1..].bytes().all(|b| b.is_ascii_alphabetic())
+        && arg[1..].contains('c')
+}
+
+fn reject_shell_command_invocation(
+    cmd: &str,
+    args: &[String],
+    json_path: &str,
+) -> Result<(), ConfigError> {
+    let base = cmd.rsplit('/').next().unwrap_or(cmd).to_ascii_lowercase();
+
+    if is_shell_binary(&base) && args.iter().any(|a| is_shell_exec_flag(a)) {
+        return Err(ConfigError::SchemaViolation {
+            file: "mux.toml".into(),
+            json_path: json_path.into(),
+            message: format!(
+                "shell invocation ({base} -c/--command) is disallowed in [mux.apps.*]; specify executable + argv directly"
+            ),
+        });
+    }
+
+    // Fail closed on env: any -S/--split-string, or any shell followed later by -c/--command,
+    // anywhere in argv (covers value-taking flags like -P/-u, flag clusters, and nested env).
+    if base == "env" {
+        let split_string = args.iter().any(|a| {
+            a == "--split-string"
+                || a.starts_with("--split-string=")
+                || (a.starts_with('-')
+                    && !a.starts_with("--")
+                    && a[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                    && a[1..].contains('S'))
+        });
+        if split_string {
+            return Err(ConfigError::SchemaViolation {
+                file: "mux.toml".into(),
+                json_path: json_path.into(),
+                message: "env -S/--split-string is disallowed in [mux.apps.*]".into(),
+            });
+        }
+        let wrapped_shell = args.iter().enumerate().find_map(|(idx, a)| {
+            let target_base = a.rsplit('/').next().unwrap_or(a).to_ascii_lowercase();
+            (is_shell_binary(&target_base) && args[idx + 1..].iter().any(|r| is_shell_exec_flag(r)))
+                .then_some(target_base)
+        });
+        if let Some(target_base) = wrapped_shell {
+            return Err(ConfigError::SchemaViolation {
+                file: "mux.toml".into(),
+                json_path: json_path.into(),
+                message: format!(
+                    "env-wrapped shell invocation ({target_base} -c/--command) is disallowed in [mux.apps.*]"
+                ),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_bundle_id(val: &str, json_path: &str) -> Result<(), ConfigError> {
+    let count = val.chars().count();
+    let Some(first) = val.chars().next() else {
+        return Err(ConfigError::SchemaViolation {
+            file: "mux.toml".into(),
+            json_path: json_path.into(),
+            message: "bundle_id must not be empty".into(),
+        });
+    };
+    if count > 256
+        || first == '-'
+        || has_control_byte(val)
+        || val
+            .chars()
+            .any(|c| c == ' ' || is_disallowed_target_char(c))
+    {
+        return Err(ConfigError::SchemaViolation {
+            file: "mux.toml".into(),
+            json_path: json_path.into(),
+            message: "bundle_id must be 1..=256 safe non-whitespace characters without leading '-'"
+                .into(),
+        });
+    }
+    check_no_secret(val, json_path)
+}
+
+fn validate_app_name(val: &str, json_path: &str) -> Result<(), ConfigError> {
+    let count = val.chars().count();
+    let Some(first) = val.chars().next() else {
+        return Err(ConfigError::SchemaViolation {
+            file: "mux.toml".into(),
+            json_path: json_path.into(),
+            message: "app_name must not be empty".into(),
+        });
+    };
+    let last = val.chars().last().unwrap_or(first);
+    if count > 256
+        || first == '-'
+        || first == ' '
+        || last == ' '
+        || has_control_byte(val)
+        || val.chars().any(is_disallowed_target_char)
+    {
+        return Err(ConfigError::SchemaViolation {
+            file: "mux.toml".into(),
+            json_path: json_path.into(),
+            message: "app_name must be 1..=256 safe characters without leading '-' or edge spaces"
+                .into(),
+        });
+    }
+    check_no_secret(val, json_path)
 }
 
 /// Optional per-product overlay (`~/.config/owo/speak.toml`).

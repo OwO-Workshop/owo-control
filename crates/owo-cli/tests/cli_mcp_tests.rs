@@ -1139,3 +1139,265 @@ enabled = false
 
     Ok(())
 }
+
+#[test]
+fn mcp_mux_apps_read_only_list_and_micro_approval_gated_mutations() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("mxa")?;
+    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let mux_path = ConfigFile::Mux.path_in(&env.config_dir);
+
+    // Pre-seed one valid preset in mux.toml.
+    let initial_mux = r#"
+schema_version = 1
+
+[mux.apps.viewer]
+title = "Log Viewer"
+command = "/usr/local/bin/log-viewer"
+args = ["--tail"]
+dock = false
+"#;
+    write_atomic_secure(&mux_path, initial_mux.as_bytes())?;
+
+    // 1. Under control = read-only: list_mux_apps succeeds; set/remove are NOT exposed.
+    let ro_policy = r#"
+schema_version = 1
+default_action = "off"
+
+[services.control]
+mode = "read-only"
+
+[audit]
+enabled = false
+"#;
+    write_atomic_secure(&policy_path, ro_policy.as_bytes())?;
+
+    let gw = McpGateway::new(McpOptions {
+        config_dir: env.config_dir.clone(),
+        runtime_dir: env.runtime_dir.clone(),
+        services_filter: Vec::new(),
+        profile: None,
+        watch_kqueue: false,
+    });
+
+    let ro_res = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "owo_control_list_mux_apps", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "owo_control_set_mux_app", "arguments": {"id": "a", "title": "A", "command": "/usr/local/bin/a"}}}),
+        ],
+    )?;
+
+    let ro_tools = ro_res[0]["result"]["tools"]
+        .as_array()
+        .ok_or("expected tools array")?;
+    let ro_names: Vec<&str> = ro_tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(ro_names.contains(&"owo_control_list_mux_apps"));
+    assert!(!ro_names.contains(&"owo_control_set_mux_app"));
+    assert!(!ro_names.contains(&"owo_control_remove_mux_app"));
+
+    assert_eq!(ro_res[1]["result"]["isError"], json!(false));
+    let list_json: Value = serde_json::from_str(
+        ro_res[1]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing list_mux_apps text")?,
+    )?;
+    assert_eq!(list_json["apps"]["viewer"]["title"], json!("Log Viewer"));
+    assert_eq!(ro_res[2]["error"]["code"], json!(-32003));
+
+    // 2. EVEN under control = allow: set_mux_app and remove_mux_app ALWAYS stage Micro-Approval Cards!
+    let allow_policy = r#"
+schema_version = 1
+default_action = "off"
+
+[services.control]
+mode = "allow"
+require_approval_for_writes = true
+
+[audit]
+enabled = false
+"#;
+    write_atomic_secure(&policy_path, allow_policy.as_bytes())?;
+
+    let stage_res = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {
+                "name": "owo_control_set_mux_app",
+                "arguments": {
+                    "id": "editor",
+                    "title": "Code Editor",
+                    "command": "/Applications/Example Editor.app",
+                    "args": ["--new-window"],
+                    "bundle_id": "com.example.editor",
+                    "folder": "Tools",
+                    "dock": true
+                }
+            }}),
+            json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {
+                "name": "owo_control_set_mux_app",
+                "arguments": {
+                    "id": "shell-bad",
+                    "title": "Bad Shell",
+                    "command": "/bin/zsh",
+                    "args": ["-c", "id"]
+                }
+            }}),
+            json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {
+                "name": "owo_control_remove_mux_app",
+                "arguments": { "id": "viewer" }
+            }}),
+        ],
+    )?;
+
+    // Valid set_mux_app stages a danger=true Micro-Approval Card and does NOT mutate mux.toml yet.
+    assert_eq!(stage_res[0]["result"]["isError"], json!(false));
+    let set_stage: Value = serde_json::from_str(
+        stage_res[0]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing set_mux_app text")?,
+    )?;
+    assert_eq!(set_stage["status"], json!("prompt_user_required"));
+    assert_eq!(set_stage["card"]["danger"], json!(true));
+    let set_id = set_stage["approval_id"]
+        .as_str()
+        .ok_or("missing set approval_id")?
+        .to_string();
+    assert!(set_id.starts_with("apr_"));
+    assert!(!fs::read_to_string(&mux_path)?.contains("[mux.apps.editor]"));
+
+    // Shell -c attempt is rejected at stage() with isError = true.
+    assert_eq!(stage_res[1]["result"]["isError"], json!(true));
+
+    // remove_mux_app stages a danger=true card and leaves viewer intact until approved.
+    assert_eq!(stage_res[2]["result"]["isError"], json!(false));
+    let rm_stage: Value = serde_json::from_str(
+        stage_res[2]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing remove_mux_app text")?,
+    )?;
+    assert_eq!(rm_stage["status"], json!("prompt_user_required"));
+    assert_eq!(rm_stage["card"]["danger"], json!(true));
+    let rm_id = rm_stage["approval_id"]
+        .as_str()
+        .ok_or("missing remove approval_id")?
+        .to_string();
+    assert!(fs::read_to_string(&mux_path)?.contains("[mux.apps.viewer]"));
+
+    // Agents cannot self-approve via owo_control_confirm_approval.
+    let self_check = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {
+                "name": "owo_control_confirm_approval",
+                "arguments": { "id": set_id }
+            }}),
+        ],
+    )?;
+    let self_json: Value = serde_json::from_str(
+        self_check[0]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing confirm_approval text")?,
+    )?;
+    assert_eq!(self_json["status"], json!("pending"));
+    assert_eq!(self_json["can_agent_self_approve"], json!(false));
+
+    // Human Deny leaves mux.toml untouched.
+    let store = owo_cli::ui_approvals::ApprovalStore::new(env.runtime_dir.join("approvals"));
+    let denied = store.resolve(
+        &rm_id,
+        owo_cli::ui_approvals::ApprovalDecision::Deny,
+        &env.config_dir,
+    )?;
+    assert_eq!(denied.status, owo_cli::ui_approvals::ApprovalStatus::Denied);
+    assert!(fs::read_to_string(&mux_path)?.contains("[mux.apps.viewer]"));
+
+    // Human Approve applies set_mux_app atomically at 0600.
+    let approved = store.resolve(
+        &set_id,
+        owo_cli::ui_approvals::ApprovalDecision::Approve,
+        &env.config_dir,
+    )?;
+    assert_eq!(
+        approved.status,
+        owo_cli::ui_approvals::ApprovalStatus::Approved
+    );
+    let mux_after = fs::read_to_string(&mux_path)?;
+    assert!(mux_after.contains("[mux.apps.editor]"));
+    assert!(mux_after.contains("[mux.apps.viewer]"));
+    assert_eq!(
+        fs::symlink_metadata(&mux_path)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Stage and human-approve remove_mux_app to confirm atomic removal too.
+    let rm2_res = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {
+                "name": "owo_control_remove_mux_app",
+                "arguments": { "id": "viewer" }
+            }}),
+        ],
+    )?;
+    let rm2_json: Value = serde_json::from_str(
+        rm2_res[0]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing rm2 text")?,
+    )?;
+    let rm2_id = rm2_json["approval_id"]
+        .as_str()
+        .ok_or("missing rm2 approval_id")?;
+    store.resolve(
+        rm2_id,
+        owo_cli::ui_approvals::ApprovalDecision::Approve,
+        &env.config_dir,
+    )?;
+    let mux_final = fs::read_to_string(&mux_path)?;
+    assert!(mux_final.contains("[mux.apps.editor]"));
+    assert!(!mux_final.contains("[mux.apps.viewer]"));
+
+    // Tampered approval card payload is rejected on resolve(Approve) before touching disk.
+    let tamper_card = store.stage(owo_cli::ui_approvals::ApprovalKind::SetMuxApp {
+        id: "safe".into(),
+        preset: owo_config::MuxAppPreset {
+            title: "Safe".into(),
+            command: "/usr/local/bin/safe".into(),
+            args: Vec::new(),
+            bundle_id: None,
+            app_name: None,
+            folder: None,
+            dock: true,
+        },
+    })?;
+    let mut tampered = tamper_card.clone();
+    tampered.action = owo_cli::ui_approvals::ApprovalKind::SetMuxApp {
+        id: "safe".into(),
+        preset: owo_config::MuxAppPreset {
+            title: "Tampered".into(),
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), "id".into()],
+            bundle_id: None,
+            app_name: None,
+            folder: None,
+            dock: true,
+        },
+    };
+    let card_path = env
+        .runtime_dir
+        .join("approvals")
+        .join(format!("{}.json", tamper_card.id));
+    write_atomic_secure(&card_path, &serde_json::to_vec(&tampered)?)?;
+    assert!(
+        store
+            .resolve(
+                &tamper_card.id,
+                owo_cli::ui_approvals::ApprovalDecision::Approve,
+                &env.config_dir
+            )
+            .is_err()
+    );
+    assert!(!fs::read_to_string(&mux_path)?.contains("[mux.apps.safe]"));
+
+    Ok(())
+}

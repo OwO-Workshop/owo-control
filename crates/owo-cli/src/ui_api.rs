@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use owo_config::{
     ConfigError, ConfigFile, HELPER_ACTIONS_FILENAME, HELPER_HOTKEYS_FILENAME,
-    HelperActionsWriteOutcome, LkgConfigStore, expand_config_path,
+    HelperActionsWriteOutcome, LkgConfigStore, MuxAppPreset, expand_config_path,
     parse_and_validate_helper_actions, parse_and_validate_helper_hotkeys, read_secure_string,
-    set_config_key, try_write_helper_actions_if_ungated, write_helper_hotkeys,
+    remove_mux_app, set_config_key, try_write_helper_actions_if_ungated, upsert_mux_app,
+    write_helper_hotkeys,
 };
 use owo_ipc::{IpcError, RpcClient};
 use serde::Deserialize;
@@ -84,6 +85,34 @@ fn default_owo_file() -> String {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MuxAppSetBody {
+    id: String,
+    title: String,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    bundle_id: Option<String>,
+    #[serde(default)]
+    app_name: Option<String>,
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default = "default_dock_true")]
+    dock: bool,
+}
+
+const fn default_dock_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MuxAppRemoveBody {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct ThemeSetBody {
     preset: String,
 }
@@ -154,6 +183,9 @@ impl UiAppState {
                 }
             }
             ApiEndpoint::ConfigSet => self.handle_config_set(body_bytes),
+            ApiEndpoint::MuxAppsList => self.handle_mux_apps_list(),
+            ApiEndpoint::MuxAppsSet => self.handle_mux_apps_set(body_bytes),
+            ApiEndpoint::MuxAppsRemove => self.handle_mux_apps_remove(body_bytes),
             ApiEndpoint::ThemeGet => self.handle_theme_get(),
             ApiEndpoint::ThemeSet => self.handle_theme_set(body_bytes),
             ApiEndpoint::McpDoctor => {
@@ -298,6 +330,45 @@ impl UiAppState {
         }
     }
 
+    fn handle_mux_apps_list(&self) -> ApiReply {
+        let lkg = LkgConfigStore::new(&self.config_dir, None);
+        match lkg.current() {
+            Ok(eff) => {
+                let apps = eff
+                    .mux
+                    .as_ref()
+                    .map(|m| m.apps().clone())
+                    .unwrap_or_default();
+                ApiReply::ok(json!({ "apps": apps }))
+            }
+            Err(err) => ApiReply::err(500, err.to_string()),
+        }
+    }
+
+    fn handle_mux_apps_set(&self, body_bytes: &[u8]) -> ApiReply {
+        let req: MuxAppSetBody = match serde_json::from_slice(body_bytes) {
+            Ok(v) => v,
+            Err(err) => return ApiReply::err(400, format!("invalid JSON body: {err}")),
+        };
+        let preset = MuxAppPreset {
+            title: req.title,
+            command: req.command,
+            args: req.args,
+            bundle_id: req.bundle_id,
+            app_name: req.app_name,
+            folder: req.folder,
+            dock: req.dock,
+        };
+        match upsert_mux_app(&self.config_dir, &req.id, &preset) {
+            Ok(_) => ApiReply::ok(json!({
+                "ok": true,
+                "id": req.id,
+                "preset": preset,
+            })),
+            Err(err) => ApiReply::err(400, err.to_string()),
+        }
+    }
+
     fn handle_helper_actions_set(&self, key: &str, value: &Value) -> ApiReply {
         if !key.is_empty() && key != "actions" {
             return ApiReply::err(
@@ -341,6 +412,21 @@ impl UiAppState {
                 })),
                 Err(err) => ApiReply::err(400, err),
             },
+            Err(err) => ApiReply::err(400, err.to_string()),
+        }
+    }
+
+    fn handle_mux_apps_remove(&self, body_bytes: &[u8]) -> ApiReply {
+        let req: MuxAppRemoveBody = match serde_json::from_slice(body_bytes) {
+            Ok(v) => v,
+            Err(err) => return ApiReply::err(400, format!("invalid JSON body: {err}")),
+        };
+        match remove_mux_app(&self.config_dir, &req.id) {
+            Ok(_) => ApiReply::ok(json!({
+                "ok": true,
+                "id": req.id,
+                "removed": true,
+            })),
             Err(err) => ApiReply::err(400, err.to_string()),
         }
     }

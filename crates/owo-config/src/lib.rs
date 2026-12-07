@@ -14,7 +14,10 @@ pub mod schema;
 pub mod secrets;
 pub mod watcher;
 
-pub use edit::{get_effective_key, get_file_key, parse_cli_value, set_config_key};
+pub use edit::{
+    get_effective_key, get_file_key, parse_cli_value, remove_mux_app, set_config_key,
+    upsert_mux_app,
+};
 pub use effective::{
     ConfigDiagnostic, ConfigStore, EffectiveConfig, LkgConfigStore, resolve_profile,
 };
@@ -36,8 +39,9 @@ pub use model::{
     AgentProfile, HardwareConfig, HarnessConfig, HarnessWorkspaceConfig, HotkeysConfig,
     McpAuditPolicy, McpControlServicePolicy, McpHardwareServicePolicy, McpHarnessServicePolicy,
     McpMuxServicePolicy, McpPolicyConfig, McpPrintServicePolicy, McpProfilePolicy,
-    McpReadOnlyServicePolicy, McpServicesPolicy, McpSpeakServicePolicy, MuxConfig, OwoConfig,
-    PolicyTier, ProfileOverlay, SecurityConfig, SpeakConfig, ThemeConfig,
+    McpReadOnlyServicePolicy, McpServicesPolicy, McpSpeakServicePolicy, MuxAppPreset, MuxApps,
+    MuxConfig, OwoConfig, PolicyTier, ProfileOverlay, SecurityConfig, SpeakConfig, ThemeConfig,
+    validate_mux_app_id, validate_mux_app_preset,
 };
 pub use paths::{
     ConfigFile, default_app_support_dir, default_config_dir, expand_config_path, resolve_owo_home,
