@@ -20,10 +20,13 @@ use serde_json::json;
 
 use crate::ui_api::{ApiReply, UiAppState, mux_call_is_orchestrate};
 use crate::ui_approvals::generate_csprng_hex;
-use crate::ui_assets::{embedded_asset, render_index_html};
+use crate::ui_assets::{embedded_asset, render_hardware_fallback_html, render_index_html};
 use crate::ui_guard::{
     ApiEndpoint, Denial, MAX_HEADER_BYTES, Method, Request, Route, STRICT_CSP, TransportMode,
     UiSurface, UiTarget, is_valid_header_name, route, validate_loopback_addr, validate_subpath,
+};
+use crate::ui_hardware_bundle::{
+    HardwareBundleLoad, load_hardware_bundle_from_dir, resolve_hardware_bundle,
 };
 
 const CONNECTION_TOTAL_DEADLINE: Duration = Duration::from_secs(5);
@@ -39,6 +42,7 @@ pub struct UiLoopbackServer {
     port: u16,
     token: String,
     state: UiAppState,
+    hardware_bundle: HardwareBundleLoad,
     idle_timeout: Duration,
 }
 
@@ -56,13 +60,22 @@ impl UiLoopbackServer {
             .map_err(|e| format!("failed to set non-blocking loopback listener: {e}"))?;
 
         let token = generate_csprng_hex(16);
+        let hardware_bundle = resolve_hardware_bundle(&state.config_dir, &state.runtime_dir);
         Ok(Self {
             listener,
             port: local.port(),
             token,
             state,
+            hardware_bundle,
             idle_timeout,
         })
+    }
+
+    /// Overrides the Hardware Studio bundle directory (verified fail-closed immediately).
+    #[must_use]
+    pub fn with_hardware_bundle_dir(mut self, dir: PathBuf) -> Self {
+        self.hardware_bundle = load_hardware_bundle_from_dir(&dir);
+        self
     }
 
     /// Ephemeral local port bound on `127.0.0.1`.
@@ -121,7 +134,14 @@ impl UiLoopbackServer {
                     let _ = stream.set_read_timeout(Some(CONNECTION_READ_SLICE));
                     let _ = stream.set_write_timeout(Some(CONNECTION_TOTAL_DEADLINE));
                     if matches!(
-                        handle_http_stream(&mut stream, mode, &self.state, deadline, true),
+                        handle_http_stream(
+                            &mut stream,
+                            mode,
+                            &self.state,
+                            &self.hardware_bundle,
+                            deadline,
+                            true,
+                        ),
                         Ok(true)
                     ) {
                         return Ok(());
@@ -144,6 +164,7 @@ impl UiLoopbackServer {
 pub struct UiUnixServer {
     listener: UnixIpcListener,
     state: UiAppState,
+    hardware_bundle: HardwareBundleLoad,
     idle_timeout: Duration,
 }
 
@@ -158,11 +179,20 @@ impl UiUnixServer {
         listener
             .set_nonblocking(true)
             .map_err(|e| format!("failed to set non-blocking AF_UNIX listener: {e}"))?;
+        let hardware_bundle = resolve_hardware_bundle(&state.config_dir, &state.runtime_dir);
         Ok(Self {
             listener,
             state,
+            hardware_bundle,
             idle_timeout,
         })
+    }
+
+    /// Overrides the Hardware Studio bundle directory (verified fail-closed immediately).
+    #[must_use]
+    pub fn with_hardware_bundle_dir(mut self, dir: PathBuf) -> Self {
+        self.hardware_bundle = load_hardware_bundle_from_dir(&dir);
+        self
     }
 
     /// Bound Unix socket path.
@@ -195,6 +225,7 @@ impl UiUnixServer {
                             &mut stream,
                             mode,
                             &self.state,
+                            &self.hardware_bundle,
                             deadline,
                             peer_is_parent
                         ),
@@ -560,6 +591,7 @@ fn handle_http_stream<S: Read + Write>(
     stream: &mut S,
     mode: TransportMode<'_>,
     state: &UiAppState,
+    hardware_bundle: &HardwareBundleLoad,
     deadline: Instant,
     peer_is_parent: bool,
 ) -> Result<bool, String> {
@@ -676,7 +708,16 @@ fn handle_http_stream<S: Read + Write>(
                 TransportMode::UnixSocket => state.current_theme_preset(),
                 TransportMode::Loopback { .. } => "owo_brass",
             };
-            let html = render_index_html(surface, theme);
+            let html = match surface {
+                UiSurface::Hardware => match hardware_bundle {
+                    HardwareBundleLoad::Loaded(bundle) => bundle.render_index_html(theme),
+                    HardwareBundleLoad::Missing => render_hardware_fallback_html(theme, "missing"),
+                    HardwareBundleLoad::Invalid(_) => {
+                        render_hardware_fallback_html(theme, "invalid")
+                    }
+                },
+                other => render_index_html(other, theme),
+            };
             write_http_response(
                 stream,
                 200,
@@ -686,16 +727,29 @@ fn handle_http_stream<S: Read + Write>(
             )?;
             Ok(false)
         }
-        Route::Static(rel) => match embedded_asset(&rel) {
-            Some(asset) => {
+        Route::Static(rel) => {
+            if let Some(asset) = embedded_asset(&rel) {
                 write_http_response(stream, 200, "OK", asset.content_type, asset.bytes)?;
-                Ok(false)
+                return Ok(false);
             }
-            None => {
-                write_denial(stream, Denial::NotFound)?;
-                Ok(false)
+            if let HardwareBundleLoad::Loaded(bundle) = hardware_bundle {
+                if let Some(sub) = rel.strip_prefix("hardware/") {
+                    if let Some(asset) = bundle.asset(sub) {
+                        write_http_response(stream, 200, "OK", asset.content_type, asset.bytes)?;
+                        return Ok(false);
+                    }
+                    if let Some(asset) = embedded_asset(sub) {
+                        write_http_response(stream, 200, "OK", asset.content_type, asset.bytes)?;
+                        return Ok(false);
+                    }
+                } else if let Some(asset) = bundle.asset(&rel) {
+                    write_http_response(stream, 200, "OK", asset.content_type, asset.bytes)?;
+                    return Ok(false);
+                }
             }
-        },
+            write_denial(stream, Denial::NotFound)?;
+            Ok(false)
+        }
         Route::Api {
             endpoint,
             body_length,
