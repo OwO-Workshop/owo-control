@@ -97,7 +97,7 @@ fn run_install_agent(args: &[String]) -> Result<(), String> {
         let xml = render_launch_agent_plist(&binary_path, &paths).map_err(|e| e.to_string())?;
         println!("# Target plist: {}", paths.plist_path.display());
         println!(
-            "# Command: /bin/launchctl bootstrap gui/{uid} {}",
+            "# Command: /bin/launchctl bootstrap gui/$(id -u) {}",
             paths.plist_path.display()
         );
         print!("{xml}");
@@ -129,7 +129,7 @@ fn run_uninstall_agent(args: &[String]) -> Result<(), String> {
     let paths = LaunchAgentPaths::from_env().map_err(|e| e.to_string())?;
     let uid = current_euid();
     if dry_run {
-        println!("# Command: /bin/launchctl bootout gui/{uid}/{LAUNCH_AGENT_LABEL}");
+        println!("# Command: /bin/launchctl bootout gui/$(id -u)/{LAUNCH_AGENT_LABEL}");
         println!("# Remove: {}", paths.plist_path.display());
         return Ok(());
     }

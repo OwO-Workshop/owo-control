@@ -787,17 +787,24 @@ impl VialHidTransport for MacOsVialHidTransport {
             let mut devices = vec![ptr::null::<c_void>(); count as usize];
             CFSetGetValues(owned_set.as_ptr(), devices.as_mut_ptr());
 
-            let target = devices.into_iter().find(|&dev_ptr| {
-                !dev_ptr.is_null()
-                    && read_hid_device_info(dev_ptr.cast_mut())
-                        .is_some_and(|info| self.filter.matches(&info))
-            });
-            let Some(dev_ptr) = target else {
+            let mut target: Option<std::ptr::NonNull<c_void>> = None;
+            for dev_ptr in devices {
+                let Some(non_null) = std::ptr::NonNull::new(dev_ptr.cast_mut()) else {
+                    continue;
+                };
+                if read_hid_device_info(non_null.as_ptr())
+                    .is_some_and(|info| self.filter.matches(&info))
+                {
+                    target = Some(non_null);
+                    break;
+                }
+            }
+            let Some(device_nn) = target else {
                 return Err(BrokerError::VialDisconnected(
                     "no OwO Pad matching VID/PID and 0xFF60/0x61".into(),
                 ));
             };
-            let device = dev_ptr.cast_mut();
+            let device = device_nn.as_ptr();
 
             let open_rc = IOHIDDeviceOpen(device, IO_HID_OPTIONS_TYPE_NONE);
             if open_rc != IO_RETURN_SUCCESS {
