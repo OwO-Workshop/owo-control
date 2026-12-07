@@ -310,6 +310,21 @@ impl Drop for TempFileGuard {
 /// `O_NOFOLLOW`, `fsync`, advisory `flock`, and RAII temp-file cleanup.
 pub fn write_atomic_secure(target: &Path, content: &[u8]) -> Result<FileFingerprint, ConfigError> {
     validate_no_traversal(target)?;
+    let parent = target.parent().ok_or_else(|| ConfigError::InvalidPath {
+        path: target.display().to_string(),
+        reason: "target has no parent directory".into(),
+    })?;
+    let _lock = DirFlock::acquire(parent)?;
+    write_atomic_secure_locked(target, content)
+}
+
+/// Atomically writes `content` to `target` assuming the caller already holds [`DirFlock`] on
+/// `target`'s parent directory.
+pub(crate) fn write_atomic_secure_locked(
+    target: &Path,
+    content: &[u8],
+) -> Result<FileFingerprint, ConfigError> {
+    validate_no_traversal(target)?;
     if content.len() > MAX_CONFIG_FILE_BYTES {
         return Err(ConfigError::FileTooLarge {
             path: target.to_path_buf(),
@@ -321,7 +336,6 @@ pub fn write_atomic_secure(target: &Path, content: &[u8]) -> Result<FileFingerpr
         path: target.display().to_string(),
         reason: "target has no parent directory".into(),
     })?;
-    let _lock = DirFlock::acquire(parent)?;
 
     // Refuse if target already exists as a symlink.
     match fs::symlink_metadata(target) {

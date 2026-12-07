@@ -7,6 +7,7 @@ pub mod effective;
 pub mod error;
 pub mod export;
 pub mod fs_sec;
+pub mod helper;
 pub mod model;
 pub mod paths;
 pub mod schema;
@@ -22,6 +23,14 @@ pub use export::{ExportFormat, build_env_map, format_env_exports, shell_single_q
 pub use fs_sec::{
     DirFlock, FileFingerprint, MAX_CONFIG_FILE_BYTES, current_euid, ensure_secure_dir,
     open_secure_read, read_secure_string, verify_dir_permissions, write_atomic_secure,
+};
+pub use helper::{
+    ALLOWED_HELPER_BUILTINS, HELPER_ACTIONS_FILENAME, HELPER_HOTKEYS_FILENAME, HelperActionEntry,
+    HelperActionsWriteOutcome, HelperHotkeysConfig, MAX_HELPER_ACTIONS_ENTRIES,
+    MAX_HELPER_HOTKEYS_BYTES, actions_requiring_approval, parse_and_validate_helper_actions,
+    parse_and_validate_helper_hotkeys, read_helper_actions, read_helper_hotkeys,
+    try_write_helper_actions_if_ungated, validate_helper_actions, validate_helper_hotkeys,
+    write_helper_actions, write_helper_hotkeys,
 };
 pub use model::{
     AgentProfile, HardwareConfig, HarnessConfig, HarnessWorkspaceConfig, HotkeysConfig,

@@ -987,3 +987,155 @@ enabled = false
         .map_err(|_| "mock print server thread panicked")??;
     Ok(())
 }
+
+#[test]
+fn mcp_helper_hotkeys_and_actions_enforce_approval_even_under_allow() -> Result<(), Box<dyn Error>>
+{
+    let env = ShortEnv::new("mhlp")?;
+    let policy = r#"
+schema_version = 1
+default_action = "off"
+
+[services.control]
+mode = "allow"
+require_approval_for_writes = true
+
+[services.config]
+mode = "read-only"
+
+[audit]
+enabled = false
+"#;
+    write_atomic_secure(
+        &ConfigFile::McpPolicy.path_in(&env.config_dir),
+        policy.as_bytes(),
+    )?;
+
+    let gw = McpGateway::new(McpOptions {
+        config_dir: env.config_dir.clone(),
+        runtime_dir: env.runtime_dir.clone(),
+        services_filter: Vec::new(),
+        profile: None,
+        watch_kqueue: false,
+    });
+
+    // 1. owo_control_set_helper_hotkeys applies directly under Allow.
+    let res = run_mcp_session(
+        &gw,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "owo_control_set_helper_hotkeys",
+                    "arguments": { "hop": "F15", "macros": ["F16", "F19", "F20"] }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "owo_control_set_helper_actions",
+                    "arguments": {
+                        "actions": [
+                            { "type": "yes" },
+                            { "action": "mux.focus_next_attention" }
+                        ]
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "owo_control_get_config",
+                    "arguments": {}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "owo_control_set_helper_actions",
+                    "arguments": {
+                        "actions": [
+                            { "run": "echo secret-check-cmd" },
+                            { "script": "examples/new-agent-session.sh" }
+                        ]
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "owo_config_validate",
+                    "arguments": {}
+                }
+            }),
+        ],
+    )?;
+
+    assert_eq!(res[0]["result"]["isError"], json!(false));
+    let hk_txt = res[0]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing hotkeys text")?;
+    let hk_json: Value = serde_json::from_str(hk_txt)?;
+    assert_eq!(hk_json["status"], json!("applied"));
+
+    // 2. type/action actions apply directly under Allow.
+    assert_eq!(res[1]["result"]["isError"], json!(false));
+    let safe_txt = res[1]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing safe actions text")?;
+    let safe_json: Value = serde_json::from_str(safe_txt)?;
+    assert_eq!(safe_json["status"], json!("applied"));
+
+    // 3. owo_control_get_config returns helper_hotkeys and helper_actions.
+    let cfg_txt = res[2]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing get_config text")?;
+    let cfg_json: Value = serde_json::from_str(cfg_txt)?;
+    assert_eq!(cfg_json["helper_hotkeys"]["hop"], json!("F15"));
+    assert_eq!(cfg_json["helper_actions"][0]["type"], json!("yes"));
+
+    // 4. run/script ALWAYS stages a Micro-Approval Card even under Allow!
+    assert_eq!(res[3]["result"]["isError"], json!(false));
+    let gated_txt = res[3]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing gated actions text")?;
+    let gated_json: Value = serde_json::from_str(gated_txt)?;
+    assert_eq!(gated_json["status"], json!("prompt_user_required"));
+    let diff = gated_json["card"]["diff_lines"]
+        .as_array()
+        .ok_or("missing card diff_lines")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(diff.contains("echo secret-check-cmd"));
+    assert!(diff.contains("examples/new-agent-session.sh"));
+
+    // actions.json on disk must NOT contain the unapproved command.
+    let actions_disk = fs::read_to_string(env.config_dir.join("actions.json"))?;
+    assert!(!actions_disk.contains("echo secret-check-cmd"));
+
+    // 5. owo_config_validate includes hotkeys.json and actions.json.
+    let val_txt = res[4]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing validate text")?;
+    let val_json: Value = serde_json::from_str(val_txt)?;
+    assert_eq!(val_json["ok"], json!(true));
+    let validated = val_json["validated"]
+        .as_array()
+        .ok_or("missing validated array")?;
+    assert!(validated.iter().any(|v| v == "hotkeys.json"));
+    assert!(validated.iter().any(|v| v == "actions.json"));
+
+    Ok(())
+}

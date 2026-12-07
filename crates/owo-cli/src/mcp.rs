@@ -7,9 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_config::{
-    ConfigFile, ConfigStore, ConfigWatcher, EffectiveConfig, LkgConfigStore, PolicyTier,
-    ensure_secure_dir, expand_config_path, get_effective_key, resolve_owo_home_env, set_config_key,
-    validate_no_traversal,
+    ConfigFile, ConfigStore, ConfigWatcher, EffectiveConfig, HELPER_ACTIONS_FILENAME,
+    HELPER_HOTKEYS_FILENAME, HelperActionsWriteOutcome, LkgConfigStore, PolicyTier,
+    ensure_secure_dir, expand_config_path, get_effective_key, parse_and_validate_helper_actions,
+    parse_and_validate_helper_hotkeys, read_helper_actions, read_helper_hotkeys,
+    resolve_owo_home_env, set_config_key, try_write_helper_actions_if_ungated,
+    validate_no_traversal, write_helper_hotkeys,
 };
 use owo_ipc::{RpcClient, ToolCallResult, ToolContent, read_frame_bytes, write_frame};
 use serde::{Deserialize, Serialize};
@@ -600,6 +603,66 @@ impl McpGateway {
                     is_error: false,
                 })
             }
+            "set_helper_hotkeys" => {
+                let raw = serde_json::to_string(args).map_err(|e| e.to_string())?;
+                let normalized =
+                    parse_and_validate_helper_hotkeys(&raw).map_err(|e| e.to_string())?;
+                if matches!(tier, PolicyTier::Allow) {
+                    write_helper_hotkeys(&self.opts.config_dir, &normalized)
+                        .map_err(|e| e.to_string())?;
+                    let payload = json!({
+                        "status": "applied",
+                        "file": HELPER_HOTKEYS_FILENAME,
+                        "hotkeys": normalized,
+                    });
+                    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                    Ok(ToolCallResult {
+                        content: vec![ToolContent::text(text)],
+                        is_error: false,
+                    })
+                } else {
+                    let card = approvals.stage(ApprovalKind::HelperHotkeysSet {
+                        hotkeys: normalized,
+                    })?;
+                    staged_approval_reply(&card)
+                }
+            }
+            "set_helper_actions" => {
+                let Some(actions_val) = args.get("actions") else {
+                    return Err("missing required array argument 'actions'".to_string());
+                };
+                let raw = serde_json::to_string(actions_val).map_err(|e| e.to_string())?;
+                let proposed =
+                    parse_and_validate_helper_actions(&raw).map_err(|e| e.to_string())?;
+                // NEVER silently write new/changed `run` or `script` entries via MCP, even under Allow!
+                if !matches!(tier, PolicyTier::Allow) {
+                    let card =
+                        approvals.stage(ApprovalKind::HelperActionsSet { actions: proposed })?;
+                    return staged_approval_reply(&card);
+                }
+                match try_write_helper_actions_if_ungated(&self.opts.config_dir, &proposed)
+                    .map_err(|e| e.to_string())?
+                {
+                    HelperActionsWriteOutcome::Applied(_) => {
+                        let payload = json!({
+                            "status": "applied",
+                            "file": HELPER_ACTIONS_FILENAME,
+                            "actions": proposed,
+                        });
+                        let text =
+                            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                        Ok(ToolCallResult {
+                            content: vec![ToolContent::text(text)],
+                            is_error: false,
+                        })
+                    }
+                    HelperActionsWriteOutcome::ApprovalRequired(_) => {
+                        let card = approvals
+                            .stage(ApprovalKind::HelperActionsSet { actions: proposed })?;
+                        staged_approval_reply(&card)
+                    }
+                }
+            }
             other => Err(format!("unknown control action '{other}'")),
         }
     }
@@ -646,6 +709,18 @@ impl McpGateway {
                             errors.push(json!({"file": f.filename(), "error": e.to_string()}))
                         }
                     }
+                }
+                match read_helper_hotkeys(&self.opts.config_dir) {
+                    Ok(Some(_)) => valid_files.push(HELPER_HOTKEYS_FILENAME.to_string()),
+                    Ok(None) => {}
+                    Err(e) => errors
+                        .push(json!({"file": HELPER_HOTKEYS_FILENAME, "error": e.to_string()})),
+                }
+                match read_helper_actions(&self.opts.config_dir) {
+                    Ok(Some(_)) => valid_files.push(HELPER_ACTIONS_FILENAME.to_string()),
+                    Ok(None) => {}
+                    Err(e) => errors
+                        .push(json!({"file": HELPER_ACTIONS_FILENAME, "error": e.to_string()})),
                 }
                 let payload = json!({
                     "ok": errors.is_empty(),
@@ -1127,6 +1202,57 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
             },
             backend: ToolBackend::BuiltinControl {
                 action: "update_mcp_policy",
+                tier,
+            },
+        });
+        tools.push(ResolvedTool {
+            wire_name: "owo_control_set_helper_hotkeys".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_set_helper_hotkeys".into(),
+                description: "Update OwO Helper hotkeys in ~/.config/owo/hotkeys.json (applies directly under 'allow', stages a Micro-Approval Card under 'prompt-user').".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "hop": { "type": "string", "description": "Function key F1..F20 for hop." },
+                        "macros": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "description": "Three unique function keys F1..F20 for macros."
+                        }
+                    },
+                    "required": ["hop", "macros"],
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "set_helper_hotkeys",
+                tier,
+            },
+        });
+        tools.push(ResolvedTool {
+            wire_name: "owo_control_set_helper_actions".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_set_helper_actions".into(),
+                description: "Update OwO Helper actions in ~/.config/owo/actions.json (new/changed 'run' or 'script' entries ALWAYS stage a Concept C Micro-Approval Card, even under 'allow').".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "actions": {
+                            "type": "array",
+                            "items": { "type": "object" },
+                            "description": "Ordered array of single-key action objects ({type}, {run}, {script}, or {action})."
+                        }
+                    },
+                    "required": ["actions"],
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "set_helper_actions",
                 tier,
             },
         });

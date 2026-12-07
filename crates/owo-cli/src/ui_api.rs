@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use owo_config::{
-    ConfigError, ConfigFile, LkgConfigStore, expand_config_path, read_secure_string, set_config_key,
+    ConfigError, ConfigFile, HELPER_ACTIONS_FILENAME, HELPER_HOTKEYS_FILENAME,
+    HelperActionsWriteOutcome, LkgConfigStore, expand_config_path,
+    parse_and_validate_helper_actions, parse_and_validate_helper_hotkeys, read_secure_string,
+    set_config_key, try_write_helper_actions_if_ungated, write_helper_hotkeys,
 };
 use owo_ipc::{IpcError, RpcClient};
 use serde::Deserialize;
@@ -71,8 +74,9 @@ impl ApiReply {
 struct ConfigSetBody {
     #[serde(default = "default_owo_file")]
     file: String,
+    #[serde(default)]
     key: String,
-    value: String,
+    value: Value,
 }
 
 fn default_owo_file() -> String {
@@ -140,6 +144,8 @@ impl UiAppState {
                 match (lkg.current(), lkg.diagnostics()) {
                     (Ok(eff), Ok(diags)) => ApiReply::ok(json!({
                         "effective": eff.as_ref(),
+                        "hotkeys": eff.helper_hotkeys,
+                        "actions": eff.helper_actions,
                         "loaded_files": eff.loaded_files,
                         "mcp_policy_valid": eff.mcp_policy_valid,
                         "diagnostics": diags,
@@ -211,7 +217,15 @@ impl UiAppState {
             Ok(v) => v,
             Err(err) => return ApiReply::err(400, format!("invalid JSON body: {err}")),
         };
-        let Some(file) = ConfigFile::from_name(req.file.trim()) else {
+        let file_name = req.file.trim();
+        if matches!(file_name, "hotkeys" | "hotkeys.json") {
+            return self.handle_helper_hotkeys_set(req.key.trim(), &req.value);
+        }
+        if matches!(file_name, "actions" | "actions.json") {
+            return self.handle_helper_actions_set(req.key.trim(), &req.value);
+        }
+
+        let Some(file) = ConfigFile::from_name(file_name) else {
             return ApiReply::err(400, format!("unknown config file '{}'", req.file));
         };
         if file == ConfigFile::McpPolicy {
@@ -221,14 +235,21 @@ impl UiAppState {
             );
         }
 
+        let Some(raw_val) = req.value.as_str() else {
+            return ApiReply::err(
+                400,
+                "invalid JSON body: 'value' must be a string for TOML config files",
+            );
+        };
+
         let key = req.key.trim();
         let value = if file == ConfigFile::Owo && key == "theme.preset" {
-            match normalize_theme_preset(&req.value) {
+            match normalize_theme_preset(raw_val) {
                 Some(norm) => norm.to_string(),
-                None => return ApiReply::err(400, format!("unknown theme preset '{}'", req.value)),
+                None => return ApiReply::err(400, format!("unknown theme preset '{raw_val}'")),
             }
         } else {
-            req.value
+            raw_val.to_string()
         };
 
         match set_config_key(&self.config_dir, file, key, &value) {
@@ -238,6 +259,88 @@ impl UiAppState {
                 "key": key,
                 "value": value,
             })),
+            Err(err) => ApiReply::err(400, err.to_string()),
+        }
+    }
+
+    fn handle_helper_hotkeys_set(&self, key: &str, value: &Value) -> ApiReply {
+        if !key.is_empty() && key != "hotkeys" {
+            return ApiReply::err(
+                400,
+                format!("unsupported hotkeys.json key '{key}' (pass whole hotkeys object)"),
+            );
+        }
+        let raw = match value {
+            Value::Object(_) => match serde_json::to_string(value) {
+                Ok(s) => s,
+                Err(err) => return ApiReply::err(400, err.to_string()),
+            },
+            Value::String(s) => s.clone(),
+            _ => {
+                return ApiReply::err(
+                    400,
+                    "hotkeys.json requires a JSON object or JSON-encoded string",
+                );
+            }
+        };
+        let proposed = match parse_and_validate_helper_hotkeys(&raw) {
+            Ok(cfg) => cfg,
+            Err(err) => return ApiReply::err(400, err.to_string()),
+        };
+
+        match write_helper_hotkeys(&self.config_dir, &proposed) {
+            Ok(_) => ApiReply::ok(json!({
+                "ok": true,
+                "file": HELPER_HOTKEYS_FILENAME,
+                "hotkeys": proposed,
+            })),
+            Err(err) => ApiReply::err(400, err.to_string()),
+        }
+    }
+
+    fn handle_helper_actions_set(&self, key: &str, value: &Value) -> ApiReply {
+        if !key.is_empty() && key != "actions" {
+            return ApiReply::err(
+                400,
+                format!("unsupported actions.json key '{key}' (pass whole actions array)"),
+            );
+        }
+        let raw = match value {
+            Value::Array(_) => match serde_json::to_string(value) {
+                Ok(s) => s,
+                Err(err) => return ApiReply::err(400, err.to_string()),
+            },
+            Value::String(s) => s.clone(),
+            _ => {
+                return ApiReply::err(
+                    400,
+                    "actions.json requires a JSON array or JSON-encoded string",
+                );
+            }
+        };
+        let proposed = match parse_and_validate_helper_actions(&raw) {
+            Ok(entries) => entries,
+            Err(err) => return ApiReply::err(400, err.to_string()),
+        };
+
+        match try_write_helper_actions_if_ungated(&self.config_dir, &proposed) {
+            Ok(HelperActionsWriteOutcome::Applied(_)) => ApiReply::ok(json!({
+                "ok": true,
+                "file": HELPER_ACTIONS_FILENAME,
+                "actions": proposed,
+            })),
+            Ok(HelperActionsWriteOutcome::ApprovalRequired(_)) => match self
+                .approvals
+                .stage(ApprovalKind::HelperActionsSet { actions: proposed })
+            {
+                Ok(card) => ApiReply::ok(json!({
+                    "ok": false,
+                    "status": "prompt_user_required",
+                    "approval_required": true,
+                    "approval": card,
+                })),
+                Err(err) => ApiReply::err(400, err),
+            },
             Err(err) => ApiReply::err(400, err.to_string()),
         }
     }

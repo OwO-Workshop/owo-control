@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ConfigError;
 use crate::fs_sec::{FileFingerprint, read_secure_string, verify_dir_permissions};
+use crate::helper::{
+    HELPER_ACTIONS_FILENAME, HELPER_HOTKEYS_FILENAME, HelperActionEntry, HelperHotkeysConfig,
+    read_helper_actions, read_helper_hotkeys,
+};
 use crate::model::{
     HardwareConfig, HarnessConfig, HotkeysConfig, McpPolicyConfig, MuxConfig, OwoConfig,
     ProfileOverlay, SpeakConfig, ThemeConfig,
@@ -39,6 +43,10 @@ pub struct EffectiveConfig {
     pub hardware: Option<HardwareConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub harness: Option<HarnessConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub helper_hotkeys: Option<HelperHotkeysConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub helper_actions: Option<Vec<HelperActionEntry>>,
     pub mcp_policy: McpPolicyConfig,
     pub mcp_policy_valid: bool,
     pub loaded_files: Vec<String>,
@@ -57,6 +65,8 @@ impl Default for EffectiveConfig {
             speak: None,
             hardware: None,
             harness: None,
+            helper_hotkeys: None,
+            helper_actions: None,
             mcp_policy: McpPolicyConfig::fail_closed_all_off(),
             mcp_policy_valid: false,
             loaded_files: Vec::new(),
@@ -281,6 +291,22 @@ impl ConfigStore {
             None => (McpPolicyConfig::fail_closed_all_off(), false),
         };
 
+        let helper_hotkeys = match read_helper_hotkeys(&self.dir)? {
+            Some((cfg, _fp)) => {
+                loaded_files.push(HELPER_HOTKEYS_FILENAME.to_string());
+                Some(cfg)
+            }
+            None => None,
+        };
+
+        let helper_actions = match read_helper_actions(&self.dir)? {
+            Some((entries, _fp)) => {
+                loaded_files.push(HELPER_ACTIONS_FILENAME.to_string());
+                Some(entries)
+            }
+            None => None,
+        };
+
         Ok((
             EffectiveConfig {
                 active_profile,
@@ -292,6 +318,8 @@ impl ConfigStore {
                 speak,
                 hardware,
                 harness,
+                helper_hotkeys,
+                helper_actions,
                 mcp_policy,
                 mcp_policy_valid,
                 loaded_files,
@@ -340,6 +368,8 @@ struct LkgState {
     effective: Arc<EffectiveConfig>,
     diagnostics: Vec<ConfigDiagnostic>,
     fingerprints: HashMap<ConfigFile, FileFingerprint>,
+    helper_hotkeys_fp: Option<FileFingerprint>,
+    helper_actions_fp: Option<FileFingerprint>,
     profile_override: Option<String>,
 }
 
@@ -367,6 +397,8 @@ impl LkgConfigStore {
                 effective: Arc::new(EffectiveConfig::default()),
                 diagnostics: Vec::new(),
                 fingerprints: HashMap::new(),
+                helper_hotkeys_fp: None,
+                helper_actions_fp: None,
                 profile_override,
             })),
         };
@@ -395,11 +427,19 @@ impl LkgConfigStore {
     /// Reloads from disk. Returns `Ok(true)` if the effective config or policy changed,
     /// `Ok(false)` if unchanged (echo-suppressed via `(ino, mtime, blake3)`).
     pub fn reload(&self) -> Result<bool, ConfigError> {
-        let (prev_effective, prev_fps, profile_override) = {
+        let (
+            prev_effective,
+            prev_fps,
+            prev_helper_hotkeys_fp,
+            prev_helper_actions_fp,
+            profile_override,
+        ) = {
             let guard = self.state.read().map_err(|_| ConfigError::LockPoisoned)?;
             (
                 Arc::clone(&guard.effective),
                 guard.fingerprints.clone(),
+                guard.helper_hotkeys_fp.clone(),
+                guard.helper_actions_fp.clone(),
                 guard.profile_override.clone(),
             )
         };
@@ -407,6 +447,8 @@ impl LkgConfigStore {
         let mut next = (*prev_effective).clone();
         let mut diagnostics = Vec::new();
         let mut new_fps = HashMap::new();
+        let mut new_helper_hotkeys_fp: Option<FileFingerprint> = None;
+        let mut new_helper_actions_fp: Option<FileFingerprint> = None;
         let mut loaded_files = Vec::new();
 
         // Check directory permissions first. If directory permissions drifted, fail closed on MCP
@@ -579,13 +621,57 @@ impl LkgConfigStore {
             }
         }
 
+        // Reload OwO Helper JSON files (LKG retained on error; None when absent).
+        match read_helper_hotkeys(self.store.dir()) {
+            Ok(Some((cfg, fp))) => {
+                new_helper_hotkeys_fp = Some(fp);
+                loaded_files.push(HELPER_HOTKEYS_FILENAME.to_string());
+                next.helper_hotkeys = Some(cfg);
+            }
+            Ok(None) => next.helper_hotkeys = None,
+            Err(err) => {
+                new_helper_hotkeys_fp = prev_helper_hotkeys_fp.clone();
+                if next.helper_hotkeys.is_some() {
+                    loaded_files.push(HELPER_HOTKEYS_FILENAME.to_string());
+                }
+                diagnostics.push(ConfigDiagnostic {
+                    file: HELPER_HOTKEYS_FILENAME.into(),
+                    message: format!("retaining LKG: {err}"),
+                });
+            }
+        }
+
+        match read_helper_actions(self.store.dir()) {
+            Ok(Some((entries, fp))) => {
+                new_helper_actions_fp = Some(fp);
+                loaded_files.push(HELPER_ACTIONS_FILENAME.to_string());
+                next.helper_actions = Some(entries);
+            }
+            Ok(None) => next.helper_actions = None,
+            Err(err) => {
+                new_helper_actions_fp = prev_helper_actions_fp.clone();
+                if next.helper_actions.is_some() {
+                    loaded_files.push(HELPER_ACTIONS_FILENAME.to_string());
+                }
+                diagnostics.push(ConfigDiagnostic {
+                    file: HELPER_ACTIONS_FILENAME.into(),
+                    message: format!("retaining LKG: {err}"),
+                });
+            }
+        }
+
         next.loaded_files = loaded_files;
 
-        let changed = *prev_effective != next || prev_fps != new_fps;
+        let changed = *prev_effective != next
+            || prev_fps != new_fps
+            || prev_helper_hotkeys_fp != new_helper_hotkeys_fp
+            || prev_helper_actions_fp != new_helper_actions_fp;
         let mut guard = self.state.write().map_err(|_| ConfigError::LockPoisoned)?;
         guard.effective = Arc::new(next);
         guard.diagnostics = diagnostics;
         guard.fingerprints = new_fps;
+        guard.helper_hotkeys_fp = new_helper_hotkeys_fp;
+        guard.helper_actions_fp = new_helper_actions_fp;
         Ok(changed)
     }
 
