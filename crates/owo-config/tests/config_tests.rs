@@ -4,8 +4,9 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_config::{
@@ -739,5 +740,222 @@ fn mux_apps_atomic_upsert_and_remove_preserves_comments_and_siblings() -> Result
         remove_mux_app(&tmp.path, "inspector"),
         Err(ConfigError::InvalidKey(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn concurrent_mux_writes_preserve_all_presets_and_keys() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("muxrace")?;
+    let mux_path = ConfigFile::Mux.path_in(&tmp.path);
+    write_atomic_secure(&mux_path, b"schema_version = 1\n")?;
+
+    let preset_count = 12usize;
+    let total_workers = preset_count + 2;
+    let barrier = Arc::new(Barrier::new(total_workers));
+    let mut handles = Vec::with_capacity(total_workers);
+
+    for i in 0..preset_count {
+        let dir = tmp.path.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || -> Result<(), ConfigError> {
+            let preset = MuxAppPreset {
+                title: format!("App {i}"),
+                command: format!("/usr/local/bin/tool-{i}"),
+                args: vec![format!("--id={i}")],
+                bundle_id: None,
+                app_name: None,
+                folder: Some("Concurrent".into()),
+                dock: true,
+            };
+            barrier.wait();
+            upsert_mux_app(&dir, &format!("app-{i}"), &preset)?;
+            Ok(())
+        }));
+    }
+
+    {
+        let dir = tmp.path.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || -> Result<(), ConfigError> {
+            barrier.wait();
+            set_config_key(&dir, ConfigFile::Mux, "local.scrollback_lines", "12000")?;
+            Ok(())
+        }));
+    }
+    {
+        let dir = tmp.path.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || -> Result<(), ConfigError> {
+            barrier.wait();
+            set_config_key(&dir, ConfigFile::Mux, "ui.sidebar_width_px", "300")?;
+            Ok(())
+        }));
+    }
+
+    for handle in handles {
+        let res = handle
+            .join()
+            .map_err(|_| "concurrent mux write worker panicked")?;
+        res?;
+    }
+
+    let (eff, _) = ConfigStore::new(&tmp.path).load_strict(None)?;
+    let mux = eff.mux.as_ref().ok_or("expected mux config")?;
+    for i in 0..preset_count {
+        let id = format!("app-{i}");
+        assert!(
+            mux.apps().contains_key(&id),
+            "lost preset '{id}' during concurrent writes (present: {:?})",
+            mux.apps().keys().collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        get_effective_key(&eff, "mux.local.scrollback_lines")?,
+        serde_json::json!(12_000)
+    );
+    assert_eq!(
+        get_effective_key(&eff, "mux.ui.sidebar_width_px")?,
+        serde_json::json!(300)
+    );
+
+    // Concurrent remove_mux_app + upsert_mux_app must neither resurrect removed presets nor drop new ones.
+    let remove_count = 6usize;
+    let add_count = 6usize;
+    let barrier2 = Arc::new(Barrier::new(remove_count + add_count));
+    let mut handles2 = Vec::with_capacity(remove_count + add_count);
+
+    for i in 0..remove_count {
+        let dir = tmp.path.clone();
+        let barrier = Arc::clone(&barrier2);
+        handles2.push(thread::spawn(move || -> Result<(), ConfigError> {
+            barrier.wait();
+            remove_mux_app(&dir, &format!("app-{i}"))?;
+            Ok(())
+        }));
+    }
+    for i in 0..add_count {
+        let dir = tmp.path.clone();
+        let barrier = Arc::clone(&barrier2);
+        handles2.push(thread::spawn(move || -> Result<(), ConfigError> {
+            let preset = MuxAppPreset {
+                title: format!("Keep {i}"),
+                command: format!("/usr/local/bin/keep-{i}"),
+                args: Vec::new(),
+                bundle_id: None,
+                app_name: None,
+                folder: None,
+                dock: false,
+            };
+            barrier.wait();
+            upsert_mux_app(&dir, &format!("keep-{i}"), &preset)?;
+            Ok(())
+        }));
+    }
+
+    for handle in handles2 {
+        let res = handle
+            .join()
+            .map_err(|_| "concurrent remove/upsert worker panicked")?;
+        res?;
+    }
+
+    let (eff2, _) = ConfigStore::new(&tmp.path).load_strict(None)?;
+    let mux2 = eff2
+        .mux
+        .as_ref()
+        .ok_or("expected mux config after wave 2")?;
+    for i in 0..remove_count {
+        assert!(!mux2.apps().contains_key(&format!("app-{i}")));
+    }
+    for i in remove_count..preset_count {
+        assert!(mux2.apps().contains_key(&format!("app-{i}")));
+    }
+    for i in 0..add_count {
+        assert!(mux2.apps().contains_key(&format!("keep-{i}")));
+    }
+    Ok(())
+}
+
+#[test]
+fn mux_toml_64kib_cap_enforced_on_all_write_paths() -> Result<(), Box<dyn Error>> {
+    const MAX_MUX_BYTES: usize = 64 * 1024;
+    let tmp = TempDir::new("muxcap")?;
+    let mux_path = ConfigFile::Mux.path_in(&tmp.path);
+
+    let base = "schema_version = 1\n[local]\nscrollback_lines = 8000\n[mux.apps.seed]\ntitle = \"Seed\"\ncommand = \"/usr/local/bin/seed\"\ndock = true\n";
+    let pad_len = MAX_MUX_BYTES - base.len() - 16;
+    let near_limit = format!("# {}\n{base}", "a".repeat(pad_len));
+    assert!(near_limit.len() < MAX_MUX_BYTES);
+    write_atomic_secure(&mux_path, near_limit.as_bytes())?;
+
+    // set_config_key on ConfigFile::Mux must enforce the 64 KiB cap before touching disk.
+    let set_err = set_config_key(
+        &tmp.path,
+        ConfigFile::Mux,
+        "local.default_cwd",
+        "/opt/example/this/path/pushes/mux/toml/past/64kib",
+    );
+    assert!(
+        matches!(
+            set_err,
+            Err(ConfigError::FileTooLarge {
+                max_bytes: MAX_MUX_BYTES,
+                ..
+            })
+        ),
+        "expected FileTooLarge on set_config_key(Mux), got: {set_err:?}"
+    );
+    assert_eq!(fs::read_to_string(&mux_path)?, near_limit);
+
+    // upsert_mux_app must also enforce the 64 KiB cap.
+    let overflow_preset = MuxAppPreset {
+        title: "Overflow".into(),
+        command: "/usr/local/bin/overflow".into(),
+        args: Vec::new(),
+        bundle_id: None,
+        app_name: None,
+        folder: None,
+        dock: true,
+    };
+    let upsert_err = upsert_mux_app(&tmp.path, "overflow", &overflow_preset);
+    assert!(
+        matches!(
+            upsert_err,
+            Err(ConfigError::FileTooLarge {
+                max_bytes: MAX_MUX_BYTES,
+                ..
+            })
+        ),
+        "expected FileTooLarge on upsert_mux_app, got: {upsert_err:?}"
+    );
+    assert_eq!(fs::read_to_string(&mux_path)?, near_limit);
+
+    // remove_mux_app must refuse to write a > 64 KiB mux.toml if the post-removal file still exceeds 64 KiB.
+    let oversized = format!(
+        "# {}\n{base}[mux.apps.tiny]\ntitle = \"T\"\ncommand = \"/usr/local/bin/t\"\ndock = true\n",
+        "b".repeat(MAX_MUX_BYTES + 256)
+    );
+    write_atomic_secure(&mux_path, oversized.as_bytes())?;
+    let remove_err = remove_mux_app(&tmp.path, "tiny");
+    assert!(
+        matches!(
+            remove_err,
+            Err(ConfigError::FileTooLarge {
+                max_bytes: MAX_MUX_BYTES,
+                ..
+            })
+        ),
+        "expected FileTooLarge on remove_mux_app, got: {remove_err:?}"
+    );
+    assert_eq!(fs::read_to_string(&mux_path)?, oversized);
+
+    // Non-mux config files (e.g. owo.toml) remain governed by MAX_CONFIG_FILE_BYTES (1 MiB), not 64 KiB.
+    let owo_path = ConfigFile::Owo.path_in(&tmp.path);
+    let large_owo = format!(
+        "# {}\nschema_version = 1\n",
+        "c".repeat(MAX_MUX_BYTES + 1024)
+    );
+    write_atomic_secure(&owo_path, large_owo.as_bytes())?;
+    set_config_key(&tmp.path, ConfigFile::Owo, "theme.preset", "midnight")?;
     Ok(())
 }

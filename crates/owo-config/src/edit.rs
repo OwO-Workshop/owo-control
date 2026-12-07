@@ -5,13 +5,13 @@ use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue};
 
 use crate::effective::EffectiveConfig;
 use crate::error::ConfigError;
-use crate::fs_sec::{FileFingerprint, ensure_secure_dir, read_secure_string, write_atomic_secure};
+use crate::fs_sec::{DirFlock, FileFingerprint, read_secure_string, write_atomic_secure_locked};
 use crate::model::{MuxAppPreset, validate_mux_app_id, validate_mux_app_preset};
 use crate::paths::ConfigFile;
 use crate::schema::parse_and_validate_toml;
 
-/// Maximum serialized byte size of `mux.toml` when storing `[mux.apps.*]` presets (per `mux.schema.json`).
-const MAX_MUX_APPS_CONFIG_BYTES: usize = 64 * 1024;
+/// Maximum serialized byte size of `mux.toml` (per `mux.schema.json`).
+const MAX_MUX_CONFIG_BYTES: usize = 64 * 1024;
 
 /// Parses a CLI string value into a typed `toml_edit::Value`.
 #[must_use]
@@ -57,8 +57,9 @@ fn split_key_path(key_path: &str) -> Result<Vec<&str>, ConfigError> {
 
 /// Comment-preserving atomic update of a dotted key in `<dir>/<file>`.
 ///
-/// Validates the resulting document against `schemas/v1/<file>.schema.json` and rejects secrets
-/// BEFORE touching disk, then commits under advisory `flock` via `0600` temp file + `rename(2)`.
+/// Acquires advisory `flock` before reading, validates the resulting document against
+/// `schemas/v1/<file>.schema.json` (plus the 64 KiB cap for `mux.toml`) and rejects secrets
+/// BEFORE touching disk, then commits via `0600` temp file + `rename(2)`.
 pub fn set_config_key(
     dir: &Path,
     file: ConfigFile,
@@ -66,47 +67,16 @@ pub fn set_config_key(
     raw_value: &str,
 ) -> Result<FileFingerprint, ConfigError> {
     let segments = split_key_path(key_path)?;
-    ensure_secure_dir(dir)?;
+    let _lock = DirFlock::acquire(dir)?;
     let target = file.path_in(dir);
 
-    let mut doc: DocumentMut = match std::fs::symlink_metadata(&target) {
-        Ok(_) => {
-            let (existing, _fp) = read_secure_string(&target)?;
-            existing
-                .parse::<DocumentMut>()
-                .map_err(|err| ConfigError::TomlParse {
-                    file: file.filename().to_string(),
-                    message: err.to_string(),
-                })?
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let starter = match file {
-                ConfigFile::McpPolicy => "schema_version = 1\ndefault_action = \"off\"\n",
-                _ => "schema_version = 1\n",
-            };
-            starter
-                .parse()
-                .map_err(|e: toml_edit::TomlError| ConfigError::TomlParse {
-                    file: file.filename().to_string(),
-                    message: e.to_string(),
-                })?
-        }
-        Err(source) => {
-            return Err(ConfigError::Io {
-                path: target,
-                source,
-            });
-        }
-    };
+    let mut doc = load_or_init_doc(&target, file)?;
 
     let value = parse_cli_value(raw_value);
     set_in_table(doc.as_table_mut(), &segments, value, key_path)?;
 
     let rendered = doc.to_string();
-    // Validate schema & reject secrets before writing to disk.
-    parse_and_validate_toml(file, &rendered)?;
-
-    write_atomic_secure(&target, rendered.as_bytes())
+    validate_and_write_locked(file, &target, &rendered)
 }
 
 fn set_in_table(
@@ -152,15 +122,15 @@ fn set_in_table(
 
 /// Comment-preserving atomic upsert of a `[mux.apps.<id>]` preset in `<dir>/mux.toml`.
 ///
-/// Validates preset invariants, JSON Schema (`mux.schema.json`), 64 KiB cap, and secret patterns
-/// BEFORE touching disk, then commits at `0600` under advisory `flock`.
+/// Acquires advisory `flock` before reading, validates preset invariants, JSON Schema
+/// (`mux.schema.json`), 64 KiB cap, and secret patterns BEFORE touching disk, then commits at `0600`.
 pub fn upsert_mux_app(
     dir: &Path,
     id: &str,
     preset: &MuxAppPreset,
 ) -> Result<FileFingerprint, ConfigError> {
     validate_mux_app_preset(id, preset)?;
-    ensure_secure_dir(dir)?;
+    let _lock = DirFlock::acquire(dir)?;
     let target = ConfigFile::Mux.path_in(dir);
 
     let mut doc = load_or_init_doc(&target, ConfigFile::Mux)?;
@@ -192,23 +162,16 @@ pub fn upsert_mux_app(
     set_table_value(entry_table, "dock", TomlValue::from(preset.dock));
 
     let rendered = doc.to_string();
-    if rendered.len() > MAX_MUX_APPS_CONFIG_BYTES {
-        return Err(ConfigError::FileTooLarge {
-            path: target,
-            max_bytes: MAX_MUX_APPS_CONFIG_BYTES,
-        });
-    }
-    parse_and_validate_toml(ConfigFile::Mux, &rendered)?;
-
-    write_atomic_secure(&target, rendered.as_bytes())
+    validate_and_write_locked(ConfigFile::Mux, &target, &rendered)
 }
 
 /// Comment-preserving atomic removal of `[mux.apps.<id>]` from `<dir>/mux.toml`.
 ///
-/// Fails closed with [`ConfigError::InvalidKey`] if `mux.toml` or `[mux.apps.<id>]` does not exist.
+/// Acquires advisory `flock` before reading, enforces the 64 KiB cap and schema validation, and
+/// fails closed with [`ConfigError::InvalidKey`] if `mux.toml` or `[mux.apps.<id>]` does not exist.
 pub fn remove_mux_app(dir: &Path, id: &str) -> Result<FileFingerprint, ConfigError> {
     validate_mux_app_id(id)?;
-    ensure_secure_dir(dir)?;
+    let _lock = DirFlock::acquire(dir)?;
     let target = ConfigFile::Mux.path_in(dir);
 
     let (existing, _fp) = match std::fs::symlink_metadata(&target) {
@@ -269,9 +232,22 @@ pub fn remove_mux_app(dir: &Path, id: &str) -> Result<FileFingerprint, ConfigErr
     }
 
     let rendered = doc.to_string();
-    parse_and_validate_toml(ConfigFile::Mux, &rendered)?;
+    validate_and_write_locked(ConfigFile::Mux, &target, &rendered)
+}
 
-    write_atomic_secure(&target, rendered.as_bytes())
+fn validate_and_write_locked(
+    file: ConfigFile,
+    target: &Path,
+    rendered: &str,
+) -> Result<FileFingerprint, ConfigError> {
+    if file == ConfigFile::Mux && rendered.len() > MAX_MUX_CONFIG_BYTES {
+        return Err(ConfigError::FileTooLarge {
+            path: target.to_path_buf(),
+            max_bytes: MAX_MUX_CONFIG_BYTES,
+        });
+    }
+    parse_and_validate_toml(file, rendered)?;
+    write_atomic_secure_locked(target, rendered.as_bytes())
 }
 
 fn load_or_init_doc(target: &Path, file: ConfigFile) -> Result<DocumentMut, ConfigError> {
