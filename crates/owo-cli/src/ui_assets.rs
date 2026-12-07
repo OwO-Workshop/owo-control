@@ -38,6 +38,8 @@ const ICON_OWO_STUDIO: &[u8] =
     include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-studio.svg");
 const ICON_OWO_MACROS: &[u8] =
     include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-macros.svg");
+const ICON_OWO_MAKER: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-maker.svg");
 const ICON_OWO_PRINT: &[u8] =
     include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-print.svg");
 const ICON_OWO_HARNESS: &[u8] =
@@ -349,16 +351,22 @@ const APP_JS: &str = r#"
     { id: 'config', label: 'Config', icon: '/icons/owo-control.svg', subtitle: 'Shared hub configuration (~/.config/owo/owo.toml)' },
     { id: 'mux', label: 'OwO Mux', icon: '/icons/owo-mux.svg', subtitle: 'Live OwO Mux settings over its 0600 control socket' },
     { id: 'speak', label: 'OwO Speak', icon: '/icons/owo-speak.svg', subtitle: 'Dictation overlay, Touch ID policy & vault status' },
-    { id: 'hardware', label: 'Hardware', icon: '/icons/owo-studio.svg', subtitle: 'USB CDC broker, OwO Terminal & OwO Pad controls' },
-    { id: 'harness', label: 'Harness', icon: '/icons/owo-harness.svg', subtitle: 'Zone A workspace ($OWO_HOME) & read-only skills' },
+    { id: 'hardware', label: 'OwO Hardware', icon: '/icons/owo-terminal.svg', subtitle: 'USB CDC broker, OwO Terminal & OwO Pad controls' },
+    { id: 'macros', label: 'OwO Macros', icon: '/icons/owo-macros.svg', subtitle: 'Global hotkeys, keypad profiles, actions & permissions' },
+    { id: 'maker', label: 'OwO Maker', icon: '/icons/owo-maker.svg', subtitle: 'Local CAD, ECAD, Blender & offline DFM toolchain' },
+    { id: 'harness', label: 'OwO Harness', icon: '/icons/owo-harness.svg', subtitle: 'Zone A workspace ($OWO_HOME) & read-only skills' },
     { id: 'install', label: 'Installer', icon: '/icons/owo-line.svg', subtitle: 'Modular 3-Zone component installation (Micro-Approval gated)' },
     { id: 'approve', label: 'Approvals', icon: '/icons/owo-control.svg', subtitle: 'Concept C Micro-Approval Cards for trust-boundary actions' },
+    { id: 'print', label: 'OwO Print', icon: '/icons/owo-print.svg', subtitle: 'Local LAN slicer, printer telemetry & safety-gated print jobs' },
   ];
 
   const COMPONENTS = [
     { id: 'owo-mux', title: 'OwO Mux', icon: '/icons/owo-mux.svg', desc: 'Native Apple Silicon Agent Cockpit & WKWebView host' },
     { id: 'owo-speak', title: 'OwO Speak', icon: '/icons/owo-speak.svg', desc: 'Offline local dictation & floating Fn Metal pill' },
-    { id: 'owo-hardware', title: 'OwO Hardware', icon: '/icons/owo-studio.svg', desc: 'OwO Helper hotkey daemon, Terminal & Pad bridge' },
+    { id: 'owo-hardware', title: 'OwO Hardware', icon: '/icons/owo-terminal.svg', desc: 'OwO Terminal & OwO Pad configurator and USB CDC bridge' },
+    { id: 'owo-macros', title: 'OwO Macros', icon: '/icons/owo-macros.svg', desc: 'Headless global-hotkey, keypad profile & macro daemon' },
+    { id: 'owo-maker', title: 'OwO Maker', icon: '/icons/owo-maker.svg', desc: 'Local-only build123d, KiCad 10, Blender & offline DFM toolchain' },
+    { id: 'owo-print', title: 'OwO Print', icon: '/icons/owo-print.svg', desc: 'Local LAN 3D printing, slicing & Micro-Approval safety gates' },
     { id: 'owo-harness', title: 'OwO Harness', icon: '/icons/owo-harness.svg', desc: 'Zone A agent workflow rules, skills & OwO Monitor' },
     { id: 'owo-mcp', title: 'OwO MCP', icon: '/icons/owo-control.svg', desc: 'Standalone zero-network MCP stdio router' },
   ];
@@ -928,9 +936,9 @@ const APP_JS: &str = r#"
       const fbBadge = fbMode === 'invalid' ? 'integrity failed' : 'bundle missing';
       const fbKind = fbMode === 'invalid' ? 'insecure' : 'idle';
       const fbMsg = fbMode === 'invalid'
-        ? 'Hardware Studio bundle failed pinned version or SHA-256 integrity verification. Showing read-only local status card.'
-        : 'Hardware Studio bundle is not installed. Showing read-only local status card. Install OwO Hardware or set OWO_HARDWARE_BUNDLE_DIR to enable Pad keymap and Helper setup controls.';
-      const fbCard = makeCard('Hardware Studio Bundle (Fallback)', fbBadge, fbKind);
+        ? 'OwO Hardware bundle failed pinned version or SHA-256 integrity verification. Showing read-only local status card.'
+        : 'OwO Hardware bundle is not installed. Showing read-only local status card. Install OwO Hardware or set OWO_HARDWARE_BUNDLE_DIR to enable Terminal and Pad controls.';
+      const fbCard = makeCard('OwO Hardware Bundle (Fallback)', fbBadge, fbKind);
       fbCard.body.appendChild(el('p', 'owo-muted', fbMsg));
       container.appendChild(fbCard.card);
     }
@@ -2336,6 +2344,10 @@ pub fn embedded_asset(relative_path: &str) -> Option<EmbeddedAsset> {
             content_type: "image/svg+xml; charset=utf-8",
             bytes: ICON_OWO_MACROS,
         }),
+        "icons/owo-maker.svg" => Some(EmbeddedAsset {
+            content_type: "image/svg+xml; charset=utf-8",
+            bytes: ICON_OWO_MAKER,
+        }),
         "icons/owo-print.svg" => Some(EmbeddedAsset {
             content_type: "image/svg+xml; charset=utf-8",
             bytes: ICON_OWO_PRINT,
@@ -2364,7 +2376,7 @@ pub fn embedded_asset(relative_path: &str) -> Option<EmbeddedAsset> {
     }
 }
 
-/// Renders the strict-CSP read-only fallback shell for `hardware` when the Hardware Studio
+/// Renders the strict-CSP read-only fallback shell for `hardware` when the OwO Hardware
 /// bundle is missing or fails integrity verification.
 #[must_use]
 pub fn render_hardware_fallback_html(initial_theme: &str, fallback_kind: &str) -> String {

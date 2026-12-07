@@ -162,13 +162,17 @@ fn guard_rejects_non_loopback_wrong_origin_dns_rebind_missing_token_and_oversize
     );
     assert!(validate_loopback_addr(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)).is_err());
 
-    // Strict 7-surface enum
+    // Strict 10-surface canonical enum
     for s in [
-        "config", "mux", "speak", "hardware", "harness", "install", "approve",
+        "config", "mux", "speak", "hardware", "macros", "maker", "harness", "install", "approve",
+        "print",
     ] {
         assert!(UiSurface::parse(s).is_some(), "expected surface {s}");
     }
-    for bad in ["", "evil", "../etc", "settings", "CONFIG"] {
+    assert_eq!(UiSurface::ALL.len(), 10);
+    for bad in [
+        "", "evil", "../etc", "settings", "CONFIG", "studio", "helper", "control", "mcp",
+    ] {
         assert!(
             UiSurface::parse(bad).is_none(),
             "unexpectedly accepted {bad}"
@@ -302,6 +306,7 @@ fn embedded_ui_assets_contain_zero_external_urls_and_all_spec_files() -> Result<
         "icons/owo-pad.svg",
         "icons/owo-studio.svg",
         "icons/owo-macros.svg",
+        "icons/owo-maker.svg",
         "icons/owo-print.svg",
         "icons/owo-harness.svg",
         "icons/owo-monitor.svg",
@@ -330,6 +335,49 @@ fn embedded_ui_assets_contain_zero_external_urls_and_all_spec_files() -> Result<
     let html_approve = render_index_html(UiSurface::Approve, "nord");
     assert!(html_approve.contains("data-owo-surface=\"approve\""));
     assert!(html_approve.contains("data-owo-theme=\"nord\""));
+
+    let html_macros = render_index_html(UiSurface::Macros, "owo_brass");
+    assert!(html_macros.contains("data-owo-surface=\"macros\""));
+    assert!(html_macros.contains("OwO Macros"));
+
+    let html_maker = render_index_html(UiSurface::Maker, "owo_brass");
+    assert!(html_maker.contains("data-owo-surface=\"maker\""));
+    assert!(html_maker.contains("OwO Maker"));
+
+    let html_hw = render_index_html(UiSurface::Hardware, "owo_brass");
+    assert!(html_hw.contains("data-owo-surface=\"hardware\""));
+    assert!(html_hw.contains("OwO Hardware"));
+    assert!(!html_hw.contains("Hardware Studio"));
+
+    let app_js = std::str::from_utf8(embedded_asset("app.js").ok_or("missing app.js")?.bytes)?;
+    for required in [
+        "id: 'macros'",
+        "id: 'maker'",
+        "id: 'print'",
+        "id: 'owo-macros'",
+        "id: 'owo-maker'",
+        "id: 'owo-print'",
+        "/icons/owo-macros.svg",
+        "/icons/owo-maker.svg",
+        "/icons/owo-print.svg",
+        "/icons/owo-terminal.svg",
+    ] {
+        assert!(
+            app_js.contains(required),
+            "app.js missing expected canonical surface/component entry: {required}"
+        );
+    }
+    for retired in [
+        "Hardware Studio",
+        "OwO Studio",
+        "OwO Helper",
+        "/icons/owo-studio.svg",
+    ] {
+        assert!(
+            !app_js.contains(retired),
+            "app.js still contains retired naming/icon: {retired}"
+        );
+    }
     Ok(())
 }
 
