@@ -20,15 +20,24 @@ pub enum BrokerError {
     InvalidArg(String),
 
     #[error(
-        "forbidden hardware action '{0}': destructive/flashing/Vial writes are permanently blocked"
+        "forbidden hardware action '{0}': destructive/flashing actions are permanently blocked"
     )]
     ForbiddenAction(String),
+
+    #[error("approval required for hardware write '{0}': confirm via owo ui approve")]
+    ApprovalRequired(String),
 
     #[error("unknown hardware tool '{0}'")]
     UnknownTool(String),
 
     #[error("no OwO Terminal USB CDC port available (VID 0x303A Port 2): {0}")]
     Disconnected(String),
+
+    #[error("no OwO Pad Vial HID device available (usage 0xFF60/0x61): {0}")]
+    VialDisconnected(String),
+
+    #[error("Vial HID payload size {actual} exceeds maximum {max} bytes")]
+    VialPacketTooLarge { actual: usize, max: usize },
 
     #[error("hardware transport error: {0}")]
     Transport(String),

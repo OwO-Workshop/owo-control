@@ -1,25 +1,33 @@
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use owo_ipc::{
     HealthResult, HealthStatus, IpcError, PeerCredentials, PingResult, SERVICE_RPC_VERSION,
     ServiceDescribeResult, ServiceHandler, ServiceToolDef, ToolCallParams, ToolCallResult,
     ToolContent,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
+use crate::approval::verify_vial_write_approval;
 use crate::error::BrokerError;
 use crate::protocol::{
     build_avatar_set_command, build_card_clear_command, build_card_show_command,
     build_device_info_command, build_foley_play_command, build_rgb_set_command,
 };
 use crate::serial::HardwareTransport;
+use crate::vial::{
+    MacOsVialHidTransport, VIAL_DEFAULT_TIMEOUT_MS, VIAL_MAX_BUFFER_BYTES, VialHidTransport,
+    vial_get_keycode, vial_get_keymap_buffer, vial_get_layer_count, vial_get_macro_buffer,
+    vial_get_protocol_version, vial_reset_eeprom, vial_set_keycode, vial_set_macro_buffer,
+};
 
 /// Service identifier registered in `~/.config/owo/services/hardware.json`.
 pub const HARDWARE_SERVICE_NAME: &str = "hardware";
 
-/// Permanently blocked destructive/flashing/Vial actions that `owo-hw-broker` NEVER executes.
+/// Permanently blocked destructive/flashing actions that `owo-hw-broker` NEVER executes.
+/// Vial reads are allowed directly; Vial keymap/macro/EEPROM writes are approval-gated.
 #[must_use]
 pub fn is_forbidden_hardware_action(raw_name: &str) -> bool {
     let lower = raw_name.to_ascii_lowercase();
@@ -29,33 +37,64 @@ pub fn is_forbidden_hardware_action(raw_name: &str) -> bool {
         || lower.contains("firmware_flash")
         || lower.contains("flash")
         || lower.contains("bootloader")
-        || lower.contains("vial")
-        || lower.contains("eeprom")
         || lower.contains("config.set")
         || lower.contains("asset.delete")
 }
 
 /// Thread-safe, zero-network Service RPC v1 hardware broker multiplexing concurrent clients
-/// cleanly over one exclusive OwO Terminal USB CDC transport (`VID 0x303A` Port 2).
-pub struct HardwareBroker<T: HardwareTransport> {
+/// cleanly over OwO Terminal USB CDC (`VID 0x303A` Port 2) and OwO Pad Vial Raw HID (`0xFF60`/`0x61`).
+pub struct HardwareBroker<T: HardwareTransport, H: VialHidTransport = MacOsVialHidTransport> {
     transport: Mutex<T>,
+    vial: Mutex<H>,
+    vial_timeout: Duration,
+    approvals_dir: Option<PathBuf>,
     started_at: Instant,
     last_activity_ms: AtomicU64,
     active_clients: AtomicUsize,
     commands_served: AtomicU64,
 }
 
-impl<T: HardwareTransport> HardwareBroker<T> {
-    /// Creates a new `HardwareBroker` wrapping `transport`.
+impl<T: HardwareTransport> HardwareBroker<T, MacOsVialHidTransport> {
+    /// Creates a new `HardwareBroker` wrapping `transport` with the default macOS IOKit Vial HID
+    /// transport and fail-closed Vial write gating (no approvals directory configured).
     #[must_use]
     pub fn new(transport: T) -> Self {
+        Self::with_vial(
+            transport,
+            MacOsVialHidTransport::default(),
+            Duration::from_millis(VIAL_DEFAULT_TIMEOUT_MS),
+            None,
+        )
+    }
+}
+
+impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
+    /// Creates a new `HardwareBroker` with explicit serial transport, Vial HID transport,
+    /// per-report HID timeout, and optional Concept C approvals directory.
+    #[must_use]
+    pub fn with_vial(
+        transport: T,
+        vial: H,
+        vial_timeout: Duration,
+        approvals_dir: Option<PathBuf>,
+    ) -> Self {
         Self {
             transport: Mutex::new(transport),
+            vial: Mutex::new(vial),
+            vial_timeout,
+            approvals_dir,
             started_at: Instant::now(),
             last_activity_ms: AtomicU64::new(0),
             active_clients: AtomicUsize::new(0),
             commands_served: AtomicU64::new(0),
         }
+    }
+
+    /// Configures the Concept C approvals directory checked before executing Vial HID writes.
+    #[must_use]
+    pub fn with_approvals_dir(mut self, approvals_dir: PathBuf) -> Self {
+        self.approvals_dir = Some(approvals_dir);
+        self
     }
 
     /// Marks activity right now (resets the idle auto-exit clock).
@@ -107,23 +146,34 @@ impl<T: HardwareTransport> HardwareBroker<T> {
             .strip_prefix("owo_hardware_")
             .unwrap_or(&params.name);
 
-        let wire_cmd = match action {
-            "set_avatar_state" => build_avatar_set_command(&params.arguments)?,
-            "play_foley" => build_foley_play_command(&params.arguments)?,
-            "set_ambient_rgb" => build_rgb_set_command(&params.arguments)?,
-            "show_status_card" => build_card_show_command(&params.arguments)?,
-            "clear_card" => build_card_clear_command(),
-            "get_terminal_status" => build_device_info_command(),
+        let response = match action {
+            // OwO Terminal USB CDC tools
+            "set_avatar_state"
+            | "play_foley"
+            | "set_ambient_rgb"
+            | "show_status_card"
+            | "clear_card"
+            | "get_terminal_status" => self.dispatch_terminal_cdc(action, &params.arguments)?,
+
+            // OwO Pad Vial HID read-only tools (allowed directly)
+            "vial_get_protocol_version"
+            | "vial_get_layer_count"
+            | "vial_get_keymap"
+            | "vial_get_macro_buffer" => self.dispatch_vial_read(action, &params.arguments)?,
+
+            // OwO Pad Vial HID write tools (approval-gated via #14 ServiceCall approval cards)
+            "vial_set_keymap" | "vial_set_macro_buffer" | "vial_reset_eeprom" => {
+                verify_vial_write_approval(
+                    self.approvals_dir.as_deref(),
+                    action,
+                    &params.arguments,
+                )?;
+                self.dispatch_vial_write(action, &params.arguments)?
+            }
+
             other => return Err(BrokerError::UnknownTool(other.to_string())),
         };
 
-        let response = {
-            let mut guard = self
-                .transport
-                .lock()
-                .map_err(|_| BrokerError::LockPoisoned)?;
-            guard.send_command(&wire_cmd)?
-        };
         self.commands_served.fetch_add(1, Ordering::Relaxed);
         self.touch_activity();
 
@@ -133,9 +183,195 @@ impl<T: HardwareTransport> HardwareBroker<T> {
             is_error: false,
         })
     }
+
+    fn dispatch_terminal_cdc(&self, action: &str, arguments: &Value) -> Result<Value, BrokerError> {
+        let wire_cmd = match action {
+            "set_avatar_state" => build_avatar_set_command(arguments)?,
+            "play_foley" => build_foley_play_command(arguments)?,
+            "set_ambient_rgb" => build_rgb_set_command(arguments)?,
+            "show_status_card" => build_card_show_command(arguments)?,
+            "clear_card" => build_card_clear_command(),
+            "get_terminal_status" => build_device_info_command(),
+            other => return Err(BrokerError::UnknownTool(other.to_string())),
+        };
+        let mut guard = self
+            .transport
+            .lock()
+            .map_err(|_| BrokerError::LockPoisoned)?;
+        guard.send_command(&wire_cmd)
+    }
+
+    fn dispatch_vial_read(&self, action: &str, arguments: &Value) -> Result<Value, BrokerError> {
+        let mut guard = self.vial.lock().map_err(|_| BrokerError::LockPoisoned)?;
+        let timeout = self.vial_timeout;
+
+        match action {
+            "vial_get_protocol_version" => {
+                let version = vial_get_protocol_version(&mut *guard, timeout)?;
+                let device = guard.device_info();
+                Ok(json!({
+                    "ok": true,
+                    "protocol_version": version,
+                    "device": device,
+                }))
+            }
+            "vial_get_layer_count" => {
+                let layer_count = vial_get_layer_count(&mut *guard, timeout)?;
+                Ok(json!({
+                    "ok": true,
+                    "layer_count": layer_count,
+                }))
+            }
+            "vial_get_keymap" => {
+                if arguments.get("offset").is_some() || arguments.get("size").is_some() {
+                    let offset = parse_optional_u16(arguments, "offset")?.unwrap_or(0);
+                    let size = parse_required_u16(arguments, "size")?;
+                    let data = vial_get_keymap_buffer(&mut *guard, offset, size, timeout)?;
+                    Ok(json!({
+                        "ok": true,
+                        "offset": offset,
+                        "size": data.len(),
+                        "data": data,
+                    }))
+                } else {
+                    let layer = parse_required_u8(arguments, "layer")?;
+                    let row = parse_required_u8(arguments, "row")?;
+                    let col = parse_required_u8(arguments, "col")?;
+                    let keycode = vial_get_keycode(&mut *guard, layer, row, col, timeout)?;
+                    Ok(json!({
+                        "ok": true,
+                        "layer": layer,
+                        "row": row,
+                        "col": col,
+                        "keycode": keycode,
+                    }))
+                }
+            }
+            "vial_get_macro_buffer" => {
+                let offset = parse_optional_u16(arguments, "offset")?.unwrap_or(0);
+                let size = parse_optional_u16(arguments, "size")?;
+                let (buffer_size, data) =
+                    vial_get_macro_buffer(&mut *guard, offset, size, timeout)?;
+                Ok(json!({
+                    "ok": true,
+                    "buffer_size": buffer_size,
+                    "offset": offset,
+                    "data": data,
+                }))
+            }
+            other => Err(BrokerError::UnknownTool(other.to_string())),
+        }
+    }
+
+    fn dispatch_vial_write(&self, action: &str, arguments: &Value) -> Result<Value, BrokerError> {
+        let mut guard = self.vial.lock().map_err(|_| BrokerError::LockPoisoned)?;
+        let timeout = self.vial_timeout;
+
+        match action {
+            "vial_set_keymap" => {
+                let layer = parse_required_u8(arguments, "layer")?;
+                let row = parse_required_u8(arguments, "row")?;
+                let col = parse_required_u8(arguments, "col")?;
+                let keycode = parse_required_u16(arguments, "keycode")?;
+                let applied = vial_set_keycode(&mut *guard, layer, row, col, keycode, timeout)?;
+                Ok(json!({
+                    "ok": true,
+                    "layer": layer,
+                    "row": row,
+                    "col": col,
+                    "keycode": applied,
+                }))
+            }
+            "vial_set_macro_buffer" => {
+                let offset = parse_optional_u16(arguments, "offset")?.unwrap_or(0);
+                let data = parse_byte_array(arguments, "data")?;
+                let written = vial_set_macro_buffer(&mut *guard, offset, &data, timeout)?;
+                Ok(json!({
+                    "ok": true,
+                    "offset": offset,
+                    "bytes_written": written,
+                }))
+            }
+            "vial_reset_eeprom" => {
+                let confirm = arguments
+                    .get("confirm")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if confirm != "RESET_EEPROM" {
+                    return Err(BrokerError::InvalidArg(
+                        "vial_reset_eeprom requires confirm == \"RESET_EEPROM\"".into(),
+                    ));
+                }
+                vial_reset_eeprom(&mut *guard, timeout)?;
+                Ok(json!({
+                    "ok": true,
+                    "eeprom_reset": true,
+                }))
+            }
+            other => Err(BrokerError::UnknownTool(other.to_string())),
+        }
+    }
 }
 
-/// Returns the canonical 6 safe `owo_hardware_*` Service RPC v1 tool definitions.
+fn parse_required_u8(args: &Value, key: &str) -> Result<u8, BrokerError> {
+    let raw = args
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| BrokerError::InvalidArg(format!("missing or invalid integer '{key}'")))?;
+    u8::try_from(raw)
+        .map_err(|_| BrokerError::InvalidArg(format!("'{key}' ({raw}) out of u8 range")))
+}
+
+fn parse_required_u16(args: &Value, key: &str) -> Result<u16, BrokerError> {
+    let raw = args
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| BrokerError::InvalidArg(format!("missing or invalid integer '{key}'")))?;
+    u16::try_from(raw)
+        .map_err(|_| BrokerError::InvalidArg(format!("'{key}' ({raw}) out of u16 range")))
+}
+
+fn parse_optional_u16(args: &Value, key: &str) -> Result<Option<u16>, BrokerError> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let raw = val
+        .as_u64()
+        .ok_or_else(|| BrokerError::InvalidArg(format!("invalid integer '{key}'")))?;
+    let parsed = u16::try_from(raw)
+        .map_err(|_| BrokerError::InvalidArg(format!("'{key}' ({raw}) out of u16 range")))?;
+    Ok(Some(parsed))
+}
+
+fn parse_byte_array(args: &Value, key: &str) -> Result<Vec<u8>, BrokerError> {
+    let arr = args
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| BrokerError::InvalidArg(format!("missing byte array '{key}'")))?;
+    if arr.len() > VIAL_MAX_BUFFER_BYTES {
+        return Err(BrokerError::VialPacketTooLarge {
+            actual: arr.len(),
+            max: VIAL_MAX_BUFFER_BYTES,
+        });
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let raw = item
+            .as_u64()
+            .ok_or_else(|| BrokerError::InvalidArg(format!("'{key}[{idx}]' is not an integer")))?;
+        let byte = u8::try_from(raw).map_err(|_| {
+            BrokerError::InvalidArg(format!("'{key}[{idx}]' ({raw}) out of byte range 0..=255"))
+        })?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+/// Returns the canonical `owo_hardware_*` Service RPC v1 tool definitions:
+/// 6 OwO Terminal CDC tools + 4 read-only Vial HID tools + 3 approval-gated Vial HID write tools.
 #[must_use]
 pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
     vec![
@@ -228,10 +464,113 @@ pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
             read_only: true,
             destructive: false,
         },
+        ServiceToolDef {
+            name: "owo_hardware_vial_get_protocol_version".into(),
+            description: "Read OwO Pad VIA/Vial Raw HID (0xFF60/0x61) protocol version and device identity (read-only).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            read_only: true,
+            destructive: false,
+        },
+        ServiceToolDef {
+            name: "owo_hardware_vial_get_layer_count".into(),
+            description: "Read OwO Pad dynamic keymap layer count via Vial Raw HID (read-only).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            read_only: true,
+            destructive: false,
+        },
+        ServiceToolDef {
+            name: "owo_hardware_vial_get_keymap".into(),
+            description: "Read an OwO Pad keycode by (layer, row, col) or a bounded keymap buffer slice (offset, size <= 1024) via Vial Raw HID (read-only).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "layer": { "type": "integer", "minimum": 0, "maximum": 255 },
+                    "row": { "type": "integer", "minimum": 0, "maximum": 255 },
+                    "col": { "type": "integer", "minimum": 0, "maximum": 255 },
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                    "size": { "type": "integer", "minimum": 1, "maximum": 1024 }
+                },
+                "additionalProperties": false
+            }),
+            read_only: true,
+            destructive: false,
+        },
+        ServiceToolDef {
+            name: "owo_hardware_vial_get_macro_buffer".into(),
+            description: "Read OwO Pad Vial macro buffer capacity and bounded contents (<= 1024 bytes) via Raw HID (read-only).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                    "size": { "type": "integer", "minimum": 0, "maximum": 1024 }
+                },
+                "additionalProperties": false
+            }),
+            read_only: true,
+            destructive: false,
+        },
+        ServiceToolDef {
+            name: "owo_hardware_vial_set_keymap".into(),
+            description: "Write a keycode at (layer, row, col) on OwO Pad via Vial Raw HID (approval-gated via owo ui approve).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "layer": { "type": "integer", "minimum": 0, "maximum": 255 },
+                    "row": { "type": "integer", "minimum": 0, "maximum": 255 },
+                    "col": { "type": "integer", "minimum": 0, "maximum": 255 },
+                    "keycode": { "type": "integer", "minimum": 0, "maximum": 65535 }
+                },
+                "required": ["layer", "row", "col", "keycode"],
+                "additionalProperties": false
+            }),
+            read_only: false,
+            destructive: false,
+        },
+        ServiceToolDef {
+            name: "owo_hardware_vial_set_macro_buffer".into(),
+            description: "Write a bounded byte slice (<= 1024 bytes) into the OwO Pad Vial macro buffer via Raw HID (approval-gated via owo ui approve).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                    "data": {
+                        "type": "array",
+                        "maxItems": 1024,
+                        "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+                    }
+                },
+                "required": ["data"],
+                "additionalProperties": false
+            }),
+            read_only: false,
+            destructive: false,
+        },
+        ServiceToolDef {
+            name: "owo_hardware_vial_reset_eeprom".into(),
+            description: "Reset OwO Pad dynamic Vial EEPROM to firmware defaults (requires confirm == \"RESET_EEPROM\" and approval via owo ui approve).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "confirm": { "type": "string", "const": "RESET_EEPROM" }
+                },
+                "required": ["confirm"],
+                "additionalProperties": false
+            }),
+            read_only: false,
+            destructive: false,
+        },
     ]
 }
 
-impl<T: HardwareTransport> ServiceHandler for HardwareBroker<T> {
+impl<T: HardwareTransport, H: VialHidTransport> ServiceHandler for HardwareBroker<T, H> {
     fn ping(&self, _peer: &PeerCredentials) -> Result<PingResult, IpcError> {
         self.touch_activity();
         Ok(PingResult {
@@ -248,7 +587,11 @@ impl<T: HardwareTransport> ServiceHandler for HardwareBroker<T> {
             let guard = self.transport.lock().map_err(|_| IpcError::LockPoisoned)?;
             (guard.is_connected(), guard.port_path().map(String::from))
         };
-        let status = if connected {
+        let (vial_connected, vial_device) = {
+            let guard = self.vial.lock().map_err(|_| IpcError::LockPoisoned)?;
+            (guard.is_connected(), guard.device_info())
+        };
+        let status = if connected || vial_connected {
             HealthStatus::Ok
         } else {
             HealthStatus::Degraded
@@ -261,6 +604,8 @@ impl<T: HardwareTransport> ServiceHandler for HardwareBroker<T> {
             details: json!({
                 "connected": connected,
                 "port": port,
+                "vial_connected": vial_connected,
+                "vial_device": vial_device,
                 "active_clients": self.active_clients(),
                 "commands_served": self.commands_served(),
             }),

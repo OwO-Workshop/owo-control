@@ -11,6 +11,7 @@ use crate::broker::HardwareBroker;
 use crate::error::BrokerError;
 use crate::registry::register_hardware_service;
 use crate::serial::HardwareTransport;
+use crate::vial::VialHidTransport;
 
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const DEFAULT_MAX_CLIENTS: usize = 32;
@@ -47,9 +48,12 @@ pub enum BrokerExitReason {
 /// Binds the `0600` `AF_UNIX` socket, registers `<config_dir>/services/hardware.json`, and
 /// multiplexes peer-verified (`getpeereid()` + `LOCAL_PEERPID` + `LOCAL_PEERTOKEN`) clients
 /// until `shutdown` is set or `idle_timeout` elapses with zero active clients.
-pub fn serve_broker_until<T: HardwareTransport + Send + 'static>(
+pub fn serve_broker_until<
+    T: HardwareTransport + Send + 'static,
+    H: VialHidTransport + Send + 'static,
+>(
     config: &BrokerServerConfig,
-    broker: Arc<HardwareBroker<T>>,
+    broker: Arc<HardwareBroker<T, H>>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<BrokerExitReason, BrokerError> {
     let listener = UnixIpcListener::bind(&config.socket_path)?;

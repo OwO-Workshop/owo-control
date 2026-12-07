@@ -119,9 +119,9 @@ fn port_discovery_selects_vid_303a_and_excludes_cp2102n_10c4() {
 }
 
 #[test]
-fn broker_exposes_only_six_safe_tools_and_blocks_destructive_actions() {
+fn broker_exposes_safe_terminal_and_vial_tools_and_blocks_destructive_actions() {
     let tools = safe_hardware_tools();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 13);
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(
         names,
@@ -132,6 +132,13 @@ fn broker_exposes_only_six_safe_tools_and_blocks_destructive_actions() {
             "owo_hardware_show_status_card",
             "owo_hardware_clear_card",
             "owo_hardware_get_terminal_status",
+            "owo_hardware_vial_get_protocol_version",
+            "owo_hardware_vial_get_layer_count",
+            "owo_hardware_vial_get_keymap",
+            "owo_hardware_vial_get_macro_buffer",
+            "owo_hardware_vial_set_keymap",
+            "owo_hardware_vial_set_macro_buffer",
+            "owo_hardware_vial_reset_eeprom",
         ]
     );
     assert!(tools.iter().all(|t| !t.destructive));
@@ -142,12 +149,26 @@ fn broker_exposes_only_six_safe_tools_and_blocks_destructive_actions() {
         "owo_hardware_factory_wipe",
         "espflash",
         "firmware_flash",
-        "vial_eeprom_write",
+        "flash",
+        "owo_hardware_flash",
         "bootloader_reset",
     ] {
         assert!(
             is_forbidden_hardware_action(forbidden),
             "expected {forbidden} to be permanently forbidden"
+        );
+    }
+
+    // Vial tools are no longer blanket-forbidden (reads allowed; writes approval-gated).
+    for allowed_surface in [
+        "owo_hardware_vial_get_keymap",
+        "owo_hardware_vial_set_keymap",
+        "owo_hardware_vial_set_macro_buffer",
+        "owo_hardware_vial_reset_eeprom",
+    ] {
+        assert!(
+            !is_forbidden_hardware_action(allowed_surface),
+            "expected {allowed_surface} not to be blanket-forbidden"
         );
     }
 }
@@ -179,6 +200,7 @@ fn broker_multiplexes_concurrent_clients_cleanly_over_0600_unix_socket()
     let sock_mode = fs::symlink_metadata(&sock_path)?.permissions().mode() & 0o777;
     assert_eq!(sock_mode, 0o600);
     let desc_path = cfg_dir.join("services").join("hardware.json");
+    wait_for_socket(&desc_path)?;
     assert!(desc_path.is_file());
     let desc_mode = fs::symlink_metadata(&desc_path)?.permissions().mode() & 0o777;
     assert_eq!(desc_mode, 0o600);
@@ -196,9 +218,11 @@ fn broker_multiplexes_concurrent_clients_cleanly_over_0600_unix_socket()
         assert!(ping.ok);
         assert_eq!(ping.service, "hardware");
         let desc = client.describe()?;
-        assert_eq!(desc.tools.len(), 6);
+        assert_eq!(desc.tools.len(), 13);
         let wiped = client.call_tool("system.factory_wipe", json!({"confirm": "FACTORY_WIPE"}));
         assert!(wiped.is_err(), "factory_wipe must be permanently refused");
+        let flashed = client.call_tool("owo_hardware_flash", json!({"firmware": "bad.bin"}));
+        assert!(flashed.is_err(), "flash must be permanently refused");
     }
 
     // Spawn 6 concurrent clients issuing 10 mixed commands each (60 commands total) with zero contention.
