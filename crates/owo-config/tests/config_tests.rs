@@ -1600,3 +1600,180 @@ macros = "prompt-user"
 
     Ok(())
 }
+
+#[test]
+fn canonical_persona_suite_profiles_intersect_policy_and_fail_closed_on_unknown()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("persona-prof")?;
+    let policy_toml = r#"
+schema_version = 1
+default_action = "off"
+
+[services.control]
+mode = "prompt-user"
+
+[services.config]
+mode = "read-only"
+
+[services.harness]
+mode = "read-only"
+
+[services.mux]
+mode = "read-only"
+
+[services.macros]
+mode = "read-only"
+
+[services.maker]
+mode = "read-only"
+
+[services.print]
+mode = "prompt-user"
+
+[services.hardware]
+mode = "allow"
+"#;
+    write_atomic_secure(
+        &ConfigFile::McpPolicy.path_in(&tmp.path),
+        policy_toml.as_bytes(),
+    )?;
+
+    let store = ConfigStore::new(&tmp.path);
+    let (eff, _) = store.load_strict(None)?;
+    assert!(eff.mcp_policy_valid);
+
+    // Built-in `dev`: control, config, harness, mux, speak, macros (strictly intersecting policy).
+    assert_eq!(
+        eff.mcp_policy.effective_tier("control", Some("dev")),
+        PolicyTier::PromptUser
+    );
+    assert_eq!(
+        eff.mcp_policy.effective_tier("config", Some("dev")),
+        PolicyTier::ReadOnly
+    );
+    assert_eq!(
+        eff.mcp_policy.effective_tier("harness", Some("dev")),
+        PolicyTier::ReadOnly
+    );
+    assert_eq!(
+        eff.mcp_policy.effective_tier("mux", Some("dev")),
+        PolicyTier::ReadOnly
+    );
+    assert_eq!(
+        eff.mcp_policy.effective_tier("macros", Some("dev")),
+        PolicyTier::ReadOnly
+    );
+    // `speak` is omitted in policy (defaults to off) — `dev` must NEVER widen it.
+    assert_eq!(
+        eff.mcp_policy.effective_tier("speak", Some("dev")),
+        PolicyTier::Off
+    );
+    // Services outside `dev` are masked to `off`.
+    assert_eq!(
+        eff.mcp_policy.effective_tier("maker", Some("dev")),
+        PolicyTier::Off
+    );
+    assert_eq!(
+        eff.mcp_policy.effective_tier("print", Some("dev")),
+        PolicyTier::Off
+    );
+    assert_eq!(
+        eff.mcp_policy.effective_tier("hardware", Some("dev")),
+        PolicyTier::Off
+    );
+
+    // Built-in `maker`: maker, print only.
+    assert_eq!(
+        eff.mcp_policy.effective_tier("maker", Some("maker")),
+        PolicyTier::ReadOnly
+    );
+    assert_eq!(
+        eff.mcp_policy.effective_tier("print", Some("maker")),
+        PolicyTier::PromptUser
+    );
+    for svc in [
+        "control", "config", "harness", "mux", "speak", "macros", "hardware",
+    ] {
+        assert_eq!(
+            eff.mcp_policy.effective_tier(svc, Some("maker")),
+            PolicyTier::Off,
+            "maker profile must exclude {svc}"
+        );
+    }
+
+    // Built-in `hardware`: hardware only.
+    assert_eq!(
+        eff.mcp_policy.effective_tier("hardware", Some("hardware")),
+        PolicyTier::Allow
+    );
+    for svc in [
+        "control", "config", "harness", "mux", "speak", "macros", "maker", "print",
+    ] {
+        assert_eq!(
+            eff.mcp_policy.effective_tier(svc, Some("hardware")),
+            PolicyTier::Off,
+            "hardware profile must exclude {svc}"
+        );
+    }
+
+    // Unknown profile fails closed to `off` for every service.
+    for svc in [
+        "control", "config", "harness", "mux", "speak", "macros", "maker", "print", "hardware",
+    ] {
+        assert_eq!(
+            eff.mcp_policy.effective_tier(svc, Some("unknown")),
+            PolicyTier::Off,
+            "unknown profile must fail closed for {svc}"
+        );
+    }
+
+    // Explicit `[profiles.dev]` narrows/overrides without leaking non-dev services.
+    let override_toml = r#"
+schema_version = 1
+default_action = "off"
+
+[services.control]
+mode = "prompt-user"
+
+[services.config]
+mode = "read-only"
+
+[services.macros]
+mode = "read-only"
+
+[services.hardware]
+mode = "allow"
+
+[profiles.dev]
+tool_denylist = ["owo_control_get_status"]
+
+[profiles.dev.services]
+control = "off"
+config = "allow"
+"#;
+    write_atomic_secure(
+        &ConfigFile::McpPolicy.path_in(&tmp.path),
+        override_toml.as_bytes(),
+    )?;
+    let (eff2, _) = store.load_strict(None)?;
+    assert_eq!(
+        eff2.mcp_policy.effective_tier("control", Some("dev")),
+        PolicyTier::Off
+    );
+    // Hard invariant: `config` never exceeds `read-only`.
+    assert_eq!(
+        eff2.mcp_policy.effective_tier("config", Some("dev")),
+        PolicyTier::ReadOnly
+    );
+    assert_eq!(
+        eff2.mcp_policy.effective_tier("macros", Some("dev")),
+        PolicyTier::ReadOnly
+    );
+    // `hardware` is not in canonical `dev` and not explicitly overridden -> remains `off`.
+    assert_eq!(
+        eff2.mcp_policy.effective_tier("hardware", Some("dev")),
+        PolicyTier::Off
+    );
+
+    Ok(())
+}

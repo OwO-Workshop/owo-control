@@ -1147,6 +1147,15 @@ fn default_merge_level() -> String {
 }
 
 /// Fail-closed MCP policy (`~/.config/owo/mcp-policy.toml`).
+fn canonical_mcp_profile_services(profile: &str) -> Option<&'static [&'static str]> {
+    match profile {
+        "dev" => Some(&["control", "config", "harness", "mux", "speak", "macros"]),
+        "maker" => Some(&["maker", "print"]),
+        "hardware" => Some(&["hardware"]),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpPolicyConfig {
@@ -1178,6 +1187,13 @@ impl McpPolicyConfig {
             profiles: BTreeMap::new(),
             audit: McpAuditPolicy::default(),
         }
+    }
+
+    /// Returns true if `profile` is either explicitly defined in `mcp-policy.toml` or one of the
+    /// 3 built-in canonical Persona Suite profiles (`dev`, `maker`, `hardware`).
+    #[must_use]
+    pub fn has_profile(&self, profile: &str) -> bool {
+        self.profiles.contains_key(profile) || canonical_mcp_profile_services(profile).is_some()
     }
 
     /// Computes the effective policy tier for a service, honoring `default_action`,
@@ -1234,22 +1250,32 @@ impl McpPolicyConfig {
         };
 
         let tier = if let Some(prof_name) = profile {
-            if let Some(prof) = self.profiles.get(prof_name) {
-                match service {
-                    "control" => prof.services.control.unwrap_or(base),
-                    "mux" => prof.services.mux.unwrap_or(base),
-                    "speak" => prof.services.speak.unwrap_or(base),
-                    "hardware" => prof.services.hardware.unwrap_or(base),
-                    "macros" => prof.services.macros.unwrap_or(base),
-                    "print" => prof.services.print.unwrap_or(base),
-                    "maker" => prof.services.maker.unwrap_or(base),
-                    "config" => prof.services.config.unwrap_or(base),
-                    "harness" => prof.services.harness.unwrap_or(base),
-                    _ => base,
-                }
-            } else {
+            let builtin = canonical_mcp_profile_services(prof_name);
+            let user_prof = self.profiles.get(prof_name);
+            if builtin.is_none() && user_prof.is_none() {
                 // Unknown profile fails closed to off!
                 return PolicyTier::Off;
+            }
+            let profile_default = if builtin.is_some_and(|a| !a.contains(&service)) {
+                PolicyTier::Off
+            } else {
+                base
+            };
+            if let Some(prof) = user_prof {
+                match service {
+                    "control" => prof.services.control.unwrap_or(profile_default),
+                    "mux" => prof.services.mux.unwrap_or(profile_default),
+                    "speak" => prof.services.speak.unwrap_or(profile_default),
+                    "hardware" => prof.services.hardware.unwrap_or(profile_default),
+                    "macros" => prof.services.macros.unwrap_or(profile_default),
+                    "print" => prof.services.print.unwrap_or(profile_default),
+                    "maker" => prof.services.maker.unwrap_or(profile_default),
+                    "config" => prof.services.config.unwrap_or(profile_default),
+                    "harness" => prof.services.harness.unwrap_or(profile_default),
+                    _ => profile_default,
+                }
+            } else {
+                profile_default
             }
         } else {
             base

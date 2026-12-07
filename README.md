@@ -40,8 +40,11 @@ owo ui serve-socket                          # serve over 0600 AF_UNIX (~/Librar
 
 # Standalone zero-network MCP JSON-RPC 2.0 stdio gateway & read-only snippets (ADR-0004)
 owo mcp
+owo mcp --profile dev                         # Persona Suite: control, config, harness, mux, speak, macros
+owo mcp --profile maker                       # Persona Suite: maker, print
+owo mcp --profile hardware                    # Persona Suite: hardware
 owo mcp --service control --service config --service harness
-owo mcp print --agent all
+owo mcp print --agent all --profile dev
 owo mcp doctor
 
 # Native USB CDC hardware broker (VID 0x303A Port 2; idle-timeout auto-exit)
