@@ -201,6 +201,144 @@ const APP_CSS: &str = r#"
   align-items: center;
   gap: 10px;
 }
+
+.owo-transcript-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.owo-transcript-viewport {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 440px;
+  min-height: 180px;
+  overflow-y: auto;
+  padding: 10px;
+  border-radius: var(--owo-radius-md, 6px);
+  border: 1px solid var(--owo-border-subtle, #262930);
+  background: var(--owo-bg-surface, #121417);
+}
+
+.owo-transcript-viewport--focused {
+  max-height: 68vh;
+  min-height: 320px;
+}
+
+.owo-transcript-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--owo-radius-md, 6px);
+  border: 1px solid var(--owo-border-subtle, #262930);
+  background: var(--owo-bg-panel, #17191d);
+}
+
+.owo-transcript-turn.is-partial {
+  border-style: dashed;
+  opacity: 0.86;
+}
+
+.owo-transcript-turn.is-flagged {
+  border-left: 3px solid var(--owo-state-working, #e3b341);
+  background: rgb(var(--owo-state-working-rgb, 227 179 65) / 0.08);
+}
+
+.owo-transcript-turn-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.owo-transcript-turn-meta,
+.owo-transcript-turn-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.owo-transcript-time {
+  font-family: var(--owo-font-mono, 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--owo-text-muted, #8c8f96);
+}
+
+.owo-transcript-text {
+  color: var(--owo-text-primary, #eceae4);
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.owo-transcript-turn.is-partial .owo-transcript-text {
+  font-style: italic;
+  color: var(--owo-text-secondary, #b8b6b0);
+}
+
+.owo-speaker-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: var(--owo-radius-pill, 999px);
+  border: 1px solid var(--owo-border-subtle, #262930);
+  background: var(--owo-bg-surface, #121417);
+  font-family: var(--owo-font-mono, 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.owo-speaker-pill--me {
+  color: var(--owo-accent-primary, #c8a86b);
+  border-color: rgb(var(--owo-accent-primary-rgb, 200 168 107) / 0.5);
+  background: rgb(var(--owo-accent-primary-rgb, 200 168 107) / 0.14);
+}
+
+.owo-speaker-pill--s1 {
+  color: var(--owo-state-thinking, #39c5cf);
+  border-color: rgb(var(--owo-state-thinking-rgb, 57 197 207) / 0.45);
+  background: rgb(var(--owo-state-thinking-rgb, 57 197 207) / 0.12);
+}
+
+.owo-speaker-pill--s2 {
+  color: var(--owo-state-happy, #56d364);
+  border-color: rgb(var(--owo-state-happy-rgb, 86 211 100) / 0.45);
+  background: rgb(var(--owo-state-happy-rgb, 86 211 100) / 0.12);
+}
+
+.owo-speaker-pill--s3 {
+  color: var(--owo-state-working, #e3b341);
+  border-color: rgb(var(--owo-state-working-rgb, 227 179 65) / 0.45);
+  background: rgb(var(--owo-state-working-rgb, 227 179 65) / 0.12);
+}
+
+.owo-speaker-pill--s4 {
+  color: var(--owo-state-idle, #7c5cff);
+  border-color: rgb(var(--owo-state-idle-rgb, 124 92 255) / 0.45);
+  background: rgb(var(--owo-state-idle-rgb, 124 92 255) / 0.12);
+}
+
+.owo-speaker-pill--others {
+  color: var(--owo-text-muted, #8c8f96);
+  border-color: var(--owo-border-subtle, #262930);
+  background: var(--owo-bg-surface, #121417);
+}
+
+.owo-btn-sm {
+  padding: 3px 8px;
+  font-size: 11px;
+}
+
+.owo-hidden {
+  display: none;
+}
 "#;
 
 const APP_JS: &str = r#"
@@ -396,6 +534,8 @@ const APP_JS: &str = r#"
     state.doctor = doctorRes;
     state.approvals = approveRes && Array.isArray(approveRes.approvals) ? approveRes.approvals : [];
     mux.loaded = false;
+    speakLive.approvalRequired = false;
+    speakLive.policyDenied = false;
 
     const transportEl = document.getElementById('owo-transport-pill');
     if (transportEl) {
@@ -1346,6 +1486,517 @@ const APP_JS: &str = r#"
     }
   }
 
+  const SPEAK_TABS = [
+    { id: 'overview', label: 'Overview' },
+    { id: 'meeting', label: 'Live Meeting' },
+  ];
+
+  const MAX_LIVE_TRANSCRIPT_TURNS = 500;
+  const SPEAK_POLL_ACTIVE_MS = 500;
+  const SPEAK_POLL_BACKOFF_MS = 3000;
+
+  const speakLive = {
+    timerId: null,
+    inFlight: false,
+    mode: 'idle',
+    recordId: null,
+    lastRecordId: null,
+    lastSeq: 0,
+    finals: [],
+    partials: new Map(),
+    flaggedSeqs: new Set(),
+    flaggedOnly: false,
+    autoScroll: true,
+    errorMessage: null,
+    approvalRequired: false,
+    policyDenied: false,
+    hostEl: null,
+    viewportEl: null,
+    jumpBtnEl: null,
+  };
+
+  function speakTab() {
+    const hash = window.location.hash || '';
+    return /^#\/meeting$/i.test(hash) ? 'meeting' : 'overview';
+  }
+
+  function speakerPillClass(speaker) {
+    const label = String(speaker || 'Others').trim();
+    if (/^me$/i.test(label)) {
+      return 'owo-speaker-pill owo-speaker-pill--me';
+    }
+    const numbered = /^speaker\s+(\d+)$/i.exec(label);
+    if (numbered) {
+      const n = Number.parseInt(numbered[1], 10);
+      const slot = Number.isFinite(n) && n > 0 ? ((n - 1) % 4) + 1 : 1;
+      return `owo-speaker-pill owo-speaker-pill--s${slot}`;
+    }
+    return 'owo-speaker-pill owo-speaker-pill--others';
+  }
+
+  function speakSessionBadge(mode) {
+    switch (mode) {
+      case 'meeting':
+        return { label: 'Meeting live', kind: 'live' };
+      case 'dictation':
+        return { label: 'Listening', kind: 'read-only' };
+      default:
+        return { label: 'Idle', kind: 'idle' };
+    }
+  }
+
+  function pad2(n) {
+    return n < 10 ? `0${n}` : String(n);
+  }
+
+  function formatTranscriptTime(timestampMs) {
+    if (typeof timestampMs !== 'number' || !Number.isFinite(timestampMs) || timestampMs < 0) {
+      return '--:--:--';
+    }
+    if (timestampMs >= 1000000000000) {
+      const d = new Date(timestampMs);
+      return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+    }
+    const totalSecs = Math.floor(timestampMs / 1000);
+    const hrs = Math.floor(totalSecs / 3600);
+    const mins = Math.floor((totalSecs % 3600) / 60);
+    const secs = totalSecs % 60;
+    return hrs > 0 ? `${pad2(hrs)}:${pad2(mins)}:${pad2(secs)}` : `${pad2(mins)}:${pad2(secs)}`;
+  }
+
+  function formatTurnPlainText(entry) {
+    return `[${formatTranscriptTime(entry.timestamp_ms)}] ${entry.speaker}: ${entry.text}`;
+  }
+
+  function copyTranscriptText(text, okLabel) {
+    if (navigator && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(text).then(
+        () => window.OwOUI.toast(okLabel, 'ok'),
+        (err) => window.OwOUI.toast(`Clipboard error: ${err.message || err}`, 'error')
+      );
+      return;
+    }
+    window.OwOUI.toast('Clipboard API unavailable in this WebView.', 'warn');
+  }
+
+  function unwrapServicePayload(raw) {
+    if (raw && Array.isArray(raw.content) && raw.content[0] && typeof raw.content[0].text === 'string') {
+      return JSON.parse(raw.content[0].text);
+    }
+    return raw;
+  }
+
+  function applySpeakSnapshot(payload) {
+    if (!payload || typeof payload !== 'object') {
+      return false;
+    }
+    let changed = false;
+    const nextMode = payload.mode === 'meeting' || payload.mode === 'dictation' ? payload.mode : 'idle';
+    const nextRecordId = typeof payload.record_id === 'string' && payload.record_id.length > 0 ? payload.record_id : null;
+    if (
+      payload.reset === true ||
+      (nextRecordId && speakLive.lastRecordId && nextRecordId !== speakLive.lastRecordId)
+    ) {
+      speakLive.finals = [];
+      speakLive.partials.clear();
+      speakLive.flaggedSeqs.clear();
+      speakLive.lastSeq = 0;
+      changed = true;
+    }
+    if (speakLive.mode !== nextMode) {
+      speakLive.mode = nextMode;
+      changed = true;
+    }
+    if (speakLive.recordId !== nextRecordId) {
+      speakLive.recordId = nextRecordId;
+      changed = true;
+    }
+    if (nextRecordId) {
+      speakLive.lastRecordId = nextRecordId;
+    }
+
+    if (Array.isArray(payload.entries) && payload.entries.length > 0) {
+      for (const rawEntry of payload.entries) {
+        if (!rawEntry || typeof rawEntry !== 'object') {
+          continue;
+        }
+        const seq = typeof rawEntry.seq === 'number' && Number.isFinite(rawEntry.seq) ? rawEntry.seq : 0;
+        if (seq > speakLive.lastSeq) {
+          speakLive.lastSeq = seq;
+        }
+        const entry = {
+          seq,
+          timestamp_ms: typeof rawEntry.timestamp_ms === 'number' ? rawEntry.timestamp_ms : 0,
+          speaker: String(rawEntry.speaker || 'Others'),
+          text: String(rawEntry.text || ''),
+          is_final: Boolean(rawEntry.is_final),
+        };
+        if (entry.is_final) {
+          const prevPartial = speakLive.partials.get(entry.speaker);
+          if (prevPartial && prevPartial.seq <= entry.seq) {
+            speakLive.partials.delete(entry.speaker);
+            speakLive.flaggedSeqs.delete(prevPartial.seq);
+          }
+          const idx = speakLive.finals.findIndex((item) => item.seq === entry.seq);
+          if (idx >= 0) {
+            speakLive.finals[idx] = entry;
+          } else {
+            speakLive.finals.push(entry);
+          }
+          changed = true;
+        } else {
+          const prevPartial = speakLive.partials.get(entry.speaker);
+          if (!prevPartial || entry.seq >= prevPartial.seq) {
+            speakLive.partials.set(entry.speaker, entry);
+            changed = true;
+          }
+        }
+      }
+      speakLive.finals.sort((a, b) => a.seq - b.seq);
+      if (speakLive.finals.length > MAX_LIVE_TRANSCRIPT_TURNS) {
+        const evicted = speakLive.finals.splice(0, speakLive.finals.length - MAX_LIVE_TRANSCRIPT_TURNS);
+        for (const item of evicted) {
+          speakLive.flaggedSeqs.delete(item.seq);
+        }
+      }
+    }
+
+    if (nextMode === 'idle' && speakLive.partials.size > 0) {
+      for (const partial of speakLive.partials.values()) {
+        speakLive.flaggedSeqs.delete(partial.seq);
+      }
+      speakLive.partials.clear();
+      changed = true;
+    }
+    return changed;
+  }
+
+  function stopSpeakPolling() {
+    if (speakLive.timerId !== null) {
+      clearTimeout(speakLive.timerId);
+      speakLive.timerId = null;
+    }
+  }
+
+  function scheduleSpeakPoll(delayMs) {
+    stopSpeakPolling();
+    if (state.surface !== 'speak' || speakLive.approvalRequired || speakLive.policyDenied) {
+      return;
+    }
+    speakLive.timerId = setTimeout(() => {
+      speakLive.timerId = null;
+      pollSpeakLive();
+    }, delayMs);
+  }
+
+  async function pollSpeakLive() {
+    if (state.surface !== 'speak' || speakLive.inFlight || speakLive.approvalRequired || speakLive.policyDenied) {
+      return;
+    }
+    speakLive.inFlight = true;
+    let nextDelay = SPEAK_POLL_ACTIVE_MS;
+    try {
+      const prevError = speakLive.errorMessage;
+      const raw = await window.OwOUI.call('/api/svc/speak/live_snapshot', { after_seq: speakLive.lastSeq });
+      if (raw && raw.approval_required) {
+        speakLive.approvalRequired = true;
+        speakLive.errorMessage = 'OwO Speak live transcript requires approval (prompt-user policy).';
+        stopSpeakPolling();
+        renderSpeakLiveCard();
+        return;
+      }
+      if (raw && raw.is_error === true) {
+        const errText =
+          Array.isArray(raw.content) && raw.content[0] && typeof raw.content[0].text === 'string'
+            ? raw.content[0].text
+            : 'OwO Speak live_snapshot returned an error.';
+        speakLive.errorMessage = errText;
+        nextDelay = SPEAK_POLL_BACKOFF_MS;
+        if (prevError !== speakLive.errorMessage) {
+          renderSpeakLiveCard();
+        }
+        return;
+      }
+      const snap = unwrapServicePayload(raw);
+      speakLive.errorMessage = null;
+      const changed = applySpeakSnapshot(snap);
+      if (changed || prevError !== null) {
+        renderSpeakLiveCard();
+      }
+    } catch (err) {
+      const prevError = speakLive.errorMessage;
+      if (err && err.status === 403) {
+        speakLive.policyDenied = true;
+        speakLive.errorMessage = err.message || 'OwO Speak service is disabled by mcp-policy.toml.';
+        stopSpeakPolling();
+        renderSpeakLiveCard();
+        return;
+      }
+      speakLive.errorMessage = 'Waiting for OwO Speak live transcript on control.sock...';
+      nextDelay = SPEAK_POLL_BACKOFF_MS;
+      if (prevError !== speakLive.errorMessage) {
+        renderSpeakLiveCard();
+      }
+    } finally {
+      speakLive.inFlight = false;
+      if (state.surface === 'speak' && !speakLive.approvalRequired && !speakLive.policyDenied) {
+        scheduleSpeakPoll(nextDelay);
+      }
+    }
+  }
+
+  function updateJumpButtonVisibility() {
+    if (!speakLive.jumpBtnEl) {
+      return;
+    }
+    speakLive.jumpBtnEl.classList.toggle('owo-hidden', speakLive.autoScroll);
+  }
+
+  function renderSpeakLiveCard() {
+    const host = speakLive.hostEl;
+    if (!host || !host.isConnected) {
+      return;
+    }
+    const prevScrollTop = speakLive.viewportEl ? speakLive.viewportEl.scrollTop : 0;
+    clear(host);
+
+    const focused = speakTab() === 'meeting';
+    const badge = speakSessionBadge(speakLive.mode);
+    const { card, body } = makeCard(
+      focused ? 'Live Meeting Transcript' : 'Live Transcript',
+      badge.label,
+      badge.kind
+    );
+
+    const toolbar = el('div', 'owo-transcript-toolbar');
+    const metaRow = el('div', 'owo-row');
+    const visibleTurns = speakLive.finals
+      .concat(Array.from(speakLive.partials.values()).sort((a, b) => a.seq - b.seq))
+      .filter((entry) => !speakLive.flaggedOnly || speakLive.flaggedSeqs.has(entry.seq));
+
+    if (speakLive.recordId) {
+      metaRow.appendChild(el('code', 'owo-mono', speakLive.recordId));
+    }
+    metaRow.appendChild(
+      el(
+        'span',
+        'owo-muted',
+        `${speakLive.finals.length} finalized${speakLive.flaggedSeqs.size > 0 ? ` · ${speakLive.flaggedSeqs.size} flagged` : ''}`
+      )
+    );
+    toolbar.appendChild(metaRow);
+
+    const actions = el('div', 'owo-row');
+    const flaggedBtn = el(
+      'button',
+      'owo-btn owo-btn-ghost owo-btn-sm',
+      speakLive.flaggedOnly ? 'Show all' : 'Flagged only'
+    );
+    flaggedBtn.type = 'button';
+    flaggedBtn.setAttribute('aria-pressed', String(speakLive.flaggedOnly));
+    flaggedBtn.addEventListener('click', () => {
+      speakLive.flaggedOnly = !speakLive.flaggedOnly;
+      renderSpeakLiveCard();
+    });
+    actions.appendChild(flaggedBtn);
+
+    const copyAllBtn = el('button', 'owo-btn owo-btn-sm', 'Copy all');
+    copyAllBtn.type = 'button';
+    copyAllBtn.addEventListener('click', () => {
+      const source = speakLive.flaggedOnly
+        ? speakLive.finals.filter((entry) => speakLive.flaggedSeqs.has(entry.seq))
+        : speakLive.finals;
+      if (source.length === 0) {
+        window.OwOUI.toast('No finalized transcript turns to copy yet.', 'warn');
+        return;
+      }
+      copyTranscriptText(source.map(formatTurnPlainText).join('\n'), `Copied ${source.length} transcript turns`);
+    });
+    actions.appendChild(copyAllBtn);
+
+    const jumpBtn = el('button', 'owo-btn owo-btn-primary owo-btn-sm', 'Jump to live');
+    jumpBtn.type = 'button';
+    jumpBtn.classList.toggle('owo-hidden', speakLive.autoScroll);
+    jumpBtn.addEventListener('click', () => {
+      speakLive.autoScroll = true;
+      if (speakLive.viewportEl) {
+        speakLive.viewportEl.scrollTop = speakLive.viewportEl.scrollHeight;
+      }
+      updateJumpButtonVisibility();
+    });
+    speakLive.jumpBtnEl = jumpBtn;
+    actions.appendChild(jumpBtn);
+
+    toolbar.appendChild(actions);
+    body.appendChild(toolbar);
+
+    if (speakLive.errorMessage) {
+      const notice = el('div', 'owo-status-row');
+      notice.appendChild(el('span', 'owo-muted', speakLive.errorMessage));
+      if (speakLive.approvalRequired) {
+        const noticeActions = el('div', 'owo-row');
+        const approveBtn = el('button', 'owo-btn owo-btn-primary owo-btn-sm', 'Review Approval');
+        approveBtn.type = 'button';
+        approveBtn.addEventListener('click', () => {
+          stopSpeakPolling();
+          state.surface = 'approve';
+          document.documentElement.dataset.owoSurface = 'approve';
+          renderNav();
+          refreshAll();
+        });
+        noticeActions.appendChild(approveBtn);
+        const retryBtn = el('button', 'owo-btn owo-btn-sm', 'Retry');
+        retryBtn.type = 'button';
+        retryBtn.addEventListener('click', () => {
+          speakLive.approvalRequired = false;
+          speakLive.errorMessage = null;
+          pollSpeakLive();
+        });
+        noticeActions.appendChild(retryBtn);
+        notice.appendChild(noticeActions);
+      } else if (speakLive.policyDenied) {
+        const retryBtn = el('button', 'owo-btn owo-btn-sm', 'Retry');
+        retryBtn.type = 'button';
+        retryBtn.addEventListener('click', () => {
+          speakLive.policyDenied = false;
+          speakLive.errorMessage = null;
+          pollSpeakLive();
+        });
+        notice.appendChild(retryBtn);
+      }
+      body.appendChild(notice);
+    }
+
+    const viewport = el(
+      'div',
+      focused ? 'owo-transcript-viewport owo-transcript-viewport--focused' : 'owo-transcript-viewport'
+    );
+    viewport.setAttribute('role', 'log');
+    viewport.setAttribute('aria-live', 'polite');
+
+    if (visibleTurns.length === 0) {
+      viewport.appendChild(
+        el(
+          'div',
+          'owo-empty',
+          speakLive.flaggedOnly
+            ? 'No flagged turns yet.'
+            : 'Listening for live speech turns from OwO Speak over control.sock. Start dictation or Meeting Mode to watch turns stream in real time.'
+        )
+      );
+    } else {
+      for (const entry of visibleTurns) {
+        const isFlagged = speakLive.flaggedSeqs.has(entry.seq);
+        const turn = el('article', 'owo-transcript-turn');
+        if (!entry.is_final) {
+          turn.classList.add('is-partial');
+        }
+        if (isFlagged) {
+          turn.classList.add('is-flagged');
+        }
+
+        const head = el('div', 'owo-transcript-turn-head');
+        const meta = el('div', 'owo-transcript-turn-meta');
+        meta.appendChild(el('span', speakerPillClass(entry.speaker), entry.speaker));
+        meta.appendChild(el('span', 'owo-transcript-time', formatTranscriptTime(entry.timestamp_ms)));
+        if (!entry.is_final) {
+          meta.appendChild(el('span', 'owo-pill owo-pill--thinking', 'live'));
+        }
+        head.appendChild(meta);
+
+        const turnActions = el('div', 'owo-transcript-turn-actions');
+        const copyBtn = el('button', 'owo-btn owo-btn-ghost owo-btn-sm', 'Copy');
+        copyBtn.type = 'button';
+        copyBtn.setAttribute('data-action', 'copy');
+        copyBtn.addEventListener('click', () => {
+          copyTranscriptText(formatTurnPlainText(entry), `Copied ${entry.speaker} turn`);
+        });
+        turnActions.appendChild(copyBtn);
+
+        const flagBtn = el('button', 'owo-btn owo-btn-ghost owo-btn-sm', isFlagged ? 'Flagged' : 'Flag');
+        flagBtn.type = 'button';
+        flagBtn.setAttribute('data-action', 'flag');
+        flagBtn.setAttribute('aria-pressed', String(isFlagged));
+        flagBtn.addEventListener('click', () => {
+          const nowFlagged = !speakLive.flaggedSeqs.has(entry.seq);
+          if (nowFlagged) {
+            speakLive.flaggedSeqs.add(entry.seq);
+          } else {
+            speakLive.flaggedSeqs.delete(entry.seq);
+          }
+          turn.classList.toggle('is-flagged', nowFlagged);
+          flagBtn.setAttribute('aria-pressed', String(nowFlagged));
+          flagBtn.textContent = nowFlagged ? 'Flagged' : 'Flag';
+          window.OwOUI.toast(
+            nowFlagged ? `Flagged turn #${entry.seq}` : `Unflagged turn #${entry.seq}`,
+            'ok'
+          );
+          if (speakLive.flaggedOnly && !nowFlagged) {
+            renderSpeakLiveCard();
+          }
+        });
+        turnActions.appendChild(flagBtn);
+
+        head.appendChild(turnActions);
+        turn.appendChild(head);
+        turn.appendChild(el('div', 'owo-transcript-text', entry.text));
+        viewport.appendChild(turn);
+      }
+    }
+
+    viewport.addEventListener('scroll', () => {
+      const atBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 24;
+      if (atBottom !== speakLive.autoScroll) {
+        speakLive.autoScroll = atBottom;
+        updateJumpButtonVisibility();
+      }
+    });
+
+    speakLive.viewportEl = viewport;
+    body.appendChild(viewport);
+    host.appendChild(card);
+
+    if (speakLive.autoScroll) {
+      viewport.scrollTop = viewport.scrollHeight;
+    } else {
+      viewport.scrollTop = prevScrollTop;
+    }
+  }
+
+  function renderSpeakSurface(container) {
+    const tab = speakTab();
+    const wrap = el('div', 'owo-stack');
+    wrap.setAttribute('data-owo-speak-tab', tab);
+
+    const seg = el('div', 'owo-segmented');
+    for (const item of SPEAK_TABS) {
+      const btn = el('button', 'owo-segment', item.label);
+      btn.type = 'button';
+      btn.setAttribute('aria-pressed', String(item.id === tab));
+      btn.addEventListener('click', () => {
+        window.location.hash = item.id === 'meeting' ? '#/meeting' : '#/overview';
+        renderMain();
+      });
+      seg.appendChild(btn);
+    }
+    wrap.appendChild(seg);
+
+    const liveHost = el('div', 'owo-stack');
+    speakLive.hostEl = liveHost;
+    wrap.appendChild(liveHost);
+    container.appendChild(wrap);
+
+    renderSpeakLiveCard();
+
+    if (tab !== 'meeting') {
+      renderProductSurface(container, 'speak');
+    }
+
+    if (!speakLive.inFlight && speakLive.timerId === null && !speakLive.approvalRequired && !speakLive.policyDenied) {
+      pollSpeakLive();
+    }
+  }
+
   function renderInstallSurface(container) {
     const { card, body } = makeCard('Modular 3-Zone Installer', 'Zone B1 -> B2 -> B3', 'working');
     body.appendChild(
@@ -1465,12 +2116,18 @@ const APP_JS: &str = r#"
     header.appendChild(el('p', '', meta.subtitle));
     main.appendChild(header);
 
+    if (state.surface !== 'speak') {
+      stopSpeakPolling();
+    }
     switch (state.surface) {
       case 'config':
         renderConfigSurface(main);
         break;
       case 'mux':
         renderMuxSurface(main);
+        break;
+      case 'speak':
+        renderSpeakSurface(main);
         break;
       case 'install':
         renderInstallSurface(main);
@@ -1537,7 +2194,7 @@ const APP_JS: &str = r#"
     wireTopbarActions();
     wireTabCloseAutoExit();
     window.addEventListener('hashchange', () => {
-      if (state.surface === 'mux') {
+      if (state.surface === 'mux' || state.surface === 'speak') {
         renderMain();
       }
     });
