@@ -511,6 +511,24 @@ fn uninstall_rejects_unknown_component_and_symlinks() {
         "preflight symlink rejection must happen before keychain/unlink"
     );
 
+    // Symlink at intermediate `runtime_dir/<component>` must also abort Tier-1 preflight.
+    let _ = fs::remove_file(&bin_link);
+    let runtime_link = paths.runtime_dir.join("print");
+    let _ = symlink(&decoy, &runtime_link);
+    let tier1_sym = run_uninstall(
+        &UninstallOptions {
+            component: "owo-print".into(),
+            purge_data: false,
+            dry_run: false,
+            assume_yes: true,
+            as_json: false,
+        },
+        &paths,
+        &ops,
+    );
+    assert!(tier1_sym.is_err());
+    assert!(ops.events().is_empty());
+
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -563,6 +581,13 @@ fn top_level_doctor_aggregates_config_sockets_and_mcp_readonly() {
     assert!(!bad.mcp.policy_valid);
     assert!(!bad.healthy);
     assert!(!bad.recommendations.is_empty());
+
+    // Dangling symlink at runtime_dir must be reported unhealthy (not treated as absent).
+    let dangling_runtime = root.join("dangling-runtime");
+    let _ = symlink(root.join("nonexistent-target"), &dangling_runtime);
+    let dangling_report = run_system_doctor(&paths.config_dir, &dangling_runtime, &paths.app_dirs);
+    assert!(!dangling_report.runtime_dir_ok);
+    assert!(!dangling_report.healthy);
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -650,7 +675,12 @@ fn cli_binary_dispatches_install_uninstall_and_doctor() {
             .to_string();
         assert_eq!(sha.len(), 64, "expected 64-hex sha256");
 
-        let out_dest = root.join("owo-print-installed.owo-pkg");
+        // Install into a standard 0755 directory (like ~/.local/bin) to verify `owo-fetch`'s
+        // 0700 staging directory is decoupled from the final destination directory mode.
+        let dest_dir_0755 = root.join("bin-0755");
+        assert!(fs::create_dir_all(&dest_dir_0755).is_ok());
+        assert!(fs::set_permissions(&dest_dir_0755, fs::Permissions::from_mode(0o755)).is_ok());
+        let out_dest = dest_dir_0755.join("owo-print-installed.owo-pkg");
         let stage = root.join("stage");
         let install_out = Command::new(bin)
             .env("OWO_FETCH_BIN", &sibling_fetch)

@@ -12,7 +12,7 @@
 
 use std::fs;
 use std::io::{self, IsTerminal, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use owo_config::{ensure_secure_dir, validate_no_traversal};
@@ -141,7 +141,7 @@ pub const COMPONENT_SPECS: [ComponentSpec; 9] = [
     ComponentSpec {
         id: "owo-mcp",
         app_bundle_name: None,
-        binary_names: &["owo"],
+        binary_names: &["owo-mcp"],
         bundle_id: "dev.constdecimalserrno.owo-mcp",
         launchd_label: None,
         overlay_toml: None,
@@ -303,16 +303,28 @@ impl SystemOps for RealSystemOps {
 
     fn bootout_launch_agent(&self, uid: u32, label: &str) -> Result<(), String> {
         let target = format!("gui/{uid}/{label}");
-        let _ = Command::new("/bin/launchctl")
+        // `launchctl bootout` returns non-zero (e.g. 3/113) when the agent is not loaded;
+        // only fail on spawn error if launchctl itself cannot be executed.
+        let output = Command::new("/bin/launchctl")
             .args(["bootout", &target])
-            .output();
+            .output()
+            .map_err(|e| format!("failed to execute /bin/launchctl: {e}"))?;
+        let _ = output.status;
         Ok(())
     }
 
     fn reset_tcc(&self, bundle_id: &str) -> Result<(), String> {
-        let _ = Command::new("/usr/bin/tccutil")
+        let output = Command::new("/usr/bin/tccutil")
             .args(["reset", "All", bundle_id])
-            .output();
+            .output()
+            .map_err(|e| format!("failed to execute /usr/bin/tccutil: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(format!(
+                "tccutil reset All {bundle_id} failed (exit {:?}): {stderr}",
+                output.status.code()
+            ));
+        }
         Ok(())
     }
 
@@ -326,13 +338,39 @@ impl SystemOps for RealSystemOps {
     }
 
     fn rename_atomic(&self, from: &Path, to: &Path) -> Result<(), String> {
-        fs::rename(from, to).map_err(|e| {
-            format!(
-                "atomic rename {} -> {} failed: {e}",
+        match fs::rename(from, to) {
+            Ok(()) => Ok(()),
+            Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
+                // Cross-filesystem fallback: copy to sibling temp in `to`'s parent, then atomic rename(2).
+                let parent = to
+                    .parent()
+                    .ok_or_else(|| format!("destination has no parent: {}", to.display()))?;
+                let sibling = parent.join(format!(".owo-commit-{}.tmp", std::process::id()));
+                refuse_if_symlink(&sibling)?;
+                fs::copy(from, &sibling).map_err(|e| {
+                    format!(
+                        "cross-device copy {} -> {} failed: {e}",
+                        from.display(),
+                        sibling.display()
+                    )
+                })?;
+                if let Err(rename_err) = fs::rename(&sibling, to) {
+                    let _ = fs::remove_file(&sibling);
+                    return Err(format!(
+                        "atomic rename {} -> {} failed: {rename_err}",
+                        sibling.display(),
+                        to.display()
+                    ));
+                }
+                let _ = fs::remove_file(from);
+                Ok(())
+            }
+            Err(err) => Err(format!(
+                "atomic rename {} -> {} failed: {err}",
                 from.display(),
                 to.display()
-            )
-        })
+            )),
+        }
     }
 
     fn current_uid(&self) -> u32 {
@@ -405,21 +443,11 @@ pub fn validate_safe_target_path(path: &Path, home_dir: &Path) -> Result<(), Str
     if !path.is_absolute() {
         return Err(format!("refusing non-absolute path: {}", path.display()));
     }
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(format!(
-            "refusing path with '..' traversal: {}",
-            path.display()
-        ));
-    }
     validate_no_traversal(path).map_err(|e| e.to_string())?;
     if path == Path::new("/") || path == home_dir {
         return Err(format!("refusing protected root path: {}", path.display()));
     }
-    if path == Path::new("/tmp")
-        || path.starts_with("/tmp")
-        || path == Path::new("/private/tmp")
-        || path.starts_with("/private/tmp")
-    {
+    if path.starts_with("/tmp") || path.starts_with("/private/tmp") {
         return Err(format!(
             "refusing world-writable /tmp path: {}",
             path.display()
@@ -428,14 +456,17 @@ pub fn validate_safe_target_path(path: &Path, home_dir: &Path) -> Result<(), Str
     Ok(())
 }
 
-/// Refuses any path whose `lstat` reveals a symlink (`O_NOFOLLOW` invariant).
+/// Refuses any path whose `lstat` reveals a symlink (`O_NOFOLLOW` invariant) or an unexpected
+/// stat error (failing closed on `ELOOP`, `EACCES`, `ENOTDIR`, etc.).
 pub fn refuse_if_symlink(path: &Path) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(format!("refusing symlink target: {}", path.display()));
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("refusing symlink target: {}", path.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("failed to lstat {}: {err}", path.display())),
     }
-    Ok(())
 }
 
 /// Executes the 3-Zone install pipeline (`Zone B1 -> Zone B2/B3 owo-fetch -> atomic rename(2)`).
@@ -494,8 +525,10 @@ pub fn run_install(
     validate_safe_target_path(&stage_dir, &paths.home_dir)?;
     refuse_if_symlink(&stage_dir)?;
 
-    let staged_out = dest_parent.join(format!(
-        ".owo-install-{}-{}.tmp",
+    // Place `owo-fetch`'s `--out` inside the `0700` `stage_dir` so `owo-fetch`'s strict `0700`
+    // parent-dir check succeeds even when `dest_parent` is a standard `0755`/`0775` install dir.
+    let staged_out = stage_dir.join(format!(
+        ".owo-verified-{}-{}.tmp",
         spec.id,
         std::process::id()
     ));
@@ -539,6 +572,7 @@ pub fn run_install(
     }
     if let Some(ref bundle) = opts.slsa_bundle {
         validate_no_traversal(bundle).map_err(|e| e.to_string())?;
+        refuse_if_symlink(bundle)?;
         fetch_args.push("--slsa-bundle".to_string());
         fetch_args.push(bundle.display().to_string());
     }
@@ -661,10 +695,17 @@ pub fn run_uninstall(
         }
     }
 
-    // Preflight: validate every candidate path and refuse symlinks BEFORE any state mutation.
+    // Preflight: validate every candidate and intermediate directory BEFORE any state mutation.
     refuse_if_symlink(&paths.launch_agents_dir)?;
     refuse_if_symlink(&paths.runtime_dir)?;
     refuse_if_symlink(&paths.config_dir)?;
+    refuse_if_symlink(&component_runtime_dir)?;
+    for dir in paths.app_dirs.iter().chain(paths.bin_dirs.iter()) {
+        refuse_if_symlink(dir)?;
+    }
+    if opts.purge_data && spec.id == "owo-control" {
+        refuse_if_symlink(&paths.config_dir.join("services"))?;
+    }
     if let Some(ref p) = plist_path {
         validate_safe_target_path(p, &paths.home_dir)?;
         refuse_if_symlink(p)?;
@@ -778,7 +819,10 @@ pub fn run_install_command(
     runtime_dir: &Path,
     args: &[String],
 ) -> Result<String, String> {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    if args.is_empty()
+        || args[0] == "help"
+        || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
         return Ok(install_usage().to_string());
     }
 
@@ -908,7 +952,10 @@ pub fn run_uninstall_command(
     runtime_dir: &Path,
     args: &[String],
 ) -> Result<String, String> {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    if args.is_empty()
+        || args[0] == "help"
+        || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
         return Ok(uninstall_usage().to_string());
     }
 

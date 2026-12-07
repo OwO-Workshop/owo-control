@@ -1,6 +1,8 @@
 //! Top-level read-only `owo doctor` aggregating config validation, `0600` socket/app
 //! discovery, and `owo mcp doctor` checks (`ADR-0004` compliant).
 
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use owo_config::{ConfigFile, ConfigStore, verify_dir_permissions};
@@ -50,8 +52,8 @@ pub fn run_system_doctor(
     // 1. Zone 1 config directory + schema validation.
     let mut validated_files: Vec<String> = Vec::new();
     let mut config_errors: Vec<ConfigCheckError> = Vec::new();
-    let config_dir_ok = if config_dir.exists() {
-        match verify_dir_permissions(config_dir) {
+    let config_dir_ok = match fs::symlink_metadata(config_dir) {
+        Ok(_) => match verify_dir_permissions(config_dir) {
             Ok(()) => true,
             Err(e) => {
                 config_errors.push(ConfigCheckError {
@@ -64,13 +66,25 @@ pub fn run_system_doctor(
                 ));
                 false
             }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            recommendations.push(format!(
+                "Create Zone 1 config dir with mode 0700: mkdir -m 700 -p {}",
+                config_dir.display()
+            ));
+            false
         }
-    } else {
-        recommendations.push(format!(
-            "Create Zone 1 config dir with mode 0700: mkdir -m 700 -p {}",
-            config_dir.display()
-        ));
-        false
+        Err(e) => {
+            config_errors.push(ConfigCheckError {
+                file: config_dir.display().to_string(),
+                error: e.to_string(),
+            });
+            recommendations.push(format!(
+                "Cannot inspect config dir {}: {e}",
+                config_dir.display()
+            ));
+            false
+        }
     };
 
     if config_dir_ok {
@@ -108,8 +122,8 @@ pub fn run_system_doctor(
     };
 
     // 2. Zone 2 runtime directory + OS-native discovery & 0600 socket probes.
-    let runtime_dir_ok = if runtime_dir.exists() {
-        match verify_dir_permissions(runtime_dir) {
+    let runtime_dir_ok = match fs::symlink_metadata(runtime_dir) {
+        Ok(_) => match verify_dir_permissions(runtime_dir) {
             Ok(()) => true,
             Err(e) => {
                 recommendations.push(format!(
@@ -118,9 +132,15 @@ pub fn run_system_doctor(
                 ));
                 false
             }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(e) => {
+            recommendations.push(format!(
+                "Cannot inspect runtime dir {}: {e}",
+                runtime_dir.display()
+            ));
+            false
         }
-    } else {
-        true
     };
 
     let discovery = discover_system(config_dir, runtime_dir, app_search_dirs);
