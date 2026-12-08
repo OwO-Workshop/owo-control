@@ -494,3 +494,60 @@ Content-Length: 2\r\n\r\n{{}}",
 
     Ok(())
 }
+
+#[test]
+fn cli_ui_first_run_bootstraps_policy_and_serves_valid_config() -> Result<(), Box<dyn Error>> {
+    let env = LauncherEnv::new("boot")?;
+    let policy_path = env.config_dir.join("mcp-policy.toml");
+    assert!(!policy_path.exists());
+
+    let out = env
+        .owo_cmd()
+        .args([
+            "ui",
+            "config",
+            "--browser",
+            "--no-open",
+            "--detach",
+            "--json",
+            "--idle-timeout-secs",
+            "60",
+        ])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "`owo ui config` failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // First-run `owo ui` must have auto-bootstrapped 0600 mcp-policy.toml.
+    let meta = fs::symlink_metadata(&policy_path)?;
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+    let payload: Value = serde_json::from_str(String::from_utf8(out.stdout)?.trim())?;
+    let url = payload["url"].as_str().ok_or("missing url")?;
+    let parsed = parse_loopback_url(url)?;
+
+    let cfg_req = format!(
+        "GET /api/config HTTP/1.1\r\n\
+Host: 127.0.0.1:{}\r\n\
+X-OwO-Token: {}\r\n\r\n",
+        parsed.port, parsed.token
+    );
+    let (cfg_status, cfg_resp) = send_tcp_request(parsed.port, &cfg_req)?;
+    assert_eq!(cfg_status, 200);
+    assert!(cfg_resp.contains("\"mcp_policy_valid\":true"));
+
+    let bye_req = format!(
+        "POST /api/bye HTTP/1.1\r\n\
+Host: 127.0.0.1:{}\r\n\
+Origin: http://127.0.0.1:{}\r\n\
+X-OwO-Token: {}\r\n\
+Content-Length: 2\r\n\r\n{{}}",
+        parsed.port, parsed.port, parsed.token
+    );
+    let (bye_status, _) = send_tcp_request(parsed.port, &bye_req)?;
+    assert_eq!(bye_status, 200);
+
+    Ok(())
+}

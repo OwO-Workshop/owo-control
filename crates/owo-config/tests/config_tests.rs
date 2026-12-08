@@ -1812,3 +1812,126 @@ fn owo_toml_updates_defaults_off_and_validates_strictly() -> Result<(), Box<dyn 
 
     Ok(())
 }
+
+#[test]
+fn mux_dispatch_and_speak_legacy_socket_toggle_validate_and_load() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("dispatch-speak")?;
+    let mux_toml = r#"
+schema_version = 1
+
+[dispatch]
+default_host = "local"
+default_agent = "claude"
+helper_agent = "claude"
+helper_model = "sonnet"
+"#;
+    let speak_toml = r#"
+schema_version = 1
+mux_control_socket_enabled = true
+
+[meetings]
+control_socket_enabled = true
+"#;
+    write_atomic_secure(&ConfigFile::Mux.path_in(&tmp.path), mux_toml.as_bytes())?;
+    write_atomic_secure(&ConfigFile::Speak.path_in(&tmp.path), speak_toml.as_bytes())?;
+
+    let store = ConfigStore::new(&tmp.path);
+    let (eff, _) = store.load_strict(None)?;
+    let mux = eff.mux.as_ref().ok_or("expected mux config")?;
+    assert_eq!(mux.dispatch["default_host"], "local");
+    assert_eq!(mux.dispatch["default_agent"], "claude");
+    assert_eq!(mux.dispatch["helper_agent"], "claude");
+    assert_eq!(mux.dispatch["helper_model"], "sonnet");
+
+    let speak = eff.speak.as_ref().ok_or("expected speak config")?;
+    assert_eq!(speak.mux_control_socket_enabled, Some(true));
+
+    let lkg = LkgConfigStore::new(&tmp.path, None);
+    let snap = lkg.current()?;
+    assert!(lkg.diagnostics()?.is_empty());
+    assert!(snap.mux.is_some());
+    assert!(snap.speak.is_some());
+    Ok(())
+}
+
+#[test]
+fn bootstrap_ui_config_dir_bootstraps_policy_tightens_0644_migrates_schema_and_refuses_symlinks()
+-> Result<(), Box<dyn Error>> {
+    use owo_config::bootstrap_ui_config_dir;
+
+    // 1. Fresh directory auto-bootstraps 0600 mcp-policy.toml with safe Pillar 2 + Pillar 6 defaults.
+    let fresh = TempDir::new("ui-boot-fresh")?;
+    let report = bootstrap_ui_config_dir(&fresh.path)?;
+    assert!(report.created_mcp_policy);
+    let policy_path = ConfigFile::McpPolicy.path_in(&fresh.path);
+    let mode = fs::symlink_metadata(&policy_path)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let store = ConfigStore::new(&fresh.path);
+    let (eff, _) = store.load_strict(None)?;
+    assert!(eff.mcp_policy_valid);
+    assert_eq!(eff.mcp_policy.default_action, PolicyTier::Off);
+    assert_eq!(
+        eff.mcp_policy.effective_tier("control", None),
+        PolicyTier::PromptUser
+    );
+    assert_eq!(
+        eff.mcp_policy.effective_tier("speak", None),
+        PolicyTier::Off
+    );
+    assert_eq!(
+        eff.mcp_policy.effective_tier("print", None),
+        PolicyTier::ReadOnly
+    );
+
+    // Second run is a clean no-op.
+    let report2 = bootstrap_ui_config_dir(&fresh.path)?;
+    assert!(!report2.created_mcp_policy);
+    assert!(!report2.tightened_dir);
+    assert!(report2.tightened_files.is_empty());
+    assert!(report2.migrated_schema_files.is_empty());
+
+    // 2. Legacy 0755 dir + 0644 owo.toml missing schema_version + symlinked speak.toml.
+    let legacy = TempDir::new("ui-boot-legacy")?;
+    fs::set_permissions(&legacy.path, fs::Permissions::from_mode(0o755))?;
+    let owo_path = ConfigFile::Owo.path_in(&legacy.path);
+    fs::write(&owo_path, "# user comment\n[theme]\npreset = \"nord\"\n")?;
+    fs::set_permissions(&owo_path, fs::Permissions::from_mode(0o644))?;
+
+    let outside = legacy.path.join("outside.toml");
+    fs::write(&outside, "schema_version = 1\n")?;
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o644))?;
+    let speak_link = ConfigFile::Speak.path_in(&legacy.path);
+    std::os::unix::fs::symlink(&outside, &speak_link)?;
+
+    let leg_report = bootstrap_ui_config_dir(&legacy.path)?;
+    assert!(leg_report.tightened_dir);
+    assert!(leg_report.created_mcp_policy);
+    assert!(leg_report.tightened_files.iter().any(|f| f == "owo.toml"));
+    assert!(
+        leg_report
+            .migrated_schema_files
+            .iter()
+            .any(|f| f == "owo.toml")
+    );
+    assert_eq!(
+        fs::symlink_metadata(&legacy.path)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&owo_path)?.permissions().mode() & 0o777,
+        0o600
+    );
+    let migrated_owo = fs::read_to_string(&owo_path)?;
+    assert!(migrated_owo.starts_with("schema_version = 1\n"));
+    assert!(migrated_owo.contains("# user comment"));
+    assert!(migrated_owo.contains("preset = \"nord\""));
+
+    // Symlink target must NOT have been touched or chmod'd.
+    assert_eq!(
+        fs::symlink_metadata(&outside)?.permissions().mode() & 0o777,
+        0o644
+    );
+
+    Ok(())
+}

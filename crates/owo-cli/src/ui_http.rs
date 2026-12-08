@@ -15,6 +15,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use owo_config::bootstrap_ui_config_dir;
 use owo_ipc::{IpcError, UnixIpcListener, verify_socket_file};
 use serde_json::json;
 
@@ -395,6 +396,10 @@ pub fn run_ui_command(
         i += 1;
     }
 
+    if let Err(err) = bootstrap_ui_config_dir(config_dir) {
+        eprintln!("owo ui: config bootstrap skipped: {err}");
+    }
+
     if !force_browser
         && !no_open
         && try_open_in_mux_path(target.surface, target.path.as_deref(), runtime_dir)
@@ -568,6 +573,10 @@ fn run_serve_socket(
             }
         }
         i += 1;
+    }
+
+    if let Err(err) = bootstrap_ui_config_dir(config_dir) {
+        eprintln!("owo ui serve-socket: config bootstrap skipped: {err}");
     }
 
     let state = UiAppState::new(

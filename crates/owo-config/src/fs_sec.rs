@@ -110,6 +110,138 @@ pub fn ensure_secure_dir(dir: &Path) -> Result<(), ConfigError> {
     }
 }
 
+/// Tightens an existing non-symlink directory owned by `geteuid()` from legacy modes (e.g. `0755`)
+/// to `0700`. Returns `Ok(true)` if permissions were tightened, `Ok(false)` if already `0700` or absent.
+/// Refuses symlinks and directories owned by another user.
+pub fn tighten_dir_permissions(dir: &Path) -> Result<bool, ConfigError> {
+    validate_no_traversal(dir)?;
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: dir.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(ConfigError::SymlinkRefused(dir.to_path_buf()));
+    }
+    if !meta.is_dir() {
+        return Err(ConfigError::InvalidPath {
+            path: dir.display().to_string(),
+            reason: "expected directory".into(),
+        });
+    }
+    let expected_uid = current_euid();
+    let uid = meta.uid();
+    let mode = meta.mode() & 0o7777;
+    if uid != expected_uid {
+        return Err(ConfigError::InsecurePermissions {
+            path: dir.to_path_buf(),
+            mode,
+            uid,
+            expected_uid,
+            reason: "directory is not owned by the current effective user".into(),
+        });
+    }
+    if mode & 0o077 == 0 {
+        return Ok(false);
+    }
+    let c_path = path_to_cstring(dir)?;
+    // SAFETY: `c_path` is a valid NUL-terminated C string; O_DIRECTORY | O_NOFOLLOW avoids TOCTOU symlinks.
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(ConfigError::SymlinkRefused(dir.to_path_buf()));
+        }
+        return Err(ConfigError::Io {
+            path: dir.to_path_buf(),
+            source: err,
+        });
+    }
+    // SAFETY: `raw_fd` is a newly opened, valid directory descriptor owned here.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    // SAFETY: `owned.as_raw_fd()` is an open directory fd.
+    if unsafe { libc::fchmod(owned.as_raw_fd(), 0o700) } != 0 {
+        return Err(ConfigError::Io {
+            path: dir.to_path_buf(),
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    Ok(true)
+}
+
+/// Tightens an existing non-symlink regular file owned by `geteuid()` from legacy modes (e.g. `0644`)
+/// to `0600` via `O_NOFOLLOW` + `fchmod`. Returns `Ok(true)` if tightened, `Ok(false)` if already `0600`
+/// or absent. Refuses symlinks and files owned by another user.
+pub fn tighten_file_permissions(path: &Path) -> Result<bool, ConfigError> {
+    validate_no_traversal(path)?;
+    let c_path = path_to_cstring(path)?;
+    // SAFETY: `c_path` is a valid NUL-terminated C string; O_NOFOLLOW refuses symlinks without TOCTOU.
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(ConfigError::SymlinkRefused(path.to_path_buf()));
+        }
+        return Err(ConfigError::Io {
+            path: path.to_path_buf(),
+            source: err,
+        });
+    }
+    // SAFETY: `raw_fd` is a newly opened, valid fd owned exclusively here.
+    let file = unsafe { File::from_raw_fd(raw_fd) };
+    let meta = file.metadata().map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(ConfigError::InvalidPath {
+            path: path.display().to_string(),
+            reason: "config target is not a regular file".into(),
+        });
+    }
+    let expected_uid = current_euid();
+    let uid = meta.uid();
+    let mode = meta.mode() & 0o7777;
+    if uid != expected_uid {
+        return Err(ConfigError::InsecurePermissions {
+            path: path.to_path_buf(),
+            mode,
+            uid,
+            expected_uid,
+            reason: "file is not owned by the current effective user".into(),
+        });
+    }
+    if mode & 0o077 == 0 {
+        return Ok(false);
+    }
+    // SAFETY: `file.as_raw_fd()` is an open regular file descriptor owned by `file`.
+    if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+        return Err(ConfigError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    Ok(true)
+}
+
 fn path_to_cstring(path: &Path) -> Result<CString, ConfigError> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| ConfigError::InvalidPath {
         path: path.display().to_string(),
