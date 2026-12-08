@@ -963,6 +963,100 @@ fn theme_set_and_config_set_propagate_to_running_mux_and_succeed_when_offline()
     Ok(())
 }
 
+/// Fake OwO Speak `control.sock`: reads one NDJSON request per reply in `replies`, writes back
+/// the JSON reply line, and returns every request received.
+fn spawn_fake_speak_theme_socket(
+    sock: &Path,
+    replies: Vec<Value>,
+) -> Result<FakeMuxHandle, Box<dyn Error>> {
+    let listener = UnixIpcListener::bind(sock)?;
+    Ok(thread::spawn(move || {
+        let mut seen = Vec::new();
+        for reply in replies {
+            let (stream, _peer) = listener.accept_verified().map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut line)
+                .map_err(|e| e.to_string())?;
+            let req: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+            (&stream)
+                .write_all(format!("{reply}\n").as_bytes())
+                .map_err(|e| e.to_string())?;
+            seen.push(req);
+        }
+        Ok(seen)
+    }))
+}
+
+#[test]
+fn theme_set_and_config_set_propagate_to_running_speak_and_succeed_when_offline()
+-> Result<(), Box<dyn Error>> {
+    // 1. Running Speak receives `{"op":"theme.set","preset":"<canonical>"}`; Speak errors never fail the write.
+    let env = ShortEnv::new("sp")?;
+    point_mux_toml_at(&env, &env.runtime_dir.join("no-mux.sock"))?;
+    let speak_sock = env.runtime_dir.join("speak").join("control.sock");
+    let fake = spawn_fake_speak_theme_socket(
+        &speak_sock,
+        vec![
+            json!({ "ok": true }),
+            json!({ "ok": true }),
+            json!({ "ok": false, "error": "speak busy" }),
+        ],
+    )?;
+    let state = env.ui_state();
+
+    let via_theme = state.dispatch_api(ApiEndpoint::ThemeSet, br#"{"preset":"nord"}"#);
+    assert_eq!(via_theme.status, 200, "{}", via_theme.body);
+    assert_eq!(via_theme.body["active_preset"], "nord");
+    assert_eq!(state.current_theme_preset(), "nord");
+
+    let via_config = state.dispatch_api(
+        ApiEndpoint::ConfigSet,
+        br#"{"file":"owo","key":"theme.preset","value":"tokyo-night"}"#,
+    );
+    assert_eq!(via_config.status, 200, "{}", via_config.body);
+    assert_eq!(via_config.body["value"], "tokyo_night");
+    assert_eq!(state.current_theme_preset(), "tokyo_night");
+
+    let speak_err = state.dispatch_api(ApiEndpoint::ThemeSet, br#"{"preset":"gruvbox"}"#);
+    assert_eq!(speak_err.status, 200, "{}", speak_err.body);
+    assert_eq!(state.current_theme_preset(), "gruvbox");
+
+    let seen = fake.join().map_err(|_| "fake speak panicked")??;
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0], json!({ "op": "theme.set", "preset": "nord" }));
+    assert_eq!(
+        seen[1],
+        json!({ "op": "theme.set", "preset": "tokyo_night" })
+    );
+    assert_eq!(seen[2], json!({ "op": "theme.set", "preset": "gruvbox" }));
+
+    // 2. Offline Speak (missing control.sock) still writes owo.toml and returns 200 OK.
+    let offline_env = ShortEnv::new("so")?;
+    point_mux_toml_at(&offline_env, &offline_env.runtime_dir.join("no-mux.sock"))?;
+    let offline_state = offline_env.ui_state();
+
+    let off_theme =
+        offline_state.dispatch_api(ApiEndpoint::ThemeSet, br#"{"preset":"catppuccin"}"#);
+    assert_eq!(off_theme.status, 200, "{}", off_theme.body);
+    assert_eq!(offline_state.current_theme_preset(), "catppuccin");
+
+    let off_config = offline_state.dispatch_api(
+        ApiEndpoint::ConfigSet,
+        br#"{"file":"owo","key":"theme.preset","value":"midnight"}"#,
+    );
+    assert_eq!(off_config.status, 200, "{}", off_config.body);
+    assert_eq!(offline_state.current_theme_preset(), "midnight");
+
+    // 3. Embedded UI bundle wires cross-tab BroadcastChannel + storage theme sync.
+    let app_js = std::str::from_utf8(embedded_asset("app.js").ok_or("missing app.js")?.bytes)?;
+    assert!(app_js.contains("BroadcastChannel"));
+    assert!(app_js.contains("'owo-theme'"));
+    assert!(app_js.contains("addEventListener('storage'"));
+
+    Ok(())
+}
+
 #[test]
 fn guard_routes_only_allowlisted_mux_tools() {
     let tok = "0123456789abcdef0123456789abcdef";
