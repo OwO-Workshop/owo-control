@@ -520,7 +520,8 @@ impl UiAppState {
         };
 
         let key = req.key.trim();
-        let value = if file == ConfigFile::Owo && key == "theme.preset" {
+        let is_theme_preset = file == ConfigFile::Owo && key == "theme.preset";
+        let value = if is_theme_preset {
             match normalize_theme_preset(raw_val) {
                 Some(norm) => norm.to_string(),
                 None => return ApiReply::err(400, format!("unknown theme preset '{raw_val}'")),
@@ -530,12 +531,17 @@ impl UiAppState {
         };
 
         match set_config_key(&self.config_dir, file, key, &value) {
-            Ok(_) => ApiReply::ok(json!({
-                "ok": true,
-                "file": file.filename(),
-                "key": key,
-                "value": value,
-            })),
+            Ok(_) => {
+                if is_theme_preset {
+                    self.propagate_theme_to_mux(&value);
+                }
+                ApiReply::ok(json!({
+                    "ok": true,
+                    "file": file.filename(),
+                    "key": key,
+                    "value": value,
+                }))
+            }
             Err(err) => ApiReply::err(400, err.to_string()),
         }
     }
@@ -688,6 +694,13 @@ impl UiAppState {
         }))
     }
 
+    /// Best-effort push of a canonical theme preset to a running OwO Mux over `control.sock`.
+    fn propagate_theme_to_mux(&self, preset: &str) {
+        if let Ok(payload) = serde_json::to_vec(&json!({ "theme_preset": preset })) {
+            let _ = self.handle_mux_tool("update_settings", &payload);
+        }
+    }
+
     fn handle_theme_set(&self, body_bytes: &[u8]) -> ApiReply {
         let req: ThemeSetBody = match serde_json::from_slice(body_bytes) {
             Ok(v) => v,
@@ -697,10 +710,13 @@ impl UiAppState {
             return ApiReply::err(400, format!("unknown theme preset '{}'", req.preset));
         };
         match set_config_key(&self.config_dir, ConfigFile::Owo, "theme.preset", preset) {
-            Ok(_) => ApiReply::ok(json!({
-                "ok": true,
-                "active_preset": preset,
-            })),
+            Ok(_) => {
+                self.propagate_theme_to_mux(preset);
+                ApiReply::ok(json!({
+                    "ok": true,
+                    "active_preset": preset,
+                }))
+            }
             Err(err) => ApiReply::err(400, err.to_string()),
         }
     }

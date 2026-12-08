@@ -893,6 +893,77 @@ fn mux_tool_reports_missing_mux_socket_as_503() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn theme_set_and_config_set_propagate_to_running_mux_and_succeed_when_offline()
+-> Result<(), Box<dyn Error>> {
+    // 1. Running Mux receives `update_settings` with canonical `theme_preset`; Mux RPC errors never fail the write.
+    let env = ShortEnv::new("tp")?;
+    let sock = env.root.join("mux").join("c.sock");
+    point_mux_toml_at(&env, &sock)?;
+    let fake = spawn_fake_mux(
+        &sock,
+        vec![
+            Ok(json!({ "updated": true })),
+            Ok(json!({ "updated": true })),
+            Err((-32603, "mux busy")),
+        ],
+    )?;
+    let state = env.ui_state();
+
+    let via_theme = state.dispatch_api(ApiEndpoint::ThemeSet, br#"{"preset":"nord"}"#);
+    assert_eq!(via_theme.status, 200, "{}", via_theme.body);
+    assert_eq!(via_theme.body["active_preset"], "nord");
+    assert_eq!(state.current_theme_preset(), "nord");
+
+    let via_config = state.dispatch_api(
+        ApiEndpoint::ConfigSet,
+        br#"{"file":"owo","key":"theme.preset","value":"tokyo-night"}"#,
+    );
+    assert_eq!(via_config.status, 200, "{}", via_config.body);
+    assert_eq!(via_config.body["value"], "tokyo_night");
+    assert_eq!(state.current_theme_preset(), "tokyo_night");
+
+    let mux_rpc_err = state.dispatch_api(ApiEndpoint::ThemeSet, br#"{"preset":"gruvbox"}"#);
+    assert_eq!(mux_rpc_err.status, 200, "{}", mux_rpc_err.body);
+    assert_eq!(state.current_theme_preset(), "gruvbox");
+
+    let seen = fake.join().map_err(|_| "fake mux panicked")??;
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0]["method"], "ctl/call");
+    assert_eq!(
+        seen[0]["params"],
+        json!({ "name": "update_settings", "arguments": { "theme_preset": "nord" } })
+    );
+    assert_eq!(
+        seen[1]["params"],
+        json!({ "name": "update_settings", "arguments": { "theme_preset": "tokyo_night" } })
+    );
+    assert_eq!(
+        seen[2]["params"],
+        json!({ "name": "update_settings", "arguments": { "theme_preset": "gruvbox" } })
+    );
+
+    // 2. Offline Mux (missing control.sock) still writes owo.toml and returns 200 OK.
+    let offline_env = ShortEnv::new("to")?;
+    let missing_sock = offline_env.runtime_dir.join("gone.sock");
+    point_mux_toml_at(&offline_env, &missing_sock)?;
+    let offline_state = offline_env.ui_state();
+
+    let off_theme =
+        offline_state.dispatch_api(ApiEndpoint::ThemeSet, br#"{"preset":"catppuccin"}"#);
+    assert_eq!(off_theme.status, 200, "{}", off_theme.body);
+    assert_eq!(offline_state.current_theme_preset(), "catppuccin");
+
+    let off_config = offline_state.dispatch_api(
+        ApiEndpoint::ConfigSet,
+        br#"{"file":"owo","key":"theme.preset","value":"midnight"}"#,
+    );
+    assert_eq!(off_config.status, 200, "{}", off_config.body);
+    assert_eq!(offline_state.current_theme_preset(), "midnight");
+
+    Ok(())
+}
+
+#[test]
 fn guard_routes_only_allowlisted_mux_tools() {
     let tok = "0123456789abcdef0123456789abcdef";
     let mode = TransportMode::Loopback {
