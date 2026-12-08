@@ -33,6 +33,102 @@ use crate::ui_http::try_open_in_mux;
 const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_HARNESS_DOC_BYTES: usize = 64 * 1024;
 const EXTERNAL_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+const EMBEDDED_SPEC_VERSION: &str = include_str!("../../../.owo-spec/SPEC_VERSION");
+
+/// Static allowlist of compile-time embedded `.owo-spec/` docs (zero filesystem or network I/O).
+const EMBEDDED_SPEC_DOCS: &[(&str, &str)] = &[
+    ("CHARTER.md", include_str!("../../../.owo-spec/CHARTER.md")),
+    (
+        "products/README.md",
+        include_str!("../../../.owo-spec/products/README.md"),
+    ),
+    (
+        "products/owo-control.md",
+        include_str!("../../../.owo-spec/products/owo-control.md"),
+    ),
+    (
+        "products/owo-hardware.md",
+        include_str!("../../../.owo-spec/products/owo-hardware.md"),
+    ),
+    (
+        "products/owo-harness.md",
+        include_str!("../../../.owo-spec/products/owo-harness.md"),
+    ),
+    (
+        "products/owo-macros.md",
+        include_str!("../../../.owo-spec/products/owo-macros.md"),
+    ),
+    (
+        "products/owo-maker.md",
+        include_str!("../../../.owo-spec/products/owo-maker.md"),
+    ),
+    (
+        "products/owo-mux.md",
+        include_str!("../../../.owo-spec/products/owo-mux.md"),
+    ),
+    (
+        "products/owo-print.md",
+        include_str!("../../../.owo-spec/products/owo-print.md"),
+    ),
+    (
+        "products/owo-speak.md",
+        include_str!("../../../.owo-spec/products/owo-speak.md"),
+    ),
+    (
+        "schemas/v1/hardware.schema.json",
+        include_str!("../../../.owo-spec/schemas/v1/hardware.schema.json"),
+    ),
+    (
+        "schemas/v1/harness.schema.json",
+        include_str!("../../../.owo-spec/schemas/v1/harness.schema.json"),
+    ),
+    (
+        "schemas/v1/macros.schema.json",
+        include_str!("../../../.owo-spec/schemas/v1/macros.schema.json"),
+    ),
+    (
+        "schemas/v1/maker.schema.json",
+        include_str!("../../../.owo-spec/schemas/v1/maker.schema.json"),
+    ),
+    (
+        "schemas/v1/mcp-policy.schema.json",
+        include_str!("../../../.owo-spec/schemas/v1/mcp-policy.schema.json"),
+    ),
+    (
+        "schemas/v1/mux.schema.json",
+        include_str!("../../../.owo-spec/schemas/v1/mux.schema.json"),
+    ),
+    (
+        "schemas/v1/owo.schema.json",
+        include_str!("../../../.owo-spec/schemas/v1/owo.schema.json"),
+    ),
+    (
+        "schemas/v1/print.schema.json",
+        include_str!("../../../.owo-spec/schemas/v1/print.schema.json"),
+    ),
+    (
+        "schemas/v1/speak.schema.json",
+        include_str!("../../../.owo-spec/schemas/v1/speak.schema.json"),
+    ),
+];
+
+fn spec_doc_title(key: &str, content: &str) -> String {
+    if key.ends_with(".md") {
+        if let Some(first) = content.lines().find(|l| !l.trim().is_empty()) {
+            let trimmed = first.trim_start_matches('#').trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    } else if key.ends_with(".json")
+        && let Ok(val) = serde_json::from_str::<Value>(content)
+        && let Some(title) = val.get("title").and_then(Value::as_str)
+        && !title.is_empty()
+    {
+        return title.to_string();
+    }
+    key.to_string()
+}
 
 /// Options configuring an `owo mcp` gateway instance.
 #[derive(Debug, Clone)]
@@ -544,6 +640,49 @@ impl McpGateway {
                     is_error: false,
                 })
             }
+            "read_spec" => match args.get("doc") {
+                None | Some(Value::Null) => {
+                    let docs: Vec<Value> = EMBEDDED_SPEC_DOCS
+                        .iter()
+                        .map(|(key, content)| {
+                            json!({
+                                "doc": key,
+                                "title": spec_doc_title(key, content),
+                                "bytes": content.len(),
+                            })
+                        })
+                        .collect();
+                    let payload = json!({
+                        "spec_version": EMBEDDED_SPEC_VERSION.trim(),
+                        "docs": docs,
+                    });
+                    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                    Ok(ToolCallResult {
+                        content: vec![ToolContent::text(text)],
+                        is_error: false,
+                    })
+                }
+                Some(Value::String(key)) => {
+                    let Some((_, content)) = EMBEDDED_SPEC_DOCS.iter().find(|(k, _)| k == key)
+                    else {
+                        return Err(format!(
+                            "unknown spec doc '{key}'; omit 'doc' to list available spec docs"
+                        ));
+                    };
+                    let payload = json!({
+                        "doc": key,
+                        "title": spec_doc_title(key, content),
+                        "bytes": content.len(),
+                        "content": content,
+                    });
+                    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                    Ok(ToolCallResult {
+                        content: vec![ToolContent::text(text)],
+                        is_error: false,
+                    })
+                }
+                Some(_) => Err("argument 'doc' must be a string or null".to_string()),
+            },
             "get_config" => {
                 let val = match args.get("key").and_then(Value::as_str) {
                     Some(key) => get_effective_key(effective, key).map_err(|e| e.to_string())?,
@@ -1292,6 +1431,28 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
             },
             backend: ToolBackend::BuiltinControl {
                 action: "get_status",
+                tier,
+            },
+        },
+        ResolvedTool {
+            wire_name: "owo_control_read_spec".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_read_spec".into(),
+                description: "List or read compile-time embedded .owo-spec ecosystem docs (CHARTER.md, products/*.md, schemas/v1/*.schema.json). Omit 'doc' or pass null to list available keys, titles, and sizes; pass 'doc' to read a specific document (read-only, zero filesystem/network I/O).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "doc": {
+                            "type": ["string", "null"],
+                            "description": "Optional embedded spec doc key (e.g. 'CHARTER.md', 'products/owo-mux.md', 'schemas/v1/mux.schema.json'). Omit or pass null to list available docs."
+                        }
+                    },
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "read_spec",
                 tier,
             },
         },
