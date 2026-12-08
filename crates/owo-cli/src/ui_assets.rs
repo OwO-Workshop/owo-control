@@ -1536,7 +1536,7 @@ const APP_JS: &str = r#"
     const agents = makeCard('Agents, Keep Alive & Developer');
     const agrid = el('div', 'owo-form-grid');
     agrid.appendChild(muxToggle('Dangerously skip permissions', s.dangerously_skip_permissions, (v) => muxSet({ 'dangerously_skip_permissions': v }, 'skip permissions')));
-    agrid.appendChild(muxToggle('Confirm before closing a Session', s.confirm_close_session, (v) => muxSet({ 'confirm_close_session': v }, 'confirm close')));
+    agrid.appendChild(muxToggle('Hold × to close a Session', s.confirm_close_session, (v) => muxSet({ 'confirm_close_session': v }, 'hold to close')));
     agrid.appendChild(muxToggle('Keep Alive (prevent sleep)', s.keep_alive_enabled, (v) =>
       muxRun('update_settings', { 'keep_alive_enabled': v }, 'Saved Keep Alive', ['settings', 'keepAlive'])));
     agrid.appendChild(muxToggle('Debug Mode', s.debug_mode, (v) => muxSet({ 'debug_mode': v }, 'Debug Mode')));
