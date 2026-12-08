@@ -2614,3 +2614,117 @@ allow_firmware_flash = false
     let _ = hw_handle.join();
     Ok(())
 }
+
+#[test]
+fn mcp_control_read_spec_lists_reads_and_rejects_traversal() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("readspec")?;
+    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let policy_toml = r#"schema_version = 1
+default_action = "off"
+
+[services.control]
+mode = "read-only"
+
+[audit]
+enabled = false
+"#;
+    write_atomic_secure(&policy_path, policy_toml.as_bytes())?;
+
+    let gw = McpGateway::new(McpOptions {
+        config_dir: env.config_dir.clone(),
+        runtime_dir: env.runtime_dir.clone(),
+        services_filter: Vec::new(),
+        profile: None,
+        watch_kqueue: false,
+    });
+
+    let responses = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "owo_control_read_spec", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "owo_control_read_spec", "arguments": {"doc": null}}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "owo_control_read_spec", "arguments": {"doc": "CHARTER.md"}}}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "owo_control_read_spec", "arguments": {"doc": "products/owo-mux.md"}}}),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "owo_control_read_spec", "arguments": {"doc": "schemas/v1/mux.schema.json"}}}),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "owo_control_read_spec", "arguments": {"doc": "NONEXISTENT.md"}}}),
+            json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "owo_control_read_spec", "arguments": {"doc": "../Cargo.toml"}}}),
+            json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "owo_control_read_spec", "arguments": {"doc": "products/../../etc/passwd"}}}),
+            json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "owo_control_read_spec", "arguments": {"doc": "/etc/passwd"}}}),
+            json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "owo_control_read_spec", "arguments": {"doc": 123}}}),
+        ],
+    )?;
+
+    // 1. tools/list exposes owo_control_read_spec under read-only control tier.
+    let tools = responses[0]["result"]["tools"]
+        .as_array()
+        .ok_or("expected tools array")?;
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == json!("owo_control_read_spec")),
+        "missing owo_control_read_spec in tools/list"
+    );
+
+    // 2 & 3. Listing mode (omitted doc or doc: null) returns available keys, titles, and byte sizes.
+    for idx in [1_usize, 2] {
+        assert_eq!(responses[idx]["result"]["isError"], json!(false));
+        let text = responses[idx]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing listing text")?;
+        let payload: Value = serde_json::from_str(text)?;
+        let docs = payload["docs"].as_array().ok_or("missing docs array")?;
+        assert!(docs.len() >= 19, "expected all embedded spec docs");
+        for required_key in [
+            "CHARTER.md",
+            "products/owo-mux.md",
+            "schemas/v1/mux.schema.json",
+        ] {
+            let entry = docs
+                .iter()
+                .find(|d| d["doc"] == json!(required_key))
+                .ok_or_else(|| format!("missing {required_key} in listing"))?;
+            assert!(
+                entry["title"].as_str().is_some_and(|t| !t.is_empty()),
+                "missing title for {required_key}"
+            );
+            assert!(
+                entry["bytes"].as_u64().is_some_and(|b| b > 0),
+                "missing positive byte size for {required_key}"
+            );
+        }
+    }
+
+    // 4-6. Reading known embedded docs returns { doc, content } with expected text.
+    let expected_reads = [
+        (3_usize, "CHARTER.md", "The OwO Line"),
+        (4_usize, "products/owo-mux.md", "OwO Mux"),
+        (5_usize, "schemas/v1/mux.schema.json", "\"$schema\""),
+    ];
+    for (idx, doc_key, needle) in expected_reads {
+        assert_eq!(responses[idx]["result"]["isError"], json!(false));
+        let text = responses[idx]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing doc text")?;
+        let payload: Value = serde_json::from_str(text)?;
+        assert_eq!(payload["doc"], json!(doc_key));
+        let content = payload["content"].as_str().ok_or("missing content string")?;
+        assert!(
+            content.contains(needle),
+            "expected {doc_key} content to contain {needle}"
+        );
+    }
+
+    // 7-11. Unknown keys, traversal attempts, and invalid types fail cleanly with isError: true.
+    for (offset, resp) in responses[6..=10].iter().enumerate() {
+        assert_eq!(
+            resp["result"]["isError"],
+            json!(true),
+            "expected error for response index {}: {:?}",
+            offset + 6,
+            resp
+        );
+    }
+
+    Ok(())
+}
