@@ -5,7 +5,10 @@ use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue};
 
 use crate::effective::EffectiveConfig;
 use crate::error::ConfigError;
-use crate::fs_sec::{DirFlock, FileFingerprint, read_secure_string, write_atomic_secure_locked};
+use crate::fs_sec::{
+    DirFlock, FileFingerprint, read_secure_string, tighten_dir_permissions,
+    tighten_file_permissions, write_atomic_secure_locked,
+};
 use crate::model::{MuxAppPreset, validate_mux_app_id, validate_mux_app_preset};
 use crate::paths::ConfigFile;
 use crate::schema::parse_and_validate_toml;
@@ -361,4 +364,113 @@ fn lookup_json_path(
             .ok_or_else(|| ConfigError::InvalidKey(full_path.to_string()))?;
     }
     Ok(cur.clone())
+}
+
+/// Safe first-run `mcp-policy.toml` auto-bootstrapped by `owo ui` (CHARTER.md Pillar 6).
+///
+/// Keeps `default_action = "off"` and `speak = "off"` (Pillar 2), `control = "prompt-user"`
+/// (Pillar 5), and everyday product surfaces at `read-only` so `owo ui` works out of the box.
+pub const DEFAULT_MCP_POLICY_TOML: &str = r#"# OwO Unified MCP Policy (auto-bootstrapped by `owo ui`, mode 0600)
+schema_version = 1
+default_action = "off"
+
+[services.control]
+mode = "prompt-user"
+
+[services.config]
+mode = "read-only"
+
+[services.mux]
+mode = "read-only"
+
+[services.speak]
+mode = "off"
+
+[services.hardware]
+mode = "read-only"
+
+[services.macros]
+mode = "read-only"
+
+[services.print]
+mode = "read-only"
+
+[services.maker]
+mode = "read-only"
+
+[services.harness]
+mode = "read-only"
+"#;
+
+/// Summary of self-healing first-run / upgrade actions performed by [`bootstrap_ui_config_dir`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BootstrapReport {
+    pub tightened_dir: bool,
+    pub tightened_files: Vec<String>,
+    pub migrated_schema_files: Vec<String>,
+    pub created_mcp_policy: bool,
+}
+
+/// Self-healing first-run and legacy upgrade helper invoked strictly by the `owo ui` launcher
+/// (never by `owo mcp`, which remains strictly fail-closed on missing or legacy files).
+///
+/// 1. Tightens legacy `0755` config dir permissions to `0700` (refusing symlinks/foreign UIDs).
+/// 2. Tightens legacy `0644` permissions on existing `*.toml` files to `0600` via `O_NOFOLLOW` + `fchmod`.
+/// 3. Prepends `schema_version = 1` to existing valid TOML files missing it, committing atomically
+///    only if the migrated document passes full JSON Schema validation.
+/// 4. Bootstraps a safe `0600` `mcp-policy.toml` when absent.
+pub fn bootstrap_ui_config_dir(dir: &Path) -> Result<BootstrapReport, ConfigError> {
+    let mut report = BootstrapReport {
+        tightened_dir: tighten_dir_permissions(dir)?,
+        ..BootstrapReport::default()
+    };
+
+    let _lock = DirFlock::acquire(dir)?;
+
+    for file in ConfigFile::ALL {
+        let path = file.path_in(dir);
+        match tighten_file_permissions(&path) {
+            Ok(true) => report.tightened_files.push(file.filename().to_string()),
+            Ok(false) => {}
+            Err(ConfigError::SymlinkRefused(_) | ConfigError::InsecurePermissions { .. }) => {
+                // Fail-closed: never touch symlinks or files owned by another user.
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+
+        let (existing, _fp) = match read_secure_string(&path) {
+            Ok(pair) => pair,
+            Err(ConfigError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                continue;
+            }
+            Err(_) => continue,
+        };
+
+        let Ok(doc) = existing.parse::<DocumentMut>() else {
+            continue;
+        };
+        if !doc.contains_key("schema_version") {
+            let migrated = format!("schema_version = 1\n{existing}");
+            if parse_and_validate_toml(file, &migrated).is_ok() {
+                write_atomic_secure_locked(&path, migrated.as_bytes())?;
+                report
+                    .migrated_schema_files
+                    .push(file.filename().to_string());
+            }
+        }
+    }
+
+    let policy_path = ConfigFile::McpPolicy.path_in(dir);
+    if let Err(err) = std::fs::symlink_metadata(&policy_path)
+        && err.kind() == std::io::ErrorKind::NotFound
+    {
+        parse_and_validate_toml(ConfigFile::McpPolicy, DEFAULT_MCP_POLICY_TOML)?;
+        write_atomic_secure_locked(&policy_path, DEFAULT_MCP_POLICY_TOML.as_bytes())?;
+        report.created_mcp_policy = true;
+    }
+
+    Ok(report)
 }

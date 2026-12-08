@@ -11,6 +11,11 @@
       "const": 1,
       "description": "Configuration schema version. Must be 1."
     },
+    "mux_control_socket_enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "Legacy top-level toggle for the local 0600 AF_UNIX control socket (prefer meetings.control_socket_enabled; migrated in-memory by OwO Speak)."
+    },
     "audio": {
       "type": "object",
       "additionalProperties": false,

@@ -232,6 +232,49 @@
         }
       }
     },
+    "dispatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Defaults for 1-click worktree ticket dispatch and OwO Helper agent launches.",
+      "properties": {
+        "default_host": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "pattern": "^[^\\x00-\\x20\\x7f\\-][^\\x00-\\x20\\x7f]*$",
+          "default": "local",
+          "description": "Default target host alias for 1-click worktree dispatch (non-empty, no whitespace or control characters, cannot start with '-')."
+        },
+        "default_agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[^\\x00-\\x20\\x7f\\-][^\\x00-\\x20\\x7f]*$",
+          "not": {
+            "pattern": "(^|/)\\.\\.(/|$)"
+          },
+          "default": "zsh",
+          "description": "Default coding agent profile ID or executable path for worktree dispatch (single token without whitespace, control characters, leading '-', or '..' traversal)."
+        },
+        "helper_agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[^\\x00-\\x20\\x7f\\-][^\\x00-\\x20\\x7f]*$",
+          "not": {
+            "pattern": "(^|/)\\.\\.(/|$)"
+          },
+          "description": "Optional agent profile ID or executable path overriding which agent OwO Helper launches."
+        },
+        "helper_model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[^\\x00-\\x20\\x7f\\-][^\\x00-\\x20\\x7f]*$",
+          "description": "Optional model identifier passed via --model when OwO Helper launches (non-empty, no whitespace or control characters, cannot start with '-')."
+        }
+      }
+    },
     "repos": {
       "type": "object",
       "description": "Per-repository workspace metadata keyed by short slug or owner/repo.",

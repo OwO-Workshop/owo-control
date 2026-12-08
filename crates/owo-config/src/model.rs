@@ -251,6 +251,8 @@ pub struct MuxConfig {
     #[serde(default)]
     pub tickets: serde_json::Value,
     #[serde(default)]
+    pub dispatch: serde_json::Value,
+    #[serde(default)]
     pub repos: serde_json::Value,
     #[serde(default)]
     pub bridges: serde_json::Value,
@@ -685,6 +687,8 @@ fn validate_app_name(val: &str, json_path: &str) -> Result<(), ConfigError> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpeakConfig {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mux_control_socket_enabled: Option<bool>,
     #[serde(default)]
     pub audio: serde_json::Value,
     #[serde(default)]

@@ -205,6 +205,58 @@
         }
       }
     },
+    "terminal_bridge": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Opt-in, fail-closed OwO Terminal AMOLED print-progress bridge (disabled by default; omitted table or enabled=false spawns zero threads/tasks, zero AF_UNIX/USB probes, and zero idle wakeups). Talks to owo-hw-broker via 0600 AF_UNIX Service RPC v1 (with optional VID 0x303A USB CDC Wire Protocol v1 fallback) using the owo_hardware_* AMOLED/Foley tools pinned in products/owo-hardware.md.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Fail-closed default: false. When omitted or false, owo-printd spawns zero bridge threads/tasks and performs zero probes."
+        },
+        "debounce_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000,
+          "default": 500,
+          "description": "Steady-state telemetry coalesce window in milliseconds (0..=10000). High-priority transitions (fault, complete/AwaitingPlateClear) bypass debounce."
+        },
+        "reconnect_initial_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 60000,
+          "default": 1000,
+          "description": "Initial exponential backoff delay in milliseconds when owo-hw-broker or OwO Terminal is absent (100..=60000)."
+        },
+        "reconnect_max_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 300000,
+          "default": 30000,
+          "description": "Maximum exponential backoff ceiling in milliseconds (100..=300000). Runtime validation enforces reconnect_max_ms >= reconnect_initial_ms."
+        },
+        "broker_socket_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^(~/|/)[^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f/]$",
+          "not": {
+            "anyOf": [
+              { "pattern": "(^|/)\\.\\.(/|$)" },
+              { "pattern": "//" }
+            ]
+          },
+          "default": "~/Library/Application Support/owo/hardware/broker.sock",
+          "description": "Optional explicit absolute (/...) or home-relative (~/...) path to owo-hw-broker's 0600 AF_UNIX control socket. Rejects relative paths, '..' traversal, '//', control characters, and trailing slashes; runtime enforces O_NOFOLLOW and getpeereid()."
+        },
+        "usb_fallback": {
+          "type": "boolean",
+          "default": false,
+          "description": "Optional direct USB CDC Wire Protocol v1 fallback (ESP32-S3 VID 0x303A only; never 0x10C4) when owo-hw-broker is unavailable. Disabled by default."
+        }
+      }
+    },
     "printers": {
       "type": "object",
       "description": "Map of named local LAN printer profiles keyed by printer ID. Contains non-secret metadata ONLY; printer Access Codes are stored strictly in macOS Keychain (WhenUnlockedThisDeviceOnly) and are prohibited here.",

@@ -1,6 +1,6 @@
 # OwO UI Kit (`.owo-spec/ui-kit/`)
 
-Shared, zero-network local WebView design system for every product and agent skill (`owo-ui`) in **The OwO Line**.
+Shared, zero-network local WebView design system for every product and the `/owo` OwO Helper agent skill (`skills/owo/SKILL.md`) in **The OwO Line**.
 
 ## Architecture Contract
 
@@ -26,7 +26,7 @@ Include the synced assets from `.owo-spec/` with relative local URLs only (zero 
 
 ## Mandatory Strict Content-Security-Policy
 
-Every local WebView served by `owo ui <product>` or `owo-ui` MUST emit:
+Every local WebView served by `owo ui <product>` or invoked via `/owo` MUST emit:
 
 ```text
 default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'

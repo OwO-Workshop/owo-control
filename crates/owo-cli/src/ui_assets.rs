@@ -782,8 +782,49 @@ const APP_JS: &str = r#"
 
     body.appendChild(form);
     container.appendChild(card);
+    const diags = (state.config && Array.isArray(state.config.diagnostics)) ? state.config.diagnostics : [];
+    if (diags.length > 0) {
+      const { card: diagCard, body: diagBody } = makeCard(
+        'Config Diagnostics',
+        `${diags.length} ${diags.length === 1 ? 'issue' : 'issues'}`,
+        'pending'
+      );
+      diagBody.appendChild(
+        el(
+          'p',
+          '',
+          'Some files in ~/.config/owo/ could not be loaded cleanly. Last-Known-Good settings remain active; restart owo ui to auto-tighten legacy 0644 permissions or fix invalid TOML below.'
+        )
+      );
+      const diagList = el('div', 'owo-status-list');
+      for (const d of diags) {
+        const row = el('div', 'owo-status-row');
+        row.appendChild(el('span', 'owo-mono', d.file || 'config'));
+        row.appendChild(el('span', 'owo-muted', d.message || 'Validation error'));
+        diagList.appendChild(row);
+      }
+      diagBody.appendChild(diagList);
+      container.appendChild(diagCard);
+    }
     container.appendChild(renderAutoUpdatesCard());
     container.appendChild(renderPolicyCard());
+  }
+
+  async function stagePolicyEnable(service, mode) {
+    try {
+      await window.OwOUI.call('/api/approve/stage', {
+        kind: 'update_mcp_policy',
+        service,
+        mode,
+      });
+      window.OwOUI.toast(`Staged policy update: ${service} -> ${mode}`, 'ok');
+      state.surface = 'approve';
+      document.documentElement.dataset.owoSurface = 'approve';
+      renderNav();
+      await refreshAll();
+    } catch (err) {
+      window.OwOUI.toast(err.message, 'error');
+    }
   }
 
   function renderAutoUpdatesCard() {
@@ -856,6 +897,22 @@ const APP_JS: &str = r#"
     body.appendChild(
       el('p', '', 'Every policy tier change stages a Concept C Micro-Approval Card before touching ~/.config/owo/mcp-policy.toml.')
     );
+
+    if (!valid) {
+      const notice = el('div', 'owo-status-row');
+      notice.appendChild(
+        el(
+          'span',
+          'owo-muted',
+          'mcp-policy.toml is missing or invalid, so services are fail-closed. Stage a default policy entry in 1 click to initialize it.'
+        )
+      );
+      const initBtn = el('button', 'owo-btn owo-btn-primary owo-btn-sm', 'Initialize Policy');
+      initBtn.type = 'button';
+      initBtn.addEventListener('click', () => stagePolicyEnable('control', 'prompt-user'));
+      notice.appendChild(initBtn);
+      body.appendChild(notice);
+    }
 
     const list = el('div', 'owo-status-list');
     const tiers = Array.isArray(doctor.service_tiers) ? doctor.service_tiers : [];
@@ -2073,6 +2130,11 @@ const APP_JS: &str = r#"
         noticeActions.appendChild(retryBtn);
         notice.appendChild(noticeActions);
       } else if (speakLive.policyDenied) {
+        const noticeActions = el('div', 'owo-row');
+        const enableBtn = el('button', 'owo-btn owo-btn-primary owo-btn-sm', 'Enable Speak (read-only)');
+        enableBtn.type = 'button';
+        enableBtn.addEventListener('click', () => stagePolicyEnable('speak', 'read-only'));
+        noticeActions.appendChild(enableBtn);
         const retryBtn = el('button', 'owo-btn owo-btn-sm', 'Retry');
         retryBtn.type = 'button';
         retryBtn.addEventListener('click', () => {
@@ -2080,7 +2142,8 @@ const APP_JS: &str = r#"
           speakLive.errorMessage = null;
           pollSpeakLive();
         });
-        notice.appendChild(retryBtn);
+        noticeActions.appendChild(retryBtn);
+        notice.appendChild(noticeActions);
       }
       body.appendChild(notice);
     }
@@ -2589,6 +2652,11 @@ const APP_JS: &str = r#"
         approveBtn.type = 'button';
         approveBtn.addEventListener('click', openApproveSurface);
         notice.appendChild(approveBtn);
+      } else if (speakControl.permPolicyDenied) {
+        const enableBtn = el('button', 'owo-btn owo-btn-primary owo-btn-sm', 'Enable Speak (read-only)');
+        enableBtn.type = 'button';
+        enableBtn.addEventListener('click', () => stagePolicyEnable('speak', 'read-only'));
+        notice.appendChild(enableBtn);
       }
       body.appendChild(notice);
     }
@@ -4096,6 +4164,11 @@ const APP_JS: &str = r#"
           refreshAll();
         });
         actions.appendChild(approveBtn);
+      } else if (printState.policyDenied) {
+        const enableBtn = el('button', 'owo-btn owo-btn-sm', 'Enable Print (read-only)');
+        enableBtn.type = 'button';
+        enableBtn.addEventListener('click', () => stagePolicyEnable('print', 'read-only'));
+        actions.appendChild(enableBtn);
       }
       body.appendChild(actions);
       container.appendChild(card);
