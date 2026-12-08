@@ -1,6 +1,6 @@
 //! Transport-agnostic JSON API router shared by `AF_UNIX` and `127.0.0.1` `owo ui` transports.
 
-use std::io::ErrorKind;
+use std::io::{BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +12,9 @@ use owo_config::{
     remove_mux_app, set_config_key, try_write_helper_actions_if_ungated, upsert_mux_app,
     write_helper_hotkeys,
 };
-use owo_ipc::{IpcError, RpcClient, ServiceToolDef};
+use owo_ipc::{
+    IpcError, RpcClient, ServiceToolDef, connect_verified, read_frame_bytes, write_frame,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -35,6 +37,9 @@ const DEFAULT_MUX_CONTROL_SOCKET: &str = "~/Library/Application Support/owo-mux/
 
 /// Stays under the 2 s timeout of Mux's `ui.sock` client so Mux sees our error, not its own.
 const MUX_RPC_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Best-effort timeout for pushing live theme updates to OwO Speak over `control.sock`.
+const SPEAK_THEME_PUSH_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Default timeout for proxied product `AF_UNIX` Service RPC v1 calls.
 pub const DEFAULT_SVC_RPC_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -534,6 +539,7 @@ impl UiAppState {
             Ok(_) => {
                 if is_theme_preset {
                     self.propagate_theme_to_mux(&value);
+                    self.propagate_theme_to_speak(&value);
                 }
                 ApiReply::ok(json!({
                     "ok": true,
@@ -701,6 +707,23 @@ impl UiAppState {
         }
     }
 
+    /// Best-effort push of a canonical theme preset to a running OwO Speak over `control.sock`.
+    fn propagate_theme_to_speak(&self, preset: &str) {
+        let sockets = collect_service_sockets(&self.config_dir, &self.runtime_dir, &[]);
+        let Some((socket_path, _source)) = sockets.get("speak") else {
+            return;
+        };
+        let Ok((mut stream, _creds)) = connect_verified(socket_path, SPEAK_THEME_PUSH_TIMEOUT)
+        else {
+            return;
+        };
+        let payload = json!({ "op": "theme.set", "preset": preset });
+        if write_frame(&mut stream, &payload).is_ok() {
+            let mut reader = BufReader::new(stream);
+            let _ = read_frame_bytes(&mut reader);
+        }
+    }
+
     fn handle_theme_set(&self, body_bytes: &[u8]) -> ApiReply {
         let req: ThemeSetBody = match serde_json::from_slice(body_bytes) {
             Ok(v) => v,
@@ -712,6 +735,7 @@ impl UiAppState {
         match set_config_key(&self.config_dir, ConfigFile::Owo, "theme.preset", preset) {
             Ok(_) => {
                 self.propagate_theme_to_mux(preset);
+                self.propagate_theme_to_speak(preset);
                 ApiReply::ok(json!({
                     "ok": true,
                     "active_preset": preset,

@@ -499,6 +499,70 @@ const APP_JS: &str = r#"
     selectedSuite: 'dev',
   };
 
+  const THEME_CHANNEL_NAME = 'owo-theme';
+  const THEME_STORAGE_KEY = 'owo_theme_preset';
+  let themeChannel = null;
+
+  function applySyncedTheme(preset) {
+    if (typeof preset !== 'string' || !preset) {
+      return;
+    }
+    const applied = window.OwOUI.applyTheme(preset);
+    if (applied === state.activePreset) {
+      return;
+    }
+    state.activePreset = applied;
+    if (state.surface === 'config') {
+      renderMain();
+    }
+  }
+
+  function broadcastTheme(preset) {
+    if (typeof preset !== 'string' || !preset) {
+      return;
+    }
+    if (themeChannel) {
+      try {
+        themeChannel.postMessage({ preset });
+      } catch (_err) {
+        // Ignore closed or unsupported broadcast channels.
+      }
+    }
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(THEME_STORAGE_KEY, preset);
+      }
+    } catch (_err) {
+      // Ignore restricted storage contexts.
+    }
+  }
+
+  function wireThemeSync() {
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        themeChannel = new BroadcastChannel(THEME_CHANNEL_NAME);
+        themeChannel.addEventListener('message', (event) => {
+          const data = event && event.data;
+          const next = data && typeof data.preset === 'string'
+            ? data.preset
+            : (typeof data === 'string' ? data : null);
+          if (next) {
+            applySyncedTheme(next);
+          }
+        });
+      } catch (_err) {
+        themeChannel = null;
+      }
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('storage', (event) => {
+        if (event && event.key === THEME_STORAGE_KEY && typeof event.newValue === 'string' && event.newValue) {
+          applySyncedTheme(event.newValue);
+        }
+      });
+    }
+  }
+
   function hydrateFragmentToken() {
     const STORAGE_KEY = 'owo_ui_session_token';
     const hash = typeof window !== 'undefined' ? window.location.hash : '';
@@ -713,6 +777,7 @@ const APP_JS: &str = r#"
           const res = await window.OwOUI.call('/api/theme', { preset: preset.id });
           if (res && typeof res.active_preset === 'string') {
             state.activePreset = window.OwOUI.applyTheme(res.active_preset);
+            broadcastTheme(state.activePreset);
             window.OwOUI.toast(`Theme set to ${state.activePreset}`, 'ok');
             await refreshAll();
           }
@@ -4290,6 +4355,7 @@ const APP_JS: &str = r#"
   document.addEventListener('DOMContentLoaded', () => {
     hydrateFragmentToken();
     window.OwOUI.applyTheme(state.activePreset);
+    wireThemeSync();
     wireTopbarActions();
     wireTabCloseAutoExit();
     window.addEventListener('hashchange', () => {
