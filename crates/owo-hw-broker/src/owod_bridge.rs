@@ -15,12 +15,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    AbilityManifest, BackoffConfig, ClientIdentity, CommandInvokeParams, CommandInvokeResult,
-    CommandSpec, CtlClient, CtlError, Envelope, ErrorCode, ErrorObject, HelloParams,
-    MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole,
-    PollInterest, ReconnectMachine, RegisterParams, RiskTier, StateDeltaParams, StateEntry,
-    StatePublishParams, StateWatchParams, StateWatchResult, SummaryState, SurfaceSpec, read_frame,
-    wait_ready, write_frame,
+    AbilityManifest, BackoffConfig, ClientIdentity, CommandInvokeParams, CommandSpec, CtlClient,
+    CtlError, Envelope, ErrorCode, ErrorObject, HelloParams, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, PollInterest, ReconnectMachine,
+    RegisterParams, RiskTier, StateDeltaParams, StateEntry, StatePublishParams, StateWatchParams,
+    StateWatchResult, SummaryState, SurfaceSpec, read_frame, wait_ready, write_frame,
 };
 use serde_json::{Map, Value};
 
@@ -453,7 +452,6 @@ fn handle_forwarded_invoke<T: HardwareTransport, H: VialHidTransport>(
             };
         }
     };
-    let started = Instant::now();
     match broker.invoke_ctl_command(&invoke.command, Value::Object(invoke.arguments)) {
         Ok(val) => {
             let output = match val {
@@ -464,18 +462,9 @@ fn handle_forwarded_invoke<T: HardwareTransport, H: VialHidTransport>(
                     m
                 }
             };
-            let result_obj = CommandInvokeResult {
-                command: invoke.command,
-                service_id: HARDWARE_SERVICE_NAME.into(),
-                duration_ms: Some(started.elapsed().as_millis() as u64),
-                output,
-            };
-            match serialize_params(&result_obj) {
-                Ok(result) => Envelope::ResOk { id: req_id, result },
-                Err(err) => Envelope::ResErr {
-                    id: req_id,
-                    error: ErrorObject::new(ErrorCode::InternalError, err.to_string()),
-                },
+            Envelope::ResOk {
+                id: req_id,
+                result: output,
             }
         }
         Err(err) => Envelope::ResErr {

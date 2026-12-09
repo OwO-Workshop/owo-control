@@ -189,14 +189,10 @@ impl UnixIpcListener {
 
     /// Wraps a `launchd`-inherited `UnixListener` (`owns_socket_file = false` so drop never unlinks).
     pub fn from_inherited(listener: UnixListener, path: PathBuf) -> Result<Self, IpcError> {
-        if let Some(parent) = path.parent()
-            && parent.exists()
-        {
+        if let Some(parent) = path.parent() {
             verify_socket_dir(parent)?;
         }
-        if path.exists() {
-            verify_socket_file(&path)?;
-        }
+        verify_socket_file(&path)?;
         Ok(Self {
             listener,
             path,

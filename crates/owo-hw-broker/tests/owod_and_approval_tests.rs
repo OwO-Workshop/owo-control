@@ -9,10 +9,9 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
-    CommandInvokeResult, CtlServerSession, CtlUnixListener, Envelope, HelloSnapshot,
-    PeerAuthPolicy, PeerRole, RegisterParams, RegisterResult, RiskTier, ServerConfig,
-    StateDeltaParams, StateEntry, StatePublishParams, StateWatchResult, SummaryState, ThemePreset,
-    is_valid_approval_id,
+    CtlServerSession, CtlUnixListener, Envelope, HelloSnapshot, PeerAuthPolicy, PeerRole,
+    RegisterParams, RegisterResult, RiskTier, ServerConfig, StateDeltaParams, StateEntry,
+    StatePublishParams, StateWatchResult, SummaryState, ThemePreset, is_valid_approval_id,
 };
 use owo_hw_broker::{
     BrokerError, BrokerExitReason, BrokerServerConfig, BuddyMirrorState, HardwareBroker,
@@ -405,10 +404,11 @@ fn hw_broker_registers_on_owod_publishes_presence_mirrors_state_watch_and_handle
         return Err("expected ResOk for command.invoke".into());
     };
     assert_eq!(res_id, invoke_id);
-    let invoke_res: CommandInvokeResult = serde_json::from_value(Value::Object(result))?;
-    assert_eq!(invoke_res.service_id, "hardware");
-    assert_eq!(invoke_res.command, "hardware.get_terminal_status");
-    assert_eq!(invoke_res.output.get("ok"), Some(&Value::Bool(true)));
+    assert_eq!(result.get("ok"), Some(&Value::Bool(true)));
+    assert_eq!(
+        result.get("cmd"),
+        Some(&Value::String("device.info".into()))
+    );
 
     // Verify OwO Terminal received the full 6-state Buddy sequence: working -> alert -> working -> idle.
     let states = recorded_ref.recorded_states();
