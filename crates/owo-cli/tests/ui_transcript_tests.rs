@@ -11,9 +11,7 @@ use std::time::Duration;
 
 use owo_cli::ui_api::UiAppState;
 use owo_cli::ui_assets::{embedded_asset, render_index_html};
-use owo_cli::ui_guard::{
-    Method, Request, Route, STRICT_CSP, TransportMode, UiSurface, UiTarget, route,
-};
+use owo_cli::ui_guard::{Method, Request, Route, STRICT_CSP, TransportMode, UiTarget, route};
 use owo_cli::ui_http::{UiLoopbackServer, UiUnixServer};
 use owo_config::{ConfigFile, ensure_secure_dir, write_atomic_secure};
 use owo_ipc::{
@@ -253,13 +251,13 @@ fn send_unix_request(socket: &Path, raw: &str) -> Result<HttpResp, Box<dyn Error
 #[test]
 fn speak_meeting_route_target_and_loopback_url() -> Result<(), Box<dyn Error>> {
     let target = UiTarget::parse("speak/meeting")?;
-    assert_eq!(target.surface, UiSurface::Speak);
+    assert_eq!(target.surface, "speak");
     assert_eq!(target.path.as_deref(), Some("meeting"));
     assert_eq!(target.to_arg(), "speak/meeting");
 
     let env = TranscriptTestEnv::new("rt")?;
     let server = UiLoopbackServer::bind_ephemeral(env.ui_state(), Duration::from_secs(5))?;
-    let url = server.url_for_target(UiSurface::Speak, Some("meeting"));
+    let url = server.url_for_target("speak", Some("meeting"));
     assert!(
         url.starts_with(&format!("http://127.0.0.1:{}/speak#t=", server.port())),
         "unexpected loopback url: {url}"
@@ -281,7 +279,7 @@ fn speak_meeting_route_target_and_loopback_url() -> Result<(), Box<dyn Error>> {
     assert_eq!(
         route(&req_unix, TransportMode::UnixSocket),
         Ok(Route::Index {
-            surface: UiSurface::Speak
+            surface: "speak".to_string()
         })
     );
     Ok(())
@@ -365,7 +363,7 @@ fn speak_live_snapshot_rpc_over_unix_server_with_seq_cursor() -> Result<(), Box<
 #[test]
 fn embedded_speak_ui_assets_strict_csp_and_live_transcript_contract() -> Result<(), Box<dyn Error>>
 {
-    let html = render_index_html(UiSurface::Speak, "owo_brass");
+    let html = render_index_html("speak", "owo_brass");
     assert!(html.contains(r#"data-owo-surface="speak""#));
     assert!(!html.contains("style="));
     assert!(!html.contains("<style"));

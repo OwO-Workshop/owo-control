@@ -22,13 +22,17 @@ use owo_ctl::{CommandInvokeParams, CommandInvokeResult};
 use owo_ipc::{IpcError, UnixIpcListener, verify_socket_file};
 use serde_json::{Map, Value, json};
 
+use crate::discovery::discover_validated_manifests;
 use crate::mcp::{connect_owod_client, is_clean_owod_fallback, owod_call_typed};
-use crate::ui_api::{ApiReply, UiAppState, mux_call_is_orchestrate};
+use crate::ui_api::{ApiReply, UiAppState, mux_call_is_orchestrate, require_signed_components_in};
 use crate::ui_approvals::generate_csprng_hex;
-use crate::ui_assets::{embedded_asset, render_hardware_fallback_html, render_index_html};
+use crate::ui_assets::{
+    embedded_asset, render_hardware_fallback_html, render_index_html_with_title,
+};
 use crate::ui_guard::{
     ApiEndpoint, Denial, MAX_HEADER_BYTES, Method, Request, Route, STRICT_CSP, TransportMode,
-    UiSurface, UiTarget, is_valid_header_name, route, validate_loopback_addr, validate_subpath,
+    UiTarget, is_valid_header_name, is_valid_surface_name, route_with_surfaces,
+    validate_loopback_addr, validate_subpath,
 };
 use crate::ui_hardware_bundle::{
     HardwareBundleLoad, load_hardware_bundle_from_dir, resolve_hardware_bundle,
@@ -97,18 +101,21 @@ impl UiLoopbackServer {
 
     /// Builds the browser launch URL using URL-fragment token handoff (never sent in HTTP requests).
     #[must_use]
-    pub fn url_for_surface(&self, surface: UiSurface) -> String {
+    pub fn url_for_surface(&self, surface: &str) -> String {
         self.url_for_target(surface, None)
     }
 
     /// Builds the browser launch URL with an optional validated client-side subpath (`#t=<token>/<path>`).
     #[must_use]
-    pub fn url_for_target(&self, surface: UiSurface, path: Option<&str>) -> String {
+    pub fn url_for_target(&self, surface: &str, path: Option<&str>) -> String {
+        let safe_surface = if is_valid_surface_name(surface) {
+            surface
+        } else {
+            crate::ui_guard::DEFAULT_SURFACE
+        };
         let mut url = format!(
             "http://127.0.0.1:{}/{}#t={}",
-            self.port,
-            surface.as_str(),
-            self.token
+            self.port, safe_surface, self.token
         );
         if let Some(p) = path
             && validate_subpath(p).is_ok()
@@ -338,7 +345,7 @@ fn resolve_owo_mux_binary() -> Option<PathBuf> {
 ///
 /// Always redirects stdio to null so calling this from `owo mcp` never corrupts JSON-RPC streams.
 #[must_use]
-pub fn try_open_in_mux(surface: UiSurface, runtime_dir: &Path) -> bool {
+pub fn try_open_in_mux(surface: &str, runtime_dir: &Path) -> bool {
     try_open_in_mux_path(surface, None, runtime_dir)
 }
 
@@ -351,7 +358,10 @@ pub fn try_open_in_mux(surface: UiSurface, runtime_dir: &Path) -> bool {
 ///    denials): canonical `<runtime_dir>/mux/control.sock` first, then 1-release compat
 ///    `<runtime_dir>/../owo-mux/control.sock`, spawning `owo-mux ctl ui open`.
 #[must_use]
-pub fn try_open_in_mux_path(surface: UiSurface, path: Option<&str>, runtime_dir: &Path) -> bool {
+pub fn try_open_in_mux_path(surface: &str, path: Option<&str>, runtime_dir: &Path) -> bool {
+    if !is_valid_surface_name(surface) {
+        return false;
+    }
     if let Some(p) = path
         && validate_subpath(p).is_err()
     {
@@ -360,10 +370,7 @@ pub fn try_open_in_mux_path(surface: UiSurface, path: Option<&str>, runtime_dir:
 
     // 1. Primary path: route through `owod.sock` without spawning `owo-mux`.
     let mut args = Map::new();
-    args.insert(
-        "surface".to_owned(),
-        Value::String(surface.as_str().to_owned()),
-    );
+    args.insert("surface".to_owned(), Value::String(surface.to_owned()));
     if let Some(p) = path {
         args.insert("path".to_owned(), Value::String(p.to_owned()));
     }
@@ -413,7 +420,7 @@ pub fn try_open_in_mux_path(surface: UiSurface, path: Option<&str>, runtime_dir:
         .arg("ui")
         .arg("open")
         .arg("--surface")
-        .arg(surface.as_str());
+        .arg(surface);
     if let Some(p) = path {
         cmd.arg("--path").arg(p);
     }
@@ -464,10 +471,21 @@ pub fn run_ui_command(
         }
     }
 
-    let mut target = UiTarget {
-        surface: UiSurface::Config,
-        path: None,
-    };
+    let dynamic_surfaces: Vec<String> =
+        discover_validated_manifests(app_search_dirs, require_signed_components_in(config_dir))
+            .into_iter()
+            .filter_map(|d| {
+                let s = d
+                    .manifest
+                    .ui_surface
+                    .as_ref()
+                    .map(|u| u.surface.clone())
+                    .unwrap_or(d.manifest.service_id);
+                is_valid_surface_name(&s).then_some(s)
+            })
+            .collect();
+
+    let mut target = UiTarget::default_overview();
     let mut target_set = false;
     let mut force_browser = false;
     let mut no_open = false;
@@ -498,7 +516,7 @@ pub fn run_ui_command(
                 if target_set {
                     return Err(format!("unexpected ui argument '{pos}'\n\n{}", ui_usage()));
                 }
-                target = UiTarget::parse(pos)?;
+                target = UiTarget::parse_with_surfaces(pos, &dynamic_surfaces)?;
                 target_set = true;
             }
         }
@@ -511,7 +529,7 @@ pub fn run_ui_command(
 
     if !force_browser
         && !no_open
-        && try_open_in_mux_path(target.surface, target.path.as_deref(), runtime_dir)
+        && try_open_in_mux_path(&target.surface, target.path.as_deref(), runtime_dir)
     {
         if as_json {
             emit_launch_json("mux", None)?;
@@ -521,7 +539,7 @@ pub fn run_ui_command(
 
     if detach {
         let (port, url) = spawn_detached_loopback(config_dir, runtime_dir, &target, idle_secs)?;
-        finish_browser_launch(target.surface, port, &url, no_open, as_json)?;
+        finish_browser_launch(&target.surface, port, &url, no_open, as_json)?;
         return Ok(());
     }
 
@@ -531,13 +549,13 @@ pub fn run_ui_command(
         app_search_dirs.to_vec(),
     );
     let server = UiLoopbackServer::bind_ephemeral(state, Duration::from_secs(idle_secs))?;
-    let url = server.url_for_target(target.surface, target.path.as_deref());
-    finish_browser_launch(target.surface, server.port(), &url, no_open, as_json)?;
+    let url = server.url_for_target(&target.surface, target.path.as_deref());
+    finish_browser_launch(&target.surface, server.port(), &url, no_open, as_json)?;
     server.serve()
 }
 
 fn finish_browser_launch(
-    surface: UiSurface,
+    surface: &str,
     port: u16,
     url: &str,
     no_open: bool,
@@ -550,10 +568,7 @@ fn finish_browser_launch(
         let opened_in = if no_open { "none" } else { "browser" };
         emit_launch_json(opened_in, Some(url))?;
     } else {
-        println!(
-            "OwO UI ({}) listening on 127.0.0.1:{port}",
-            surface.as_str()
-        );
+        println!("OwO UI ({surface}) listening on 127.0.0.1:{port}");
         if no_open {
             println!("Open in browser: {url}");
         }
@@ -702,7 +717,7 @@ fn run_serve_socket(
 }
 
 fn ui_usage() -> &'static str {
-    "Usage:\n  owo ui [config|mux|speak|hardware|macros|maker|harness|install|approve|print][/<path>] [--detach] [--json] [--browser] [--no-open] [--idle-timeout-secs <n>]\n  owo ui serve-socket [--socket <path>] [--idle-timeout-secs <n>]\n"
+    "Usage:\n  owo ui [<surface>[/<path>]] [--detach] [--json] [--browser] [--no-open] [--idle-timeout-secs <n>]\n  owo ui serve-socket [--socket <path>] [--idle-timeout-secs <n>]\n"
 }
 
 fn handle_http_stream<S: Read + Write>(
@@ -812,7 +827,13 @@ fn handle_http_stream<S: Read + Write>(
         has_transfer_encoding,
     };
 
-    let routed = match route(&req, mode) {
+    let dynamic_surfaces = if method == Method::Get && !target.starts_with("/api/") {
+        state.discover_dynamic_surfaces()
+    } else {
+        Vec::new()
+    };
+
+    let routed = match route_with_surfaces(&req, mode, &dynamic_surfaces) {
         Ok(r) => r,
         Err(denial) => {
             let _ = write_denial(stream, denial);
@@ -826,15 +847,18 @@ fn handle_http_stream<S: Read + Write>(
                 TransportMode::UnixSocket => state.current_theme_preset(),
                 TransportMode::Loopback { .. } => "owo_brass",
             };
-            let html = match surface {
-                UiSurface::Hardware => match hardware_bundle {
+            let html = match surface.as_str() {
+                "hardware" => match hardware_bundle {
                     HardwareBundleLoad::Loaded(bundle) => bundle.render_index_html(theme),
                     HardwareBundleLoad::Missing => render_hardware_fallback_html(theme, "missing"),
                     HardwareBundleLoad::Invalid(_) => {
                         render_hardware_fallback_html(theme, "invalid")
                     }
                 },
-                other => render_index_html(other, theme),
+                other => {
+                    let title = state.surface_title(other);
+                    render_index_html_with_title(other, &title, theme)
+                }
             };
             write_http_response(
                 stream,

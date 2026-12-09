@@ -50,7 +50,7 @@ fn build() -> Result<(), String> {
     );
     let spec_root = manifest_dir.join("../../.owo-spec");
     build_compressed_spec_docs(&spec_root, &out_dir)?;
-    build_compressed_ui_assets(&spec_root, &out_dir)?;
+    build_compressed_ui_assets(&manifest_dir, &spec_root, &out_dir)?;
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return Ok(());
@@ -141,28 +141,66 @@ fn build_compressed_spec_docs(spec_root: &Path, out_dir: &Path) -> Result<(), St
     Ok(())
 }
 
-fn build_compressed_ui_assets(spec_root: &Path, out_dir: &Path) -> Result<(), String> {
+fn build_compressed_ui_assets(
+    manifest_dir: &Path,
+    spec_root: &Path,
+    out_dir: &Path,
+) -> Result<(), String> {
     let assets_dir = out_dir.join("ui_assets_z");
     fs::create_dir_all(&assets_dir).map_err(|e| format!("create ui_assets_z dir: {e}"))?;
-    let mut generated = String::new();
-    for (const_name, rel_path, bin_name) in [
-        ("THEMES_CSS_Z", "themes/themes.css", "themes_css.zlib"),
-        ("OWO_UI_CSS_Z", "ui-kit/owo-ui.css", "owo_ui_css.zlib"),
-        ("OWO_UI_JS_Z", "ui-kit/owo-ui.js", "owo_ui_js.zlib"),
-    ] {
-        let src_path = spec_root.join(rel_path);
+
+    let items: [(&str, &str, PathBuf); 6] = [
+        (
+            "TOKENS_CSS_Z",
+            "tokens_css.zlib",
+            spec_root.join("tokens/tokens.css"),
+        ),
+        (
+            "THEMES_CSS_Z",
+            "themes_css.zlib",
+            spec_root.join("themes/themes.css"),
+        ),
+        (
+            "OWO_UI_CSS_Z",
+            "owo_ui_css.zlib",
+            spec_root.join("ui-kit/owo-ui.css"),
+        ),
+        (
+            "OWO_UI_JS_Z",
+            "owo_ui_js.zlib",
+            spec_root.join("ui-kit/owo-ui.js"),
+        ),
+        (
+            "APP_CSS_Z",
+            "app_css.zlib",
+            manifest_dir.join("assets/app.css"),
+        ),
+        (
+            "APP_JS_Z",
+            "app_js.zlib",
+            manifest_dir.join("assets/app.js"),
+        ),
+    ];
+
+    let mut generated = String::from(
+        "/// Build-time zlib-compressed UI assets (decompressed once into `OnceLock` at runtime).\n",
+    );
+    for (const_name, bin_name, src_path) in &items {
         println!("cargo:rerun-if-changed={}", src_path.display());
-        let raw = fs::read(&src_path).map_err(|e| format!("read {}: {e}", src_path.display()))?;
+        let raw = fs::read(src_path).map_err(|e| format!("read {}: {e}", src_path.display()))?;
         let compressed = compress_zlib(&raw)?;
-        fs::write(assets_dir.join(bin_name), &compressed)
-            .map_err(|e| format!("write {bin_name}: {e}"))?;
+        let bin_path = assets_dir.join(bin_name);
+        fs::write(&bin_path, &compressed)
+            .map_err(|e| format!("write {}: {e}", bin_path.display()))?;
         generated.push_str(&format!(
             "const {const_name}: (usize, &[u8]) = ({}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/ui_assets_z/{bin_name}\")));\n",
             raw.len()
         ));
     }
-    fs::write(out_dir.join("embedded_ui_assets_z.rs"), generated)
-        .map_err(|e| format!("write embedded_ui_assets_z.rs: {e}"))
+
+    let rs_path = out_dir.join("embedded_ui_assets.rs");
+    fs::write(&rs_path, generated).map_err(|e| format!("write {}: {e}", rs_path.display()))?;
+    Ok(())
 }
 
 fn extract_title(key: &str, content: &str) -> String {

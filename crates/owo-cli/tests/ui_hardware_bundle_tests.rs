@@ -12,7 +12,7 @@ use std::time::Duration;
 use owo_cli::ui_api::UiAppState;
 use owo_cli::ui_assets::embedded_asset;
 use owo_cli::ui_guard::{
-    ApiEndpoint, Denial, Method, Request, Route, STRICT_CSP, TransportMode, UiSurface, route,
+    ApiEndpoint, Denial, Method, Request, Route, STRICT_CSP, TransportMode, route,
 };
 use owo_cli::ui_hardware_bundle::{
     HardwareBundleLoad, PINNED_HARDWARE_BUNDLE_SCHEMA_VERSION, PINNED_HARDWARE_BUNDLE_VERSION,
@@ -200,7 +200,7 @@ fn guard_routes_hardware_subpaths_and_dotted_svc_tools() -> Result<(), Box<dyn E
         assert_eq!(
             route(&req, mode),
             Ok(Route::Index {
-                surface: UiSurface::Hardware
+                surface: "hardware".to_string()
             }),
             "expected hardware index route for {path}"
         );

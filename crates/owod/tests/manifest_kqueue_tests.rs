@@ -294,6 +294,210 @@ mode = "read-only"
     Ok(())
 }
 
+fn unix_http_request(ui_sock: &std::path::Path, req: &str) -> Result<String, String> {
+    use std::io::Read;
+    let mut stream = UnixStream::connect(ui_sock).map_err(|e| e.to_string())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    String::from_utf8(buf).map_err(|e| e.to_string())
+}
+
+#[test]
+fn master_ui_shell_discovers_synthetic_manifest_and_live_statetable_badge_without_recompile()
+-> Result<(), String> {
+    let tmp = ShortTempDir::new("ui78")?;
+    let cfg_dir = tmp.path.join("cfg");
+    let rt_dir = tmp.path.join("rt");
+    let share_dir = tmp.path.join("share");
+    ensure_secure_dir(&cfg_dir).map_err(|e| e.to_string())?;
+    ensure_secure_dir(&rt_dir).map_err(|e| e.to_string())?;
+    ensure_secure_dir(&share_dir).map_err(|e| e.to_string())?;
+
+    // Allow unsigned synthetic component manifests in this local test sandbox.
+    let owo_toml = "schema_version = 1\n\n[security]\nrequire_signed_components = false\n";
+    write_atomic_secure(&cfg_dir.join("owo.toml"), owo_toml.as_bytes())
+        .map_err(|e| e.to_string())?;
+
+    let policy = r#"schema_version = 1
+default_action = "off"
+
+[services.control]
+mode = "read-only"
+
+[services.config]
+mode = "read-only"
+
+[services.synthwave]
+mode = "read-only"
+"#;
+    write_atomic_secure(&cfg_dir.join("mcp-policy.toml"), policy.as_bytes())
+        .map_err(|e| e.to_string())?;
+
+    let bin_path = tmp.path.join("owo-synthwave");
+    fs::write(&bin_path, b"#!/bin/sh\necho ok\n").map_err(|e| e.to_string())?;
+    fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+
+    // Drop a synthetic component manifest WITH a `ui_surface` panel descriptor (zero recompile!).
+    let manifest = json!({
+        "schema_version": 1,
+        "service_id": "synthwave",
+        "display_name": "OwO SynthWave",
+        "binary_path": bin_path.to_string_lossy(),
+        "config_file": "synthwave.toml",
+        "ui_surface": {
+            "surface": "synthwave",
+            "title": "OwO SynthWave Studio",
+            "description": "Modular analog synth patch bay",
+            "bundle_dir": "synthwave-ui",
+            "icon": "/icons/owo-line.svg"
+        },
+        "default_policy_tier": "read-only",
+        "purge_metadata": {
+            "runtime_dir": "synthwave",
+            "tcc_reset": false
+        }
+    });
+    let manifest_path = share_dir.join("synthwave.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
+
+    let ctl_path = rt_dir.join("owod.sock");
+    let ui_path = rt_dir.join("ui.sock");
+    let (ctl_sock, ui_sock_opt) =
+        bind_self_sockets(&ctl_path, Some(&ui_path)).map_err(|e| e.to_string())?;
+
+    let mut rcfg = ReactorConfig::production(cfg_dir.clone(), rt_dir.clone(), 30);
+    rcfg.app_search_dirs = Vec::new();
+    rcfg.manifest_share_dirs = vec![share_dir.clone()];
+    rcfg.verify_code_signing = false;
+    rcfg.install_signal_handlers = false;
+
+    let mut reactor = OwodReactor::new(ctl_sock, ui_sock_opt, rcfg).map_err(|e| e.to_string())?;
+    let shutdown = reactor.shutdown_handle();
+    let server_thread = thread::spawn(move || reactor.run());
+
+    // Publish live state for `synthwave` into `owod`'s StateTable (#76).
+    let mut publisher = connect_with_retry(&ctl_path)?;
+    let hello = owo_ctl::HelloParams {
+        protocol: owo_ctl::PROTOCOL_NAME.into(),
+        protocol_version: owo_ctl::PROTOCOL_VERSION,
+        min_version: owo_ctl::PROTOCOL_VERSION,
+        role: PeerRole::Product,
+        client: ClientIdentity {
+            service_id: Some("synthwave".to_string()),
+            version: "0.9.0".to_string(),
+            pid: std::process::id(),
+            instance_id: format!("synthwave-{}", std::process::id()),
+        },
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        capabilities: vec!["state.publish".to_string()],
+    };
+    publisher.handshake(&hello).map_err(|e| e.to_string())?;
+    let reg = owo_ctl::RegisterParams {
+        service_id: "synthwave".to_string(),
+        version: "0.9.0".to_string(),
+        pid: std::process::id(),
+        direct_socket_path: None,
+        capabilities: vec!["events".to_string(), "state".to_string()],
+        abilities: owo_ctl::AbilityManifest::default(),
+    };
+    let reg_map = serde_json::to_value(&reg)
+        .map_err(|e| e.to_string())?
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "expected object".to_string())?;
+    publisher
+        .call("register", reg_map)
+        .map_err(|e| e.to_string())?;
+
+    let pub_params = json!({
+        "service_id": "synthwave",
+        "key": "engine",
+        "summary_state": "working",
+        "payload": {
+            "status": "busy",
+            "version": "0.9.0",
+            "summary": "rendering analog patch"
+        }
+    });
+    let pub_map = pub_params
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "expected object".to_string())?;
+    publisher
+        .call("state.publish", pub_map)
+        .map_err(|e| e.to_string())?;
+
+    // 1. Query `GET /api/shell/nav` over `ui.sock` — must list `synthwave` + live `busy` badge!
+    let nav_resp = unix_http_request(
+        &ui_path,
+        "GET /api/shell/nav HTTP/1.1\r\nHost: owo-ui\r\nOrigin: owo-ui://overview\r\nConnection: close\r\n\r\n",
+    )?;
+    assert!(nav_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{nav_resp}");
+    let (_, nav_body) = nav_resp
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "missing body".to_string())?;
+    let nav_json: Value = serde_json::from_str(nav_body).map_err(|e| e.to_string())?;
+    assert_eq!(nav_json["owod_connected"], json!(true));
+    let synth = nav_json["products"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|p| p["service_id"] == json!("synthwave")))
+        .ok_or_else(|| format!("synthwave missing from /api/shell/nav: {nav_json}"))?;
+    assert_eq!(synth["source"], json!("manifest"));
+    assert_eq!(synth["surface"], json!("synthwave"));
+    assert_eq!(synth["label"], json!("OwO SynthWave Studio"));
+    assert_eq!(synth["status_badge"], json!("busy"));
+    assert_eq!(synth["summary_state"], json!("working"));
+    assert_eq!(synth["version"], json!("0.9.0"));
+    assert_eq!(synth["health_summary"], json!("rendering analog patch"));
+
+    // 2. Deep-link `GET /synthwave` and `GET /synthwave/presets` serve the Master UI Shell with STRICT_CSP.
+    for path in ["/synthwave", "/synthwave/presets"] {
+        let html_resp = unix_http_request(
+            &ui_path,
+            &format!(
+                "GET {path} HTTP/1.1\r\nHost: owo-ui\r\nOrigin: owo-ui://synthwave\r\nConnection: close\r\n\r\n"
+            ),
+        )?;
+        assert!(
+            html_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{path}: {html_resp}"
+        );
+        assert!(html_resp.contains(&format!(
+            "Content-Security-Policy: {}",
+            owo_cli::ui_guard::STRICT_CSP
+        )));
+        assert!(html_resp.contains("data-owo-surface=\"synthwave\""));
+        assert!(html_resp.contains("OwO SynthWave Studio"));
+    }
+
+    // 3. Unregistered surface fails closed with 404.
+    let bad_resp = unix_http_request(
+        &ui_path,
+        "GET /unregistered_svc HTTP/1.1\r\nHost: owo-ui\r\nOrigin: owo-ui://overview\r\nConnection: close\r\n\r\n",
+    )?;
+    assert!(
+        bad_resp.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "{bad_resp}"
+    );
+
+    drop(publisher);
+    shutdown.trigger();
+    let _ = server_thread.join();
+    sync_manifest_schemas(&[]);
+    Ok(())
+}
+
 fn os_pipe_pair() -> Result<(fs::File, fs::File), String> {
     let mut fds = [0i32; 2];
     // SAFETY: `fds` is a valid 2-element `c_int` array passed to POSIX `pipe(2)`.

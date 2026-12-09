@@ -1,6 +1,6 @@
 //! Transport-agnostic JSON API router shared by `AF_UNIX` and `127.0.0.1` `owo ui` transports.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -9,24 +9,30 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_config::{
-    ConfigError, ConfigFile, EffectiveConfig, HELPER_ACTIONS_FILENAME, HELPER_HOTKEYS_FILENAME,
-    HelperActionsWriteOutcome, LkgConfigStore, MuxAppPreset, PolicyTier, current_euid,
-    detect_secret_in_str, ensure_secure_dir, expand_config_path, open_secure_read,
-    parse_and_validate_helper_actions, parse_and_validate_helper_hotkeys, read_secure_string,
-    remove_mux_app, scan_json_for_secrets, set_config_key, try_write_helper_actions_if_ungated,
-    upsert_mux_app, validate_no_traversal, verify_dir_permissions, write_helper_hotkeys,
+    ConfigError, ConfigFile, ConfigStore, DiscoveredManifest, EffectiveConfig,
+    HELPER_ACTIONS_FILENAME, HELPER_HOTKEYS_FILENAME, HelperActionsWriteOutcome, LkgConfigStore,
+    MuxAppPreset, PolicyTier, current_euid, detect_secret_in_str, ensure_secure_dir,
+    expand_config_path, open_secure_read, parse_and_validate_helper_actions,
+    parse_and_validate_helper_hotkeys, read_secure_string, remove_mux_app, scan_json_for_secrets,
+    set_config_key, try_write_helper_actions_if_ungated, upsert_mux_app, validate_no_traversal,
+    verify_dir_permissions, write_helper_hotkeys,
 };
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, CommandInvokeParams, CommandInvokeResult, CtlError,
-    ErrorCode, ThemePreset, ThemeSetParams, ThemeSetResult, is_valid_command_name,
+    ErrorCode, StateEntry, StateGetParams, StateGetResult, SummaryState, ThemePreset,
+    ThemeSetParams, ThemeSetResult, is_valid_command_name,
 };
 use owo_ipc::{
-    IpcError, RpcClient, ServiceToolDef, connect_verified, read_frame_bytes, write_frame,
+    HealthStatus, IpcError, RpcClient, ServiceToolDef, connect_verified, read_frame_bytes,
+    write_frame,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::discovery::{SOCKET_PROBE_TIMEOUT, collect_service_sockets};
+use crate::discovery::{
+    SOCKET_PROBE_TIMEOUT, SocketProbe, collect_service_sockets, discover_app_bundles,
+    discover_validated_manifests, probe_socket,
+};
 use crate::install::InstallPaths;
 use crate::mcp::{
     connect_owod_client, is_clean_owod_fallback, is_hard_denied, is_privileged_hardware_action,
@@ -37,11 +43,14 @@ use crate::setup::build_setup_status;
 use crate::status::build_status_report;
 use crate::touch_id::touch_id_enabled_from_env;
 use crate::ui_approvals::{
-    ApprovalDecision, ApprovalKind, ApprovalStore, PRESENCE_CHECK_FAILED_PREFIX,
+    ApprovalDecision, ApprovalKind, ApprovalStatus, ApprovalStore, PRESENCE_CHECK_FAILED_PREFIX,
     summarize_service_args,
 };
 use crate::ui_assets::{THEMES_JSON, normalize_theme_preset};
-use crate::ui_guard::{ApiEndpoint, MAX_JSON_DEPTH, check_json_depth};
+use crate::ui_guard::{
+    ApiEndpoint, BUNDLED_PRODUCT_SURFACES, DEFAULT_SURFACE, MAX_JSON_DEPTH, check_json_depth,
+    is_valid_surface_name, static_path, surface_label,
+};
 
 /// Maximum number of redacted entries returned by `GET /api/console/stream` (`OWOD.md` §4.2).
 const CONSOLE_STREAM_LIMIT: usize = 256;
@@ -76,6 +85,7 @@ pub struct UiAppState {
     pub config_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub app_search_dirs: Vec<PathBuf>,
+    pub manifest_share_dirs: Option<Vec<PathBuf>>,
     pub approvals: ApprovalStore,
     pub svc_rpc_timeout: Duration,
     pub svc_max_response_bytes: usize,
@@ -230,10 +240,18 @@ impl UiAppState {
             config_dir,
             runtime_dir,
             app_search_dirs,
+            manifest_share_dirs: None,
             approvals,
             svc_rpc_timeout: DEFAULT_SVC_RPC_TIMEOUT,
             svc_max_response_bytes: DEFAULT_SVC_MAX_RESPONSE_BYTES,
         }
+    }
+
+    /// Overrides the drop-in component manifest share directories searched by `discover_manifests`.
+    #[must_use]
+    pub fn with_manifest_share_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.manifest_share_dirs = Some(dirs);
+        self
     }
 
     /// Overrides the timeout applied to proxied product `AF_UNIX` Service RPC calls.
@@ -248,6 +266,73 @@ impl UiAppState {
     pub const fn with_svc_max_response_bytes(mut self, max_bytes: usize) -> Self {
         self.svc_max_response_bytes = max_bytes;
         self
+    }
+
+    /// Returns whether `[security].require_signed_components` is enabled in `owo.toml`
+    /// (defaults to `true`, fail-closed).
+    #[must_use]
+    pub fn require_signed_components(&self) -> bool {
+        require_signed_components_in(&self.config_dir)
+    }
+
+    /// Discovers validated drop-in component manifests respecting `[security].require_signed_components`.
+    #[must_use]
+    pub fn discover_manifests(&self) -> Vec<DiscoveredManifest> {
+        let require_signed = self.require_signed_components();
+        match &self.manifest_share_dirs {
+            Some(share_dirs) => {
+                let manifests = owo_config::discover_component_manifests_in_dirs(
+                    share_dirs,
+                    &self.app_search_dirs,
+                    require_signed,
+                );
+                let _ = owo_config::register_manifest_schemas(&manifests);
+                manifests
+            }
+            None => discover_validated_manifests(&self.app_search_dirs, require_signed),
+        }
+    }
+
+    /// Returns all valid dynamic surface names registered by discovered drop-in component manifests.
+    #[must_use]
+    pub fn discover_dynamic_surfaces(&self) -> Vec<String> {
+        let mut surfaces = Vec::new();
+        for discovered in self.discover_manifests() {
+            let candidate = discovered
+                .manifest
+                .ui_surface
+                .as_ref()
+                .map(|u| u.surface.as_str())
+                .unwrap_or(discovered.manifest.service_id.as_str());
+            if is_valid_surface_name(candidate) && !surfaces.iter().any(|s| s == candidate) {
+                surfaces.push(candidate.to_string());
+            }
+        }
+        surfaces
+    }
+
+    /// Resolves a display title for `surface`, honoring manifest `ui_surface.title` or `display_name`.
+    #[must_use]
+    pub fn surface_title(&self, surface: &str) -> String {
+        for discovered in self.discover_manifests() {
+            let sid = discovered
+                .manifest
+                .ui_surface
+                .as_ref()
+                .map(|u| u.surface.as_str())
+                .unwrap_or(discovered.manifest.service_id.as_str());
+            if sid == surface {
+                if let Some(ref ui) = discovered.manifest.ui_surface
+                    && !ui.title.trim().is_empty()
+                {
+                    return ui.title.clone();
+                }
+                if !discovered.manifest.display_name.trim().is_empty() {
+                    return discovered.manifest.display_name.clone();
+                }
+            }
+        }
+        surface_label(surface).to_string()
     }
 
     /// Returns the currently configured canonical theme preset ID from `owo.toml` (default `owo_brass`).
@@ -337,6 +422,7 @@ impl UiAppState {
             },
             ApiEndpoint::ApproveStage => self.handle_approve_stage(body_bytes),
             ApiEndpoint::ApproveConfirm => self.handle_approve_confirm(body_bytes),
+            ApiEndpoint::ShellNav => self.handle_shell_nav(),
             ApiEndpoint::ConsoleStream => self.handle_console_stream(),
             ApiEndpoint::ConsoleInvoke => self.handle_console_invoke(body_bytes),
             ApiEndpoint::MuxTool(tool) => self.handle_mux_tool(tool, body_bytes),
@@ -1433,6 +1519,521 @@ impl UiAppState {
             }
         }
     }
+
+    /// Returns unified Master UI Shell navigation metadata: core views, dynamically discovered
+    /// drop-in component manifests, mounted `ui_surface` metadata, and live 6-state `StateTable`
+    /// status badges (with Pillar 1 standalone fallback when `owod` is stopped).
+    fn handle_shell_nav(&self) -> ApiReply {
+        let manifests = self.discover_manifests();
+        let apps = discover_app_bundles(&self.app_search_dirs);
+
+        let pending_approvals = self
+            .approvals
+            .list()
+            .map(|cards| {
+                cards
+                    .iter()
+                    .filter(|c| c.status == ApprovalStatus::Pending)
+                    .count()
+            })
+            .unwrap_or(0);
+
+        let lkg = LkgConfigStore::new(&self.config_dir, None);
+        let (active_profile, active_theme) = match lkg.current() {
+            Ok(eff) => (
+                eff.active_profile.clone(),
+                normalize_theme_preset(&eff.theme.preset)
+                    .unwrap_or("owo_brass")
+                    .to_string(),
+            ),
+            Err(_) => ("default".to_string(), "owo_brass".to_string()),
+        };
+
+        let mut owod_connected = false;
+        let mut state_by_svc: BTreeMap<String, Vec<StateEntry>> = BTreeMap::new();
+        let mut abilities_by_svc: BTreeMap<String, owo_ctl::ProductAbilitiesRecord> =
+            BTreeMap::new();
+
+        if let Ok(mut client) = connect_owod_client(
+            &self.runtime_dir,
+            "owo-ui",
+            "origin:ui",
+            Duration::from_secs(1),
+        ) {
+            owod_connected = true;
+            if let Ok(state_res) = owod_call_typed::<_, StateGetResult>(
+                &mut client,
+                "state.get",
+                &StateGetParams::default(),
+            ) {
+                for entry in state_res.entries {
+                    state_by_svc
+                        .entry(entry.service_id.clone())
+                        .or_default()
+                        .push(entry);
+                }
+            }
+            if let Ok(ab_res) = owod_call_typed::<_, AbilitiesGetResult>(
+                &mut client,
+                "abilities.get",
+                &AbilitiesGetParams::default(),
+            ) {
+                for product in ab_res.products {
+                    abilities_by_svc.insert(product.service_id.clone(), product);
+                }
+            }
+        }
+
+        // Pillar 1 standalone fallback (and supplementary socket probe when owod has no live state).
+        let mut socket_map = collect_service_sockets(&self.config_dir, &self.runtime_dir, &apps);
+        for discovered in &manifests {
+            if let Some(ref raw_sock) = discovered.manifest.direct_socket
+                && let Ok(expanded) = expand_config_path(raw_sock)
+                && validate_no_traversal(&expanded).is_ok()
+            {
+                socket_map
+                    .entry(discovered.manifest.service_id.clone())
+                    .or_insert((
+                        expanded,
+                        format!("manifest:{}", discovered.manifest.service_id),
+                    ));
+            }
+        }
+        let probes: BTreeMap<String, SocketProbe> = if !owod_connected {
+            socket_map
+                .into_iter()
+                .map(|(svc, (path, source))| {
+                    let probe = probe_socket(&svc, &path, &source);
+                    (svc, probe)
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+
+        let mut products_map: BTreeMap<String, Value> = BTreeMap::new();
+
+        // 1. Seed bundled product surfaces (overridden by drop-in manifests if present).
+        for &bundled_id in BUNDLED_PRODUCT_SURFACES.iter() {
+            let entry = build_shell_product_entry(
+                bundled_id,
+                bundled_id,
+                surface_label(bundled_id),
+                bundled_surface_description(bundled_id),
+                product_icon_for(bundled_id, None),
+                "bundled",
+                if matches!(bundled_id, "mux" | "speak" | "hardware" | "print") {
+                    "builtin"
+                } else {
+                    "schema_rpc"
+                },
+                None,
+                Some(format!("{bundled_id}.toml")),
+                state_by_svc.get(bundled_id),
+                abilities_by_svc.get(bundled_id),
+                probes.get(bundled_id),
+            );
+            products_map.insert(bundled_id.to_string(), entry);
+        }
+
+        // 2. Overlay validated drop-in component manifests (open-world, zero recompile).
+        for discovered in &manifests {
+            let m = &discovered.manifest;
+            let surface_id = m
+                .ui_surface
+                .as_ref()
+                .map(|u| u.surface.as_str())
+                .unwrap_or(m.service_id.as_str());
+            if !is_valid_surface_name(surface_id) {
+                continue;
+            }
+            let title = m
+                .ui_surface
+                .as_ref()
+                .map(|u| u.title.as_str())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(m.display_name.as_str());
+            let desc = m
+                .ui_surface
+                .as_ref()
+                .map(|u| u.description.as_str())
+                .filter(|d| !d.trim().is_empty())
+                .unwrap_or("Installed OwO component");
+            let icon = product_icon_for(
+                surface_id,
+                m.ui_surface.as_ref().and_then(|u| u.icon.as_deref()),
+            );
+            let bundle_dir = m
+                .ui_surface
+                .as_ref()
+                .map(|u| u.bundle_dir.clone())
+                .filter(|b| !b.trim().is_empty());
+            let panel_kind = if bundle_dir.is_some() {
+                "bundle"
+            } else if matches!(surface_id, "mux" | "speak" | "hardware" | "print") {
+                "builtin"
+            } else {
+                "schema_rpc"
+            };
+            let entry = build_shell_product_entry(
+                &m.service_id,
+                surface_id,
+                title,
+                desc,
+                icon,
+                "manifest",
+                panel_kind,
+                bundle_dir,
+                m.config_file.clone(),
+                state_by_svc.get(&m.service_id),
+                abilities_by_svc.get(&m.service_id),
+                probes.get(&m.service_id),
+            );
+            products_map.insert(m.service_id.clone(), entry);
+        }
+
+        // 3. Include any live services registered in owod abilities/StateTable not yet listed.
+        for svc_id in abilities_by_svc
+            .keys()
+            .chain(state_by_svc.keys())
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            if matches!(svc_id.as_str(), "control" | "config" | "owod")
+                || products_map.contains_key(&svc_id)
+                || !is_valid_surface_name(&svc_id)
+            {
+                continue;
+            }
+            let entry = build_shell_product_entry(
+                &svc_id,
+                &svc_id,
+                surface_label(&svc_id),
+                "Live service discovered via owod",
+                product_icon_for(&svc_id, None),
+                "owod",
+                "schema_rpc",
+                None,
+                None,
+                state_by_svc.get(&svc_id),
+                abilities_by_svc.get(&svc_id),
+                probes.get(&svc_id),
+            );
+            products_map.insert(svc_id, entry);
+        }
+
+        let core_views = json!([
+            {
+                "id": "overview",
+                "label": "Overview",
+                "icon": "/icons/owo-line.svg",
+                "subtitle": "Unified OwO Line ecosystem status, quick cards & mounted product surfaces"
+            },
+            {
+                "id": "config",
+                "label": "Config",
+                "icon": "/icons/owo-control.svg",
+                "subtitle": "Shared hub configuration (~/.config/owo/owo.toml)"
+            },
+            {
+                "id": "approve",
+                "label": "Approvals",
+                "icon": "/icons/owo-control.svg",
+                "subtitle": "Concept C Micro-Approval Cards for trust-boundary actions",
+                "badge_count": pending_approvals
+            },
+            {
+                "id": "install",
+                "label": "Install & Updates",
+                "icon": "/icons/owo-line.svg",
+                "subtitle": "Modular 3-Zone component installation & updates (Micro-Approval gated)"
+            },
+            {
+                "id": "setup",
+                "label": "Setup Wizard",
+                "icon": "/icons/owo-line.svg",
+                "subtitle": "Guided Apple Silicon onboarding, Persona Suites & lifecycle toggles"
+            }
+        ]);
+
+        let products: Vec<Value> = products_map.into_values().collect();
+
+        ApiReply::ok(json!({
+            "owod_connected": owod_connected,
+            "default_surface": DEFAULT_SURFACE,
+            "active_profile": active_profile,
+            "active_theme": active_theme,
+            "pending_approvals": pending_approvals,
+            "core_views": core_views,
+            "products": products,
+        }))
+    }
+}
+
+/// Reads `[security].require_signed_components` from `owo.toml` (fail-closed `true` default).
+#[must_use]
+pub fn require_signed_components_in(config_dir: &Path) -> bool {
+    ConfigStore::new(config_dir)
+        .load_file_json(&ConfigFile::owo())
+        .ok()
+        .flatten()
+        .and_then(|(val, _)| {
+            val.get("security")
+                .and_then(|s| s.get("require_signed_components"))
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(true)
+}
+
+fn bundled_surface_description(surface: &str) -> &'static str {
+    match surface {
+        "mux" => "Live OwO Mux settings over its 0600 control socket",
+        "speak" => "Dictation overlay, Touch ID policy & vault status",
+        "hardware" => "USB CDC broker, OwO Terminal & OwO Pad controls",
+        "macros" => "Global hotkeys, keypad profiles, actions & permissions",
+        "maker" => "Local CAD, ECAD, Blender & offline DFM toolchain",
+        "harness" => "Zone A workspace ($OWO_HOME) & read-only skills",
+        "print" => "Local LAN slicer, printer telemetry & safety-gated print jobs",
+        _ => "OwO Line product surface",
+    }
+}
+
+fn product_icon_for(surface: &str, manifest_icon: Option<&str>) -> String {
+    if let Some(raw) = manifest_icon
+        && raw.starts_with("/icons/")
+        && static_path(raw).is_some()
+    {
+        return raw.to_string();
+    }
+    match surface {
+        "mux" => "/icons/owo-mux.svg",
+        "speak" => "/icons/owo-speak.svg",
+        "hardware" => "/icons/owo-terminal.svg",
+        "macros" => "/icons/owo-macros.svg",
+        "maker" => "/icons/owo-maker.svg",
+        "harness" => "/icons/owo-harness.svg",
+        "print" => "/icons/owo-print.svg",
+        "monitor" => "/icons/owo-monitor.svg",
+        _ => "/icons/owo-line.svg",
+    }
+    .to_string()
+}
+
+fn summary_state_name(state: SummaryState) -> &'static str {
+    match state {
+        SummaryState::Idle => "idle",
+        SummaryState::Thinking => "thinking",
+        SummaryState::Working => "working",
+        SummaryState::Happy => "happy",
+        SummaryState::Alert => "alert",
+        SummaryState::Sleeping => "sleeping",
+        _ => "idle",
+    }
+}
+
+fn summary_state_priority(state: SummaryState) -> u8 {
+    match state {
+        SummaryState::Alert => 5,
+        SummaryState::Working => 4,
+        SummaryState::Thinking => 3,
+        SummaryState::Happy => 2,
+        SummaryState::Idle => 1,
+        SummaryState::Sleeping => 0,
+        _ => 1,
+    }
+}
+
+/// Maps live `StateTable` entries, `owod` abilities, and standalone socket probes into the
+/// canonical 6-state badge (`running`, `idle`, `busy`, `degraded`, `stopped`, `error`).
+fn derive_status_badge(
+    entries: Option<&Vec<StateEntry>>,
+    abilities: Option<&owo_ctl::ProductAbilitiesRecord>,
+    probe: Option<&SocketProbe>,
+) -> (&'static str, Option<&'static str>, String) {
+    if let Some(list) = entries
+        && !list.is_empty()
+    {
+        let top_summary = list
+            .iter()
+            .filter_map(|e| e.summary_state)
+            .max_by_key(|s| summary_state_priority(*s));
+
+        for entry in list {
+            if let Some(raw_status) = entry.payload.get("status").and_then(Value::as_str) {
+                let badge = match raw_status.to_ascii_lowercase().as_str() {
+                    "running" | "ok" | "healthy" | "live" => Some("running"),
+                    "idle" => Some("idle"),
+                    "busy" | "working" | "thinking" => Some("busy"),
+                    "degraded" | "warning" => Some("degraded"),
+                    "stopped" | "offline" | "sleeping" => Some("stopped"),
+                    "error" | "alert" | "failed" => Some("error"),
+                    _ => None,
+                };
+                if let Some(b) = badge {
+                    let summary = entry
+                        .payload
+                        .get("summary")
+                        .or_else(|| entry.payload.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(b)
+                        .to_string();
+                    return (b, top_summary.map(summary_state_name), summary);
+                }
+            }
+        }
+
+        if let Some(s) = top_summary {
+            let badge = match s {
+                SummaryState::Alert => "error",
+                SummaryState::Working | SummaryState::Thinking => "busy",
+                SummaryState::Happy => "running",
+                SummaryState::Idle => "idle",
+                SummaryState::Sleeping => "stopped",
+                _ => "idle",
+            };
+            return (
+                badge,
+                Some(summary_state_name(s)),
+                format!("state: {}", summary_state_name(s)),
+            );
+        }
+
+        return (
+            "running",
+            None,
+            format!("{} live state entries", list.len()),
+        );
+    }
+
+    if let Some(ab) = abilities {
+        if ab.online {
+            return (
+                "running",
+                Some("happy"),
+                format!("online ({} commands)", ab.abilities.commands.len()),
+            );
+        }
+        return (
+            "stopped",
+            Some("sleeping"),
+            "registered (offline)".to_string(),
+        );
+    }
+
+    if let Some(p) = probe {
+        if !p.exists {
+            return ("stopped", None, "socket not present".to_string());
+        }
+        if !p.permissions_ok {
+            return (
+                "error",
+                Some("alert"),
+                p.error
+                    .clone()
+                    .unwrap_or_else(|| "socket permissions invalid".to_string()),
+            );
+        }
+        if p.reachable {
+            if let Some(ref h) = p.health {
+                return match h.status {
+                    HealthStatus::Ok => ("running", Some("happy"), "ok".to_string()),
+                    HealthStatus::Degraded => ("degraded", Some("working"), "degraded".to_string()),
+                    HealthStatus::Error => ("error", Some("alert"), "error".to_string()),
+                };
+            }
+            return ("running", Some("happy"), "socket reachable".to_string());
+        }
+        return (
+            "stopped",
+            None,
+            p.error
+                .clone()
+                .unwrap_or_else(|| "socket unreachable".to_string()),
+        );
+    }
+
+    ("stopped", None, "not running".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_shell_product_entry(
+    service_id: &str,
+    surface: &str,
+    label: &str,
+    description: &str,
+    icon: String,
+    source: &str,
+    panel_kind: &str,
+    bundle_dir: Option<String>,
+    config_file: Option<String>,
+    entries: Option<&Vec<StateEntry>>,
+    abilities: Option<&owo_ctl::ProductAbilitiesRecord>,
+    probe: Option<&SocketProbe>,
+) -> Value {
+    let (status_badge, summary_state, health_summary) =
+        derive_status_badge(entries, abilities, probe);
+    let version = abilities
+        .map(|a| a.version.clone())
+        .or_else(|| {
+            entries.and_then(|list| {
+                list.iter().find_map(|e| {
+                    e.payload
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+            })
+        })
+        .or_else(|| probe.and_then(|p| p.ping.as_ref().map(|ping| ping.version.clone())));
+
+    let tools: Vec<Value> = abilities
+        .map(|a| {
+            a.abilities
+                .commands
+                .iter()
+                .map(|c| {
+                    json!({
+                        "name": c.name,
+                        "description": c.description,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let state_entries: Vec<Value> = entries
+        .map(|list| {
+            list.iter()
+                .map(|e| {
+                    let payload_val = redact_console_value(&Value::Object(e.payload.clone()));
+                    json!({
+                        "key": e.key,
+                        "summary_state": e.summary_state.map(summary_state_name),
+                        "payload": payload_val,
+                        "updated_at_unix_ms": e.updated_at_unix_ms,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    json!({
+        "service_id": service_id,
+        "surface": surface,
+        "label": label,
+        "description": description,
+        "icon": icon,
+        "source": source,
+        "panel_kind": panel_kind,
+        "bundle_dir": bundle_dir,
+        "config_file": config_file,
+        "status_badge": status_badge,
+        "summary_state": summary_state,
+        "version": version,
+        "health_summary": health_summary,
+        "tools": tools,
+        "state_entries": state_entries,
+    })
 }
 
 /// Resolves Mux's `control.sock` in strict priority order (closes GAP-2):

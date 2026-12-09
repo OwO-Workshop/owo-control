@@ -409,10 +409,11 @@ impl OwodReactor {
             config.app_search_dirs.clone(),
             config.verify_code_signing,
         );
-        let ui_ctx = OwodUiContext::new(
+        let ui_ctx = OwodUiContext::with_manifest_share_dirs(
             config.config_dir.clone(),
             config.runtime_dir.clone(),
             config.app_search_dirs.clone(),
+            config.manifest_share_dirs.clone(),
         );
 
         let mut reactor = Self {

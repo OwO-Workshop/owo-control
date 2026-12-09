@@ -40,7 +40,10 @@ use crate::ui_approvals::{
     summarize_service_args,
 };
 use crate::ui_assets::{CANONICAL_THEME_PRESETS, normalize_theme_preset};
-use crate::ui_guard::UiSurface;
+use crate::ui_guard::{
+    BUNDLED_PRODUCT_SURFACES, CORE_SURFACES, DEFAULT_SURFACE, is_allowed_surface,
+    is_valid_surface_name,
+};
 use crate::ui_http::try_open_in_mux;
 
 const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -935,13 +938,38 @@ impl McpGateway {
                 let raw_surface = args
                     .get("surface")
                     .and_then(Value::as_str)
-                    .unwrap_or("config");
-                let surface = UiSurface::parse(raw_surface).ok_or_else(|| {
-                    format!(
+                    .unwrap_or(DEFAULT_SURFACE);
+                let dynamic_surfaces: Vec<String> = crate::discovery::discover_validated_manifests(
+                    &crate::discovery::default_app_search_dirs(),
+                    crate::ui_api::require_signed_components_in(&self.opts.config_dir),
+                )
+                .into_iter()
+                .filter_map(|d| {
+                    let s = d
+                        .manifest
+                        .ui_surface
+                        .as_ref()
+                        .map(|u| u.surface.clone())
+                        .unwrap_or(d.manifest.service_id);
+                    is_valid_surface_name(&s).then_some(s)
+                })
+                .collect();
+                if !is_allowed_surface(raw_surface, &dynamic_surfaces) {
+                    let mut expected: Vec<&str> = CORE_SURFACES
+                        .iter()
+                        .chain(BUNDLED_PRODUCT_SURFACES.iter())
+                        .copied()
+                        .collect();
+                    for dyn_s in &dynamic_surfaces {
+                        if !expected.contains(&dyn_s.as_str()) {
+                            expected.push(dyn_s.as_str());
+                        }
+                    }
+                    return Err(format!(
                         "unknown ui surface '{raw_surface}' (expected one of: {})",
-                        UiSurface::ALL.map(UiSurface::as_str).join(", ")
-                    )
-                })?;
+                        expected.join(", ")
+                    ));
+                }
                 let dry_run = args
                     .get("dry_run")
                     .and_then(Value::as_bool)
@@ -950,13 +978,13 @@ impl McpGateway {
                 let opened_in_mux = if dry_run {
                     false
                 } else {
-                    try_open_in_mux(surface, &self.opts.runtime_dir)
+                    try_open_in_mux(raw_surface, &self.opts.runtime_dir)
                 };
                 let payload = json!({
-                    "surface": surface.as_str(),
+                    "surface": raw_surface,
                     "opened_in_mux": opened_in_mux,
                     "transport": if opened_in_mux { "owo-ui-af-unix" } else { "standalone-cli" },
-                    "ui_command": format!("owo ui {}", surface.as_str()),
+                    "ui_command": format!("owo ui {raw_surface}"),
                 });
                 let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
                 Ok(ToolCallResult {
@@ -1790,8 +1818,18 @@ fn staged_approval_reply(card: &ApprovalCard) -> Result<ToolCallResult, String> 
 }
 
 fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
-    let surfaces = UiSurface::ALL.map(UiSurface::as_str);
     let specs = known_component_specs();
+    let mut surfaces: Vec<String> = CORE_SURFACES
+        .iter()
+        .chain(BUNDLED_PRODUCT_SURFACES.iter())
+        .map(|s| (*s).to_string())
+        .collect();
+    for spec in &specs {
+        let svc = spec.id.strip_prefix("owo-").unwrap_or(spec.id.as_str());
+        if is_valid_surface_name(svc) && svc != "mcp" && !surfaces.iter().any(|s| s == svc) {
+            surfaces.push(svc.to_string());
+        }
+    }
     let comp_enum: Vec<String> = specs.iter().map(|s| s.id.clone()).collect();
     let mut uninstall_enum = comp_enum.clone();
     uninstall_enum.push("all".to_string());
