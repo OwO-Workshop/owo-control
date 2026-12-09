@@ -28,7 +28,13 @@
     },
     "services": {
       "type": "object",
+      "description": "Per-service MCP policy tables keyed by valid service_id (^[a-z0-9][a-z0-9_-]{0,31}$). Core services retain hardened safety invariants; newly dropped-in components are accepted dynamically via genericServicePolicy.",
       "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9_-]{0,31}$": {
+          "$ref": "#/$defs/genericServicePolicy"
+        }
+      },
       "properties": {
         "control": {
           "type": "object",
@@ -278,17 +284,12 @@
             },
             "services": {
               "type": "object",
+              "description": "Per-profile capability tier overrides keyed by valid service_id (^[a-z0-9][a-z0-9_-]{0,31}$), supporting both core services and drop-in components.",
               "additionalProperties": false,
-              "properties": {
-                "control": { "$ref": "#/$defs/policyTier" },
-                "mux": { "$ref": "#/$defs/policyTier" },
-                "speak": { "$ref": "#/$defs/policyTier" },
-                "hardware": { "$ref": "#/$defs/policyTier" },
-                "macros": { "$ref": "#/$defs/policyTier" },
-                "print": { "$ref": "#/$defs/policyTier" },
-                "maker": { "$ref": "#/$defs/policyTier" },
-                "config": { "$ref": "#/$defs/policyTier" },
-                "harness": { "$ref": "#/$defs/policyTier" }
+              "patternProperties": {
+                "^[a-z0-9][a-z0-9_-]{0,31}$": {
+                  "$ref": "#/$defs/policyTier"
+                }
               }
             },
             "tool_allowlist": {
@@ -352,6 +353,16 @@
       "type": "string",
       "enum": ["off", "read-only", "prompt-user", "allow"],
       "description": "Fail-closed capability tier: 'off' (disabled), 'read-only' (safe queries only), 'prompt-user' (stages exact diff/action in a 1-click human Micro-Approval Card or Touch ID confirmation), 'allow' (non-destructive service operations execute directly; privileged mutations still escalate to 'prompt-user')."
+    },
+    "genericServicePolicy": {
+      "type": "object",
+      "required": ["mode"],
+      "description": "Open-world service policy contract applied to any valid service_id under services.*. Validates mode without clashing with hardened per-service properties on core services (which each enforce additionalProperties: false).",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/policyTier"
+        }
+      }
     }
   }
 }
