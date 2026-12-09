@@ -1,13 +1,21 @@
 //! Top-level read-only `owo doctor` aggregating config validation, `0600` socket/app
 //! discovery, and `owo mcp doctor` checks (`ADR-0004` compliant).
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use owo_config::{ConfigStore, discover_config_files_in_dir, verify_dir_permissions};
+use owo_ctl::{MAX_SUN_PATH_BYTES, verify_socket_dir, verify_socket_file};
 use serde::Serialize;
 
+use crate::ctl_client::{OwodClientConfig, OwodOutcome, owod_probe_status};
+use crate::daemon::{
+    DaemonPaths, PlistInspection, default_libexec_search_dirs, inspect_owod_plist,
+    resolve_libexec_binary,
+};
 use crate::discovery::{DiscoverySnapshot, discover_system};
 use crate::mcp_doctor::{DoctorReport as McpDoctorReport, run_doctor as run_mcp_doctor};
 
@@ -28,6 +36,42 @@ pub struct ConfigCheckReport {
     pub ok: bool,
 }
 
+/// Health check for a single `owod` runtime socket (`owod.sock` or `ui.sock`).
+#[derive(Debug, Clone, Serialize)]
+pub struct OwodSocketCheck {
+    pub name: String,
+    pub path: PathBuf,
+    pub sun_len_bytes: usize,
+    pub sun_len_ok: bool,
+    pub exists: bool,
+    pub permissions_ok: bool,
+    pub error: Option<String>,
+}
+
+/// Presence check for a `libexec/` helper binary (`owod`, `owo-fetch`, `owo-hw-broker`).
+#[derive(Debug, Clone, Serialize)]
+pub struct LibexecHelperCheck {
+    pub name: String,
+    pub found: bool,
+    pub path: Option<PathBuf>,
+}
+
+/// `owod` daemon, LaunchAgent, socket, and `libexec/` health summary.
+#[derive(Debug, Clone, Serialize)]
+pub struct OwodDoctorReport {
+    pub state: String,
+    pub note: String,
+    pub launch_agent: PlistInspection,
+    pub owod_socket: OwodSocketCheck,
+    pub ui_socket: OwodSocketCheck,
+    pub version: Option<String>,
+    pub pid: Option<u32>,
+    pub uptime_secs: Option<u64>,
+    pub connected_services: Vec<String>,
+    pub libexec_helpers: Vec<LibexecHelperCheck>,
+    pub ok: bool,
+}
+
 /// Aggregated read-only report emitted by top-level `owo doctor`.
 #[derive(Debug, Serialize)]
 pub struct SystemDoctorReport {
@@ -36,16 +80,232 @@ pub struct SystemDoctorReport {
     pub runtime_dir: PathBuf,
     pub runtime_dir_ok: bool,
     pub discovery: DiscoverySnapshot,
+    pub owod: OwodDoctorReport,
     pub mcp: McpDoctorReport,
     pub recommendations: Vec<String>,
 }
 
-/// Runs all read-only system health checks across config, sockets/discovery, and MCP.
+fn inspect_owod_socket(name: &str, path: &Path) -> OwodSocketCheck {
+    let sun_len_bytes = path.as_os_str().as_bytes().len();
+    let sun_len_ok = sun_len_bytes <= MAX_SUN_PATH_BYTES;
+    let mut exists = false;
+    let mut permissions_ok = true;
+    let mut error = if !sun_len_ok {
+        Some(format!(
+            "socket path is {sun_len_bytes} bytes, exceeding 103-byte sun_path limit"
+        ))
+    } else {
+        None
+    };
+
+    if let Some(parent) = path.parent()
+        && fs::symlink_metadata(parent).is_ok()
+        && let Err(e) = verify_socket_dir(parent)
+    {
+        permissions_ok = false;
+        error = Some(e.to_string());
+    }
+
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            exists = true;
+            if let Err(e) = verify_socket_file(path) {
+                permissions_ok = false;
+                error = Some(e.to_string());
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            exists = true;
+            permissions_ok = false;
+            error = Some(format!("cannot inspect socket: {e}"));
+        }
+    }
+
+    OwodSocketCheck {
+        name: name.to_string(),
+        path: path.to_path_buf(),
+        sun_len_bytes,
+        sun_len_ok,
+        exists,
+        permissions_ok,
+        error,
+    }
+}
+
+fn inspect_owod_health(
+    daemon_paths: &DaemonPaths,
+    ctl_cfg: &OwodClientConfig,
+    libexec_dirs: &[PathBuf],
+    recommendations: &mut Vec<String>,
+) -> OwodDoctorReport {
+    let launch_agent = inspect_owod_plist(&daemon_paths.plist_path);
+    let owod_socket = inspect_owod_socket("owod.sock", &daemon_paths.owod_socket);
+    let ui_socket = inspect_owod_socket("ui.sock", &daemon_paths.ui_socket);
+
+    if launch_agent.error.is_some()
+        || (launch_agent.installed && (!launch_agent.sock_path_mode_ok || launch_agent.is_symlink))
+    {
+        recommendations.push(format!(
+            "Reinstall owod LaunchAgent plist (`owo daemon install`): {}",
+            launch_agent
+                .error
+                .as_deref()
+                .unwrap_or("invalid SockPathMode or symlink")
+        ));
+    }
+    for sock in [&owod_socket, &ui_socket] {
+        if !sock.sun_len_ok {
+            recommendations.push(format!(
+                "{} exceeds 103-byte sun_path limit ({} bytes); use _CS_DARWIN_USER_TEMP_DIR fallback",
+                sock.name, sock.sun_len_bytes
+            ));
+        } else if !sock.permissions_ok {
+            recommendations.push(format!(
+                "{} has insecure permissions ({}): {}",
+                sock.name,
+                sock.path.display(),
+                sock.error.as_deref().unwrap_or("must be 0600 in 0700 dir")
+            ));
+        }
+    }
+
+    let libexec_helpers: Vec<LibexecHelperCheck> = ["owod", "owo-fetch", "owo-hw-broker"]
+        .iter()
+        .map(|name| {
+            let path = resolve_libexec_binary(name, libexec_dirs);
+            LibexecHelperCheck {
+                name: (*name).to_string(),
+                found: path.is_some(),
+                path,
+            }
+        })
+        .collect();
+
+    let (state, note, version, pid, uptime_secs, connected_services, probe_ok) =
+        match owod_probe_status(ctl_cfg) {
+            OwodOutcome::Ok(probe) => (
+                "running".to_string(),
+                format!("live ({})", probe.daemon_status),
+                Some(probe.daemon_version),
+                probe.daemon_pid,
+                Some(probe.daemon_uptime_secs),
+                probe.connected_services,
+                true,
+            ),
+            OwodOutcome::Fallback(_) => {
+                if launch_agent.installed {
+                    (
+                        "stopped".to_string(),
+                        "optional daemon stopped (on-demand launchd socket activation)".to_string(),
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                        true,
+                    )
+                } else {
+                    (
+                        "not_installed".to_string(),
+                        "optional daemon not installed (Pillar 1 standalone mode healthy)"
+                            .to_string(),
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                        true,
+                    )
+                }
+            }
+            OwodOutcome::FailClosed(err) => {
+                recommendations.push(format!("Fix owod.sock security/auth error: {err}"));
+                (
+                    "error".to_string(),
+                    format!("fail-closed probe error: {err}"),
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    false,
+                )
+            }
+        };
+
+    let plist_ok = launch_agent.error.is_none()
+        && (!launch_agent.installed
+            || (!launch_agent.is_symlink && launch_agent.sock_path_mode_ok));
+    let sockets_ok = owod_socket.sun_len_ok
+        && ui_socket.sun_len_ok
+        && owod_socket.permissions_ok
+        && ui_socket.permissions_ok;
+
+    OwodDoctorReport {
+        state,
+        note,
+        launch_agent,
+        owod_socket,
+        ui_socket,
+        version,
+        pid,
+        uptime_secs,
+        connected_services,
+        libexec_helpers,
+        ok: plist_ok && sockets_ok && probe_ok,
+    }
+}
+
+/// Runs all read-only system health checks across config, sockets/discovery, `owod`, and MCP.
 #[must_use]
 pub fn run_system_doctor(
     config_dir: &Path,
     runtime_dir: &Path,
     app_search_dirs: &[PathBuf],
+) -> SystemDoctorReport {
+    let home_dir = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| runtime_dir.to_path_buf());
+    let env_ctl_sock = std::env::var_os("OWO_CTL_SOCK").map(PathBuf::from);
+    let darwin_tmp = owo_ctl::darwin_user_temp_dir();
+    let daemon_paths = DaemonPaths::resolve_with(
+        env_ctl_sock.as_deref(),
+        Some(runtime_dir),
+        &home_dir,
+        darwin_tmp.as_deref(),
+    )
+    .unwrap_or_else(|_| {
+        let launch_agents_dir = home_dir.join("Library").join("LaunchAgents");
+        DaemonPaths {
+            plist_path: launch_agents_dir
+                .join(format!("{}.plist", crate::daemon::OWOD_LAUNCH_AGENT_LABEL)),
+            launch_agents_dir,
+            runtime_dir: runtime_dir.to_path_buf(),
+            owod_socket: runtime_dir.join("owod.sock"),
+            ui_socket: runtime_dir.join("ui.sock"),
+            log_dir: home_dir.join("Library").join("Logs").join("owo"),
+        }
+    });
+    let mut ctl_cfg = OwodClientConfig::for_socket(daemon_paths.owod_socket.clone());
+    ctl_cfg.version_heal_retry_delay = std::time::Duration::ZERO;
+    run_system_doctor_with_owod(
+        config_dir,
+        runtime_dir,
+        app_search_dirs,
+        &daemon_paths,
+        &ctl_cfg,
+        &default_libexec_search_dirs(),
+    )
+}
+
+/// Runs all read-only system health checks with explicit `owod` paths and `libexec/` dirs.
+#[must_use]
+pub fn run_system_doctor_with_owod(
+    config_dir: &Path,
+    runtime_dir: &Path,
+    app_search_dirs: &[PathBuf],
+    daemon_paths: &DaemonPaths,
+    ctl_cfg: &OwodClientConfig,
+    libexec_dirs: &[PathBuf],
 ) -> SystemDoctorReport {
     let mut recommendations: Vec<String> = Vec::new();
 
@@ -159,7 +419,10 @@ pub fn run_system_doctor(
         }
     }
 
-    // 3. MCP doctor (fail-closed policy + ADR-0004 read-only agent config inspection).
+    // 3. `owod` LaunchAgent, sockets (`0600`/`0700` & `SUN_LEN <= 103`), live health, and `libexec/`.
+    let owod = inspect_owod_health(daemon_paths, ctl_cfg, libexec_dirs, &mut recommendations);
+
+    // 4. MCP doctor (fail-closed policy + ADR-0004 read-only agent config inspection).
     let mcp = run_mcp_doctor(config_dir, runtime_dir);
     for rec in &mcp.recommendations {
         if !recommendations.contains(rec) {
@@ -167,7 +430,7 @@ pub fn run_system_doctor(
         }
     }
 
-    let healthy = config.ok && runtime_dir_ok && sockets_ok && mcp.healthy;
+    let healthy = config.ok && runtime_dir_ok && sockets_ok && owod.ok && mcp.healthy;
 
     SystemDoctorReport {
         healthy,
@@ -175,6 +438,7 @@ pub fn run_system_doctor(
         runtime_dir: runtime_dir.to_path_buf(),
         runtime_dir_ok,
         discovery,
+        owod,
         mcp,
         recommendations,
     }
@@ -184,48 +448,44 @@ pub fn run_system_doctor(
 #[must_use]
 pub fn render_system_doctor_text(report: &SystemDoctorReport) -> String {
     let mut out = String::new();
-    out.push_str("OwO Doctor (read-only; ADR-0004 compliant)\n");
-    out.push_str(&format!(
-        "  Overall      : {}\n",
+    let _ = writeln!(
+        out,
+        "OwO Doctor (read-only; ADR-0004 compliant)\n  Overall      : {}\n\nConfig (Zone 1):\n  Directory    : {} ({})",
         if report.healthy {
             "HEALTHY"
         } else {
             "ATTENTION REQUIRED (fail-closed)"
-        }
-    ));
-
-    out.push_str("\nConfig (Zone 1):\n");
-    out.push_str(&format!(
-        "  Directory    : {} ({})\n",
+        },
         report.config.config_dir.display(),
         if report.config.config_dir_ok {
             "0700 ok"
         } else {
             "check needed"
-        }
-    ));
+        },
+    );
     if report.config.validated_files.is_empty() {
         out.push_str("  Files        : (none present; defaults valid)\n");
     } else {
-        out.push_str(&format!(
-            "  Files        : {}\n",
+        let _ = writeln!(
+            out,
+            "  Files        : {}",
             report.config.validated_files.join(", ")
-        ));
+        );
     }
     for err in &report.config.errors {
-        out.push_str(&format!("  ! {}: {}\n", err.file, err.error));
+        let _ = writeln!(out, "  ! {}: {}", err.file, err.error);
     }
 
-    out.push_str("\nRuntime & Sockets (Zone 2):\n");
-    out.push_str(&format!(
-        "  Runtime dir  : {} ({})\n",
+    let _ = writeln!(
+        out,
+        "\nRuntime & Sockets (Zone 2):\n  Runtime dir  : {} ({})",
         report.runtime_dir.display(),
         if report.runtime_dir_ok {
             "0700 ok"
         } else {
             "check needed"
         }
-    ));
+    );
     for s in &report.discovery.sockets {
         let state = if s.reachable {
             "live"
@@ -236,32 +496,90 @@ pub fn render_system_doctor_text(report: &SystemDoctorReport) -> String {
         } else {
             "absent"
         };
-        out.push_str(&format!(
-            "  - {:<10} : {:<14} {}\n",
+        let _ = writeln!(
+            out,
+            "  - {:<10} : {:<14} {}",
             s.service,
             state,
             s.socket_path.display()
-        ));
+        );
     }
 
-    out.push_str("\nMCP Policy & Gateways:\n");
-    out.push_str(&format!(
-        "  Policy       : {} ({})\n",
+    out.push_str("\nOwO Daemon (owod):\n");
+    let _ = writeln!(
+        out,
+        "  Daemon       : {} — {}",
+        report.owod.state, report.owod.note
+    );
+    if let Some(ref ver) = report.owod.version {
+        let _ = writeln!(
+            out,
+            "  Version      : {ver} (pid={}, uptime={}s)",
+            report
+                .owod
+                .pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".into()),
+            report.owod.uptime_secs.unwrap_or(0)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  LaunchAgent  : {} ({})",
+        report.owod.launch_agent.path.display(),
+        if !report.owod.launch_agent.installed {
+            "not installed"
+        } else if report.owod.launch_agent.sock_path_mode_ok && !report.owod.launch_agent.is_symlink
+        {
+            "installed; SockPathMode=384 ok"
+        } else {
+            "check needed"
+        }
+    );
+    for sock in [&report.owod.owod_socket, &report.owod.ui_socket] {
+        let state = if !sock.sun_len_ok {
+            "SUN_LEN > 103"
+        } else if !sock.permissions_ok {
+            "INSECURE"
+        } else if sock.exists {
+            "0600 ok"
+        } else {
+            "absent"
+        };
+        let _ = writeln!(
+            out,
+            "  - {:<10} : {:<14} ({} B) {}",
+            sock.name,
+            state,
+            sock.sun_len_bytes,
+            sock.path.display()
+        );
+    }
+    out.push_str("  Helpers      : ");
+    for (idx, h) in report.owod.libexec_helpers.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{}={}", h.name, if h.found { "ok" } else { "missing" });
+    }
+    let _ = writeln!(
+        out,
+        "\n\nMCP Policy & Gateways:\n  Policy       : {} ({})",
         report.mcp.policy_path.display(),
         if report.mcp.policy_valid {
             "valid 0600"
         } else {
             "fail-closed -> off"
         }
-    ));
+    );
     for (svc, tier) in &report.mcp.service_tiers {
-        out.push_str(&format!("  - {:<10} : {tier}\n", svc));
+        let _ = writeln!(out, "  - {svc:<10} : {tier}");
     }
 
     if !report.recommendations.is_empty() {
         out.push_str("\nRecommendations:\n");
         for r in &report.recommendations {
-            out.push_str(&format!("  * {r}\n"));
+            let _ = writeln!(out, "  * {r}");
         }
     }
     out

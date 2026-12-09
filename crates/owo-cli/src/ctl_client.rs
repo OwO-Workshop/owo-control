@@ -47,16 +47,22 @@ pub struct OwodClientConfig {
 }
 
 impl OwodClientConfig {
-    /// Builds the default `owod.sock` client config using `SPEC.md` §2.1 path resolution.
-    pub fn from_defaults() -> Result<Self, String> {
-        let socket_path = resolve_socket_path().map_err(|e| e.to_string())?;
-        Ok(Self {
+    /// Builds an `owod.sock` client config for an explicit socket path.
+    #[must_use]
+    pub fn for_socket(socket_path: PathBuf) -> Self {
+        Self {
             socket_path,
             expected_version: env!("CARGO_PKG_VERSION").to_string(),
             connect_timeout: OWOD_CONNECT_TIMEOUT,
             version_heal_retry_delay: VERSION_HEAL_RETRY_DELAY,
             auth_policy: PeerAuthPolicy::default(),
-        })
+        }
+    }
+
+    /// Builds the default `owod.sock` client config using `SPEC.md` §2.1 path resolution.
+    pub fn from_defaults() -> Result<Self, String> {
+        let socket_path = resolve_socket_path().map_err(|e| e.to_string())?;
+        Ok(Self::for_socket(socket_path))
     }
 }
 
@@ -228,16 +234,28 @@ pub fn owod_abilities_get(
     }
 }
 
-/// Calls `health.get` on `owod.sock`, returning the wire JSON object directly.
-pub fn owod_health_get(
+/// Calls an arbitrary `owo-ctl/v1` method on `owod.sock` (with version-mismatch self-heal).
+pub fn owod_call(
     cfg: &OwodClientConfig,
-    params: &HealthGetParams,
+    method: &str,
+    params: Map<String, Value>,
 ) -> OwodOutcome<Map<String, Value>> {
     let mut client = match connect_owod(cfg) {
         OwodOutcome::Ok(c) => c,
         OwodOutcome::Fallback(r) => return OwodOutcome::Fallback(r),
         OwodOutcome::FailClosed(e) => return OwodOutcome::FailClosed(e),
     };
+    match client.call(method, params) {
+        Ok(res_map) => OwodOutcome::Ok(res_map),
+        Err(err) => classify_ctl_error(err),
+    }
+}
+
+/// Calls `health.get` on `owod.sock`, returning the wire JSON object directly.
+pub fn owod_health_get(
+    cfg: &OwodClientConfig,
+    params: &HealthGetParams,
+) -> OwodOutcome<Map<String, Value>> {
     let mut map = Map::new();
     if let Some(ref sid) = params.service_id {
         map.insert("service_id".into(), Value::String(sid.clone()));
@@ -245,7 +263,88 @@ pub fn owod_health_get(
     if params.probe_live {
         map.insert("probe_live".into(), Value::Bool(true));
     }
-    match client.call("health.get", map) {
+    owod_call(cfg, "health.get", map)
+}
+
+/// Read-only status probe snapshot from `owod.sock` (`hello` + `health.get`),
+/// without triggering version-mismatch drain.
+#[derive(Debug, Clone)]
+pub struct OwodStatusProbe {
+    pub daemon_version: String,
+    pub daemon_pid: Option<u32>,
+    pub daemon_status: String,
+    pub daemon_uptime_secs: u64,
+    pub connected_services: Vec<String>,
+}
+
+/// Probes `owod.sock` read-only via `hello` + `health.get` (no version-mismatch self-heal).
+pub fn owod_probe_status(cfg: &OwodClientConfig) -> OwodOutcome<OwodStatusProbe> {
+    let (mut client, hello_res) = match connect_once(cfg) {
+        Ok(pair) => pair,
+        Err(err) => return classify_ctl_error(err),
+    };
+    let daemon_pid = u32::try_from(client.peer().pid).ok();
+    match client.call("health.get", Map::new()) {
+        Ok(res_map) => {
+            let daemon_status = res_map
+                .get("daemon_status")
+                .and_then(Value::as_str)
+                .unwrap_or("healthy")
+                .to_string();
+            let daemon_uptime_secs = res_map
+                .get("daemon_uptime_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let connected_services = res_map
+                .get("services")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|entry| {
+                            let status = entry
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("healthy");
+                            if matches!(status, "offline" | "stopped") {
+                                return None;
+                            }
+                            entry
+                                .get("service_id")
+                                .and_then(Value::as_str)
+                                .map(String::from)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            OwodOutcome::Ok(OwodStatusProbe {
+                daemon_version: hello_res.daemon_version,
+                daemon_pid,
+                daemon_status,
+                daemon_uptime_secs,
+                connected_services,
+            })
+        }
+        Err(err) => classify_ctl_error(err),
+    }
+}
+
+/// Sends `update.drain` to `owod.sock` without triggering version-mismatch self-heal.
+pub fn owod_update_drain(
+    cfg: &OwodClientConfig,
+    target_version: &str,
+    deadline_ms: u64,
+) -> OwodOutcome<Map<String, Value>> {
+    let (mut client, _hello) = match connect_once(cfg) {
+        Ok(pair) => pair,
+        Err(err) => return classify_ctl_error(err),
+    };
+    let mut map = Map::new();
+    map.insert(
+        "target_version".into(),
+        Value::String(target_version.to_string()),
+    );
+    map.insert("deadline_ms".into(), Value::from(deadline_ms));
+    match client.call("update.drain", map) {
         Ok(res_map) => OwodOutcome::Ok(res_map),
         Err(err) => classify_ctl_error(err),
     }
@@ -352,7 +451,7 @@ pub fn read_all_cached_abilities(runtime_dir: &Path) -> Vec<ProductAbilitiesReco
             out.push(record);
         }
     }
-    out.sort_by(|a, b| a.service_id.cmp(&b.service_id));
+    out.sort_unstable_by(|a, b| a.service_id.cmp(&b.service_id));
     out
 }
 

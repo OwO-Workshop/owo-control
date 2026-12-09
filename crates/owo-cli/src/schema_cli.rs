@@ -88,7 +88,7 @@ pub fn render_service_help(record: &ProductAbilitiesRecord) -> String {
 
     let _ = writeln!(out, "Actions:");
     let mut cmds: Vec<&CommandSpec> = record.abilities.commands.iter().collect();
-    cmds.sort_by(|a, b| a.name.cmp(&b.name));
+    cmds.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     let width = cmds
         .iter()
         .map(|c| action_name(&record.service_id, &c.name).len())
