@@ -1,5 +1,5 @@
-//! Version-pinned, SHA-256 integrity-verified loader for the `owo-hardware`
-//! Hardware Studio static WebView bundle (`dist-hardware-studio/`).
+//! Version-pinned, SHA-256 integrity-verified loader for mounted component
+//! static WebView UI bundles (including `owo-hardware`).
 //!
 //! Security invariants (fail-closed):
 //! - Refuses symlinks (`O_NOFOLLOW` + `symlink_metadata` on every path component)
@@ -28,10 +28,10 @@ use crate::ui_assets::{normalize_theme_preset, theme_color_scheme};
 /// Pinned `bundle-manifest.json` schema version produced by `owo-hardware`.
 pub const PINNED_HARDWARE_BUNDLE_SCHEMA_VERSION: u64 = 1;
 
-/// Pinned Hardware Studio bundle version (`owo-hardware/host/web/package.json`).
+/// Pinned `owo-hardware` UI bundle version (`owo-hardware/host/web/package.json`).
 pub const PINNED_HARDWARE_BUNDLE_VERSION: &str = "0.1.0";
 
-/// Optional environment variable overriding Hardware Studio bundle discovery.
+/// Optional environment variable overriding `owo-hardware` UI bundle discovery.
 pub const HARDWARE_BUNDLE_DIR_ENV: &str = "OWO_HARDWARE_BUNDLE_DIR";
 
 const MANIFEST_FILENAME: &str = "bundle-manifest.json";
@@ -41,14 +41,14 @@ const MAX_BUNDLE_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BUNDLE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REL_PATH_LEN: usize = 160;
 
-/// Verified static asset from the Hardware Studio bundle.
+/// Verified static asset from a mounted UI surface bundle.
 #[derive(Debug, Clone, Copy)]
 pub struct BundleAsset<'a> {
     pub content_type: &'static str,
     pub bytes: &'a [u8],
 }
 
-/// Outcome of locating and verifying the Hardware Studio bundle.
+/// Outcome of locating and verifying a mounted UI surface bundle.
 #[derive(Debug, Clone)]
 pub enum HardwareBundleLoad {
     Loaded(HardwareBundle),
@@ -249,7 +249,7 @@ pub fn resolve_surface_bundle_from_manifests(
     HardwareBundleLoad::Missing
 }
 
-/// Resolves and verifies the Hardware Studio bundle from `OWO_HARDWARE_BUNDLE_DIR`,
+/// Resolves and verifies the `owo-hardware` UI bundle from `OWO_HARDWARE_BUNDLE_DIR`,
 /// discovered component manifests (`ui_surface.bundle_dir`), or standard install directories.
 #[must_use]
 pub fn resolve_hardware_bundle_with_manifests(
@@ -284,7 +284,7 @@ pub fn resolve_hardware_bundle_with_manifests(
     HardwareBundleLoad::Missing
 }
 
-/// Loads and verifies a Hardware Studio bundle from `dir` fail-closed.
+/// Loads and verifies an `owo-hardware` UI bundle from `dir` fail-closed.
 #[must_use]
 pub fn load_hardware_bundle_from_dir(dir: &Path) -> HardwareBundleLoad {
     load_surface_bundle_from_dir(dir, "hardware", Some(PINNED_HARDWARE_BUNDLE_VERSION))

@@ -26,7 +26,7 @@ pub struct OwodUiContext {
 }
 
 impl OwodUiContext {
-    /// Initializes `UiAppState` and resolves the verified Hardware Studio bundle.
+    /// Initializes `UiAppState` and resolves the verified `owo-hardware` UI bundle.
     #[must_use]
     pub fn new(config_dir: PathBuf, runtime_dir: PathBuf, app_search_dirs: Vec<PathBuf>) -> Self {
         Self::with_manifest_share_dirs(
