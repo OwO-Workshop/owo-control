@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::{BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,10 +11,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use owo_config::{
     ConfigError, ConfigFile, EffectiveConfig, HELPER_ACTIONS_FILENAME, HELPER_HOTKEYS_FILENAME,
     HelperActionsWriteOutcome, LkgConfigStore, MuxAppPreset, PolicyTier, current_euid,
-    detect_secret_in_str, ensure_secure_dir, expand_config_path, parse_and_validate_helper_actions,
-    parse_and_validate_helper_hotkeys, read_secure_string, remove_mux_app, scan_json_for_secrets,
-    set_config_key, try_write_helper_actions_if_ungated, upsert_mux_app, validate_no_traversal,
-    verify_dir_permissions, write_helper_hotkeys,
+    detect_secret_in_str, ensure_secure_dir, expand_config_path, open_secure_read,
+    parse_and_validate_helper_actions, parse_and_validate_helper_hotkeys, read_secure_string,
+    remove_mux_app, scan_json_for_secrets, set_config_key, try_write_helper_actions_if_ungated,
+    upsert_mux_app, validate_no_traversal, verify_dir_permissions, write_helper_hotkeys,
 };
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, CommandInvokeParams, CommandInvokeResult, CtlError,
@@ -49,9 +49,8 @@ const CONSOLE_STREAM_LIMIT: usize = 256;
 /// Hard byte cap on redacted metadata previews in Control Console rows (`OWOD.md` §4.2).
 const CONSOLE_PREVIEW_MAX_BYTES: usize = 512;
 
-const CONSOLE_SENSITIVE_KEY_FRAGMENTS: [&str; 7] = [
+const CONSOLE_SENSITIVE_KEY_FRAGMENTS: [&str; 6] = [
     "token",
-    "approval_token",
     "secret",
     "password",
     "api_key",
@@ -1065,8 +1064,8 @@ impl UiAppState {
                 Ok(res) => {
                     // Ensure `self.config_dir/owo.toml` is persisted even if `owod` ran against
                     // a different config dir in tests, and push only to unmigrated legacy apps.
-                    let _ =
-                        set_config_key(&self.config_dir, ConfigFile::Owo, "theme.preset", preset);
+                    set_config_key(&self.config_dir, ConfigFile::Owo, "theme.preset", preset)
+                        .map_err(|err| ApiReply::err(400, err.to_string()))?;
                     if !res.notified_services.iter().any(|s| s == "mux") {
                         self.propagate_theme_to_mux(preset);
                     }
@@ -1237,10 +1236,6 @@ impl UiAppState {
                 self.console_invoke_standalone(command, &args_val)
             }
             Err(CtlError::Remote(err)) => {
-                let code_str = serde_json::to_value(err.code)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| format!("{:?}", err.code));
                 let status = match err.code {
                     ErrorCode::PolicyDenied
                     | ErrorCode::PtyAncestryDenied
@@ -1257,7 +1252,7 @@ impl UiAppState {
                     status,
                     body: json!({
                         "ok": false,
-                        "code": code_str,
+                        "code": err.code.as_str(),
                         "error": err.message,
                     }),
                     should_shutdown: false,
@@ -1276,93 +1271,40 @@ impl UiAppState {
     }
 
     /// Standalone fallback for `POST /api/console/invoke` when `owod` is absent.
-    /// Enforces `mcp-policy.toml`, Pillar 5 `APPROVAL_REQUIRED` staging, and `RULE-036` redaction.
+    /// Enforces `mcp-policy.toml`, Pillar 5 `APPROVAL_REQUIRED` staging (including destructive
+    /// hardware tools), and `RULE-036` redaction.
     fn console_invoke_standalone(&self, command: &str, args_val: &Value) -> ApiReply {
         let Some((service, action)) = command.split_once('.') else {
             return ApiReply::err(400, format!("invalid command '{command}'"));
         };
 
-        let lkg = LkgConfigStore::new(&self.config_dir, None);
-        let Ok(effective) = lkg.current() else {
-            return ApiReply {
-                status: 403,
-                body: json!({
-                    "ok": false,
-                    "code": "POLICY_DENIED",
-                    "error": "Failed to load mcp-policy.toml (fail-closed).",
-                }),
-                should_shutdown: false,
-            };
-        };
-        if !effective.mcp_policy_valid {
-            return ApiReply {
-                status: 403,
-                body: json!({
-                    "ok": false,
-                    "code": "POLICY_DENIED",
-                    "error": "mcp-policy.toml is invalid or insecure (fail-closed).",
-                }),
-                should_shutdown: false,
-            };
-        }
-        let tier = effective.mcp_policy.effective_tier(service, None);
-        if !tier.is_enabled() {
-            return ApiReply {
-                status: 403,
-                body: json!({
-                    "ok": false,
-                    "code": "POLICY_DENIED",
-                    "error": format!("Service '{service}' is disabled by mcp-policy.toml."),
-                }),
-                should_shutdown: false,
-            };
-        }
-
-        if tier == PolicyTier::PromptUser
-            || (service == "hardware" && is_privileged_hardware_action(action, false))
-        {
-            match self.approvals.stage(ApprovalKind::ServiceCall {
-                service: service.to_owned(),
-                tool: action.to_owned(),
-                args_summary: summarize_service_args(args_val),
-                arguments: args_val.clone(),
-            }) {
-                Ok(card) => {
-                    append_redacted_console_entry(
-                        &self.runtime_dir,
-                        service,
-                        command,
-                        "prompt_user",
-                        "staged",
-                        false,
-                        Some("APPROVAL_REQUIRED"),
-                        args_val,
-                    );
-                    return ApiReply {
-                        status: 202,
-                        body: json!({
-                            "ok": false,
-                            "code": "APPROVAL_REQUIRED",
-                            "approval_id": card.id,
-                            "ui_surface": "approve",
-                            "error": format!("Action '{command}' requires approval in owo ui approve."),
-                        }),
-                        should_shutdown: false,
-                    };
-                }
-                Err(err) => return ApiReply::err(400, err),
-            }
-        }
-
         let (socket_path, tier, effective) = match self.resolve_service_policy_and_socket(service) {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(mut reply) => {
+                if reply.status == 403
+                    && let Value::Object(ref mut map) = reply.body
+                {
+                    map.insert("ok".to_owned(), Value::Bool(false));
+                    map.insert("code".to_owned(), Value::String("POLICY_DENIED".to_owned()));
+                }
+                return reply;
+            }
         };
+
+        if tier == PolicyTier::PromptUser {
+            return self.stage_console_approval(service, command, action, args_val);
+        }
+
         let (mut client, raw_tool) =
             match self.connect_and_find_tool(service, action, &socket_path, tier, &effective) {
                 Ok(v) => v,
                 Err(reply) => return reply,
             };
+
+        if service == "hardware" && is_privileged_hardware_action(action, raw_tool.destructive) {
+            return self.stage_console_approval(service, command, action, args_val);
+        }
+
         match self.invoke_checked_tool(
             service,
             action,
@@ -1392,6 +1334,46 @@ impl UiAppState {
                 }))
             }
             Err(reply) => reply,
+        }
+    }
+
+    fn stage_console_approval(
+        &self,
+        service: &str,
+        command: &str,
+        action: &str,
+        args_val: &Value,
+    ) -> ApiReply {
+        match self.approvals.stage(ApprovalKind::ServiceCall {
+            service: service.to_owned(),
+            tool: action.to_owned(),
+            args_summary: summarize_service_args(args_val),
+            arguments: args_val.clone(),
+        }) {
+            Ok(card) => {
+                append_redacted_console_entry(
+                    &self.runtime_dir,
+                    service,
+                    command,
+                    "prompt_user",
+                    "staged",
+                    false,
+                    Some("APPROVAL_REQUIRED"),
+                    args_val,
+                );
+                ApiReply {
+                    status: 202,
+                    body: json!({
+                        "ok": false,
+                        "code": "APPROVAL_REQUIRED",
+                        "approval_id": card.id,
+                        "ui_surface": "approve",
+                        "error": format!("Action '{command}' requires approval in owo ui approve."),
+                    }),
+                    should_shutdown: false,
+                }
+            }
+            Err(err) => ApiReply::err(400, err),
         }
     }
 
@@ -1535,14 +1517,20 @@ fn truncate_console_preview(raw: &str, max_bytes: usize) -> String {
     format!("{}...", &raw[..end])
 }
 
-/// Reads the last `CONSOLE_STREAM_LIMIT` (`256`) redacted entries from `<runtime_dir>/mcp/audit.jsonl`.
+/// Streams the last `CONSOLE_STREAM_LIMIT` (`256`) redacted entries from
+/// `<runtime_dir>/mcp/audit.jsonl` (constant memory, handles files > 1 MiB, enforces
+/// `O_NOFOLLOW`, `0600`, and same-UID via `open_secure_read`).
 fn read_redacted_console_entries(runtime_dir: &Path) -> Vec<Value> {
     let audit_path = runtime_dir.join("mcp").join("audit.jsonl");
-    let Ok((raw, _)) = read_secure_string(&audit_path) else {
+    let Ok((file, _)) = open_secure_read(&audit_path) else {
         return Vec::new();
     };
+    let reader = BufReader::new(file);
     let mut ring: VecDeque<Value> = VecDeque::with_capacity(CONSOLE_STREAM_LIMIT);
-    for line in raw.lines() {
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;

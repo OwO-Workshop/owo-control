@@ -946,7 +946,7 @@ const APP_JS: &str = r#"
       refreshConsoleStream();
     }
     const badgeText = state.consoleOwodConnected ? 'owod live' : 'standalone';
-    const badgeVariant = state.consoleOwodConnected ? 'ok' : 'read-only';
+    const badgeVariant = state.consoleOwodConnected ? 'live' : 'read-only';
     const { card, body } = makeCard('Control Console / Mini-Terminal', badgeText, badgeVariant);
     card.dataset.owoPanel = 'control-console';
 

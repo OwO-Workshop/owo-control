@@ -3150,6 +3150,43 @@ fn ui_theme_fanout_and_console_invoke_route_through_owod_and_gap2_prefers_canoni
         "expected owod hello to advertise origin:ui for CallerOrigin::HumanUi"
     );
 
+    // Verify GAP-2: canonical `<runtime_dir>/mux/control.sock` takes priority over 1-release compat `../owo-mux/control.sock`.
+    {
+        use owo_ipc::{RpcRequest, RpcResponse, read_frame_bytes, write_frame};
+
+        let gap_env = ShortEnv::new("gap2")?;
+        let canonical_sock = gap_env.runtime_dir.join("mux").join("control.sock");
+        let compat_sock = gap_env.root.join("owo-mux").join("control.sock");
+        let canonical_listener = UnixIpcListener::bind(&canonical_sock)?;
+        let _compat_listener = UnixIpcListener::bind(&compat_sock)?;
+
+        let canonical_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit_bg = Arc::clone(&canonical_hit);
+        let mux_srv = thread::spawn(move || {
+            if let Ok((mut stream, _peer)) = canonical_listener.accept_verified() {
+                hit_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut reader = std::io::BufReader::new(stream.try_clone().ok()?);
+                if let Ok(Some(raw)) = read_frame_bytes(&mut reader)
+                    && let Ok(req) = serde_json::from_slice::<RpcRequest>(&raw)
+                {
+                    let resp = RpcResponse::ok(req.id, json!({ "source": "canonical" }));
+                    let _ = write_frame(&mut stream, &resp);
+                }
+            }
+            Some(())
+        });
+
+        let gap_state = gap_env.ui_state();
+        let reply = gap_state.dispatch_api(ApiEndpoint::MuxTool("get_state"), b"{}");
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert_eq!(reply.body["source"], json!("canonical"));
+        let _ = mux_srv.join();
+        assert!(
+            canonical_hit.load(std::sync::atomic::Ordering::SeqCst),
+            "expected GAP-2 canonical mux/control.sock to take priority over owo-mux/control.sock"
+        );
+    }
+
     // Verify embedded UI assets contain the Control Console panel and endpoints.
     let app_js = embedded_asset("app.js").ok_or("missing embedded app.js")?;
     let text = std::str::from_utf8(app_js.bytes)?;

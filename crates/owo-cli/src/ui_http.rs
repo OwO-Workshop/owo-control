@@ -22,7 +22,6 @@ use owo_ctl::{CommandInvokeParams, CommandInvokeResult};
 use owo_ipc::{IpcError, UnixIpcListener, verify_socket_file};
 use serde_json::{Map, Value, json};
 
-use crate::discovery::SOCKET_PROBE_TIMEOUT;
 use crate::mcp::{connect_owod_client, is_clean_owod_fallback, owod_call_typed};
 use crate::ui_api::{ApiReply, UiAppState, mux_call_is_orchestrate};
 use crate::ui_approvals::generate_csprng_hex;
@@ -368,7 +367,7 @@ pub fn try_open_in_mux_path(surface: UiSurface, path: Option<&str>, runtime_dir:
     if let Some(p) = path {
         args.insert("path".to_owned(), Value::String(p.to_owned()));
     }
-    let owod_res = connect_owod_client(runtime_dir, "owo-ui", "origin:ui", SOCKET_PROBE_TIMEOUT)
+    let owod_res = connect_owod_client(runtime_dir, "owo-ui", "origin:ui", Duration::from_secs(2))
         .and_then(|mut client| {
             let params = CommandInvokeParams {
                 command: "mux.open_ui_surface".to_owned(),

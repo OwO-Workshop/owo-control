@@ -20,8 +20,8 @@ use owo_config::{
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, ClientIdentity, CommandInvokeParams,
     CommandInvokeResult, CtlClient, CtlError, Envelope, ErrorCode, EventSubscribeParams,
-    HelloParams, MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, RiskTier,
-    darwin_user_temp_dir, resolve_socket_path_with,
+    HelloParams, MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, PollInterest,
+    RiskTier, darwin_user_temp_dir, resolve_socket_path_with, wait_ready,
 };
 use owo_ipc::{RpcClient, ToolCallResult, ToolContent, read_frame_bytes, write_frame};
 use serde::de::DeserializeOwned;
@@ -139,7 +139,7 @@ const EMBEDDED_SPEC_DOCS: &[(&str, &str)] = &[
 ];
 
 /// Resolves the `owod.sock` path for `runtime_dir` per `SPEC.md` §2.1 (`SUN_LEN <= 103`).
-pub(crate) fn resolve_owod_socket_path(runtime_dir: &Path) -> Result<PathBuf, CtlError> {
+fn resolve_owod_socket_path(runtime_dir: &Path) -> Result<PathBuf, CtlError> {
     let env_sock = std::env::var_os("OWO_CTL_SOCK").map(PathBuf::from);
     let darwin_tmp = darwin_user_temp_dir();
     resolve_socket_path_with(
@@ -263,7 +263,10 @@ enum ToolBackend {
     BuiltinHarness(&'static str),
     OwodCommand {
         command: String,
-        legacy_fallback: Option<(PathBuf, String, Option<usize>)>,
+        action: String,
+        max_window_bytes: Option<usize>,
+        stage_approval: bool,
+        legacy_fallback: Option<(PathBuf, String)>,
     },
     ExternalUnix {
         socket_path: PathBuf,
@@ -514,6 +517,9 @@ impl McpGateway {
             ToolBackend::BuiltinHarness(action) => self.exec_builtin_harness(action, &arguments),
             ToolBackend::OwodCommand {
                 command,
+                action,
+                max_window_bytes,
+                stage_approval,
                 legacy_fallback,
             } => {
                 let approval_token = params
@@ -531,9 +537,13 @@ impl McpGateway {
                     let _ = args_map.remove("approval_token");
                 }
                 self.exec_owod_command(
+                    &tool.service,
                     command,
+                    action,
                     args_map,
                     approval_token,
+                    *max_window_bytes,
+                    *stage_approval,
                     legacy_fallback.as_ref(),
                     &mut audit_decision,
                 )
@@ -574,7 +584,12 @@ impl McpGateway {
                 })
             }
             Err(err_msg) => {
-                self.write_audit(&effective, name, &tool.service, "error", arg_bytes);
+                let err_decision = if audit_decision == "allow" {
+                    "error"
+                } else {
+                    audit_decision
+                };
+                self.write_audit(&effective, name, &tool.service, err_decision, arg_bytes);
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -710,15 +725,29 @@ impl McpGateway {
                             continue;
                         };
                         let read_only = cmd.risk_tier == RiskTier::ReadOnly;
-                        if is_hard_denied(&svc, &action, read_only, false, tier, mux_allow_orch) {
+                        let destructive =
+                            matches!(cmd.risk_tier, RiskTier::Privileged | RiskTier::Physical);
+                        let hard_deny_destructive =
+                            matches!(svc.as_str(), "speak" | "maker") && destructive;
+                        if is_hard_denied(
+                            &svc,
+                            &action,
+                            read_only,
+                            hard_deny_destructive,
+                            tier,
+                            mux_allow_orch,
+                        ) {
                             continue;
                         }
                         if !passes_profile_lists(&wire_name, profile_cfg) {
                             continue;
                         }
-                        let legacy_fallback = legacy_sock
-                            .as_ref()
-                            .map(|p| (p.clone(), action.clone(), speak_cap));
+                        let stage_approval = cmd.requires_approval
+                            || tier == PolicyTier::PromptUser
+                            || (svc == "hardware"
+                                && is_privileged_hardware_action(&action, destructive));
+                        let legacy_fallback =
+                            legacy_sock.as_ref().map(|p| (p.clone(), action.clone()));
                         tools.insert(
                             wire_name.clone(),
                             ResolvedTool {
@@ -731,6 +760,9 @@ impl McpGateway {
                                 },
                                 backend: ToolBackend::OwodCommand {
                                     command: cmd.name,
+                                    action,
+                                    max_window_bytes: speak_cap,
+                                    stage_approval,
                                     legacy_fallback,
                                 },
                             },
@@ -1415,12 +1447,17 @@ impl McpGateway {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_owod_command(
         &self,
+        service: &str,
         command: &str,
+        action: &str,
         arguments: Map<String, Value>,
         approval_token: Option<String>,
-        legacy_fallback: Option<&(PathBuf, String, Option<usize>)>,
+        max_window_bytes: Option<usize>,
+        stage_approval: bool,
+        legacy_fallback: Option<&(PathBuf, String)>,
         audit_decision: &mut &'static str,
     ) -> Result<ToolCallResult, String> {
         let invoke_res = connect_owod_client(
@@ -1441,7 +1478,17 @@ impl McpGateway {
 
         match invoke_res {
             Ok(res) => {
-                let text = serde_json::to_string_pretty(&res.output).map_err(|e| e.to_string())?;
+                let mut text =
+                    serde_json::to_string_pretty(&res.output).map_err(|e| e.to_string())?;
+                if let Some(cap) = max_window_bytes
+                    && text.len() > cap
+                {
+                    let mut end = cap;
+                    while end > 0 && !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    text.truncate(end);
+                }
                 Ok(ToolCallResult {
                     content: vec![ToolContent::text(text)],
                     is_error: false,
@@ -1465,12 +1512,26 @@ impl McpGateway {
                 })
             }
             Err(err) if is_clean_owod_fallback(&err) => {
-                if let Some((sock, remote_action, max_window_bytes)) = legacy_fallback {
+                if stage_approval {
+                    *audit_decision = "prompt_user";
+                    let args_val = Value::Object(arguments);
+                    let approvals = ApprovalStore::new(self.opts.runtime_dir.join("approvals"))
+                        .with_config_dir(self.opts.config_dir.clone());
+                    return approvals
+                        .stage(ApprovalKind::ServiceCall {
+                            service: service.to_owned(),
+                            tool: action.to_owned(),
+                            args_summary: summarize_service_args(&args_val),
+                            arguments: args_val,
+                        })
+                        .and_then(|card| staged_approval_reply(&card));
+                }
+                if let Some((sock, remote_action)) = legacy_fallback {
                     self.exec_external_unix(
                         sock,
                         remote_action,
                         &Value::Object(arguments),
-                        *max_window_bytes,
+                        max_window_bytes,
                     )
                 } else {
                     Err(format!("UNAVAILABLE: {err}"))
@@ -1479,11 +1540,7 @@ impl McpGateway {
             Err(CtlError::Remote(err)) => {
                 // Fail closed: NEVER fall back to legacy sockets on security/policy/schema denials.
                 *audit_decision = "denied";
-                let code_str = serde_json::to_value(err.code)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| format!("{:?}", err.code));
-                Err(format!("{code_str}: {}", err.message))
+                Err(format!("{}: {}", err.code.as_str(), err.message))
             }
             Err(err) => {
                 // Fail closed on peer/permission/protocol errors.
@@ -1595,6 +1652,8 @@ fn spawn_owod_event_listener<W: Write + Send + 'static>(
     writer: Arc<Mutex<W>>,
     stop: Arc<AtomicBool>,
 ) -> Option<thread::JoinHandle<()>> {
+    use std::os::fd::AsRawFd;
+
     let Ok(mut client) = connect_owod_client(
         &runtime_dir,
         "owo-mcp-events",
@@ -1604,29 +1663,50 @@ fn spawn_owod_event_listener<W: Write + Send + 'static>(
         return None;
     };
     let sub = EventSubscribeParams {
-        topics: vec!["registry.*".to_owned(), "control.*".to_owned()],
+        topics: vec!["registry.*".to_owned()],
     };
-    let _ =
-        owod_call_typed::<_, owo_ctl::EventSubscribeResult>(&mut client, "event.subscribe", &sub);
+    if owod_call_typed::<_, owo_ctl::EventSubscribeResult>(&mut client, "event.subscribe", &sub)
+        .is_err()
+    {
+        return None;
+    }
     let max_frame_bytes = client.max_frame_bytes();
     let mut stream = client.into_inner();
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
 
     Some(thread::spawn(move || {
         while !stop.load(Ordering::Relaxed) {
+            let ready = match wait_ready(
+                stream.as_raw_fd(),
+                PollInterest::Readable,
+                Duration::from_millis(50),
+            ) {
+                Ok(r) => r,
+                Err(_) => break,
+            };
+            if ready.hangup && !ready.readable {
+                break;
+            }
+            if !ready.readable {
+                continue;
+            }
             match owo_ctl::read_frame(&mut stream, max_frame_bytes) {
-                Ok(Envelope::Notify { method, .. })
-                    if matches!(
-                        method.as_str(),
-                        "registry.changed" | "config.changed" | "event.emit"
-                    ) =>
-                {
-                    let note = json!({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/tools/list_changed"
-                    });
-                    if let Ok(mut guard) = writer.lock() {
-                        let _ = write_frame(&mut *guard, &note);
+                Ok(Envelope::Notify { method, params, .. }) => {
+                    let is_registry_change =
+                        matches!(method.as_str(), "registry.changed" | "config.changed")
+                            || (method == "event.emit"
+                                && params
+                                    .get("topic")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|t| t.starts_with("registry.")));
+                    if is_registry_change {
+                        let note = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/tools/list_changed"
+                        });
+                        if let Ok(mut guard) = writer.lock() {
+                            let _ = write_frame(&mut *guard, &note);
+                        }
                     }
                 }
                 Ok(Envelope::Ping { ts_ms }) => {
@@ -1637,8 +1717,6 @@ fn spawn_owod_event_listener<W: Write + Send + 'static>(
                     );
                 }
                 Ok(_) => {}
-                Err(CtlError::Io { source, .. })
-                    if matches!(source.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}
                 Err(_) => break,
             }
         }
