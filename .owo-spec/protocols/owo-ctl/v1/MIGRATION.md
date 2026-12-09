@@ -56,11 +56,11 @@ All three product-level hardening gaps identified in the 10-agent IPC audit (plu
 
 - **Scope:**
   - Normative protocol & daemon specs: `protocols/owo-ctl/v1/{SPEC,OWOD,MIGRATION,VERIFICATION}.md`.
-  - 9 Draft 2020-12 schemas (`protocols/owo-ctl/v1/schemas/*.schema.json`) and golden conformance vectors (`fixtures/valid-frames.json`, `fixtures/invalid-frames.json`).
+  - 10 Draft 2020-12 schemas (`protocols/owo-ctl/v1/schemas/*.schema.json`) and golden conformance vectors (`fixtures/valid-frames.json`, `fixtures/invalid-frames.json`).
   - Handrolled zero-async Rust crate `crates/owo-ctl/` (`edition = "2024"`, `MIT OR Apache-2.0`, deps `libc`, `serde`, `serde_json` only; compile-time `#[cfg(any(test, feature = "sim"))]` seams).
   - Sync pipeline: `scripts/sync-spec.sh` and `.github/workflows/propagate-spec.yml` mirror `protocols/owo-ctl/v1/` and `crates/owo-ctl/{Cargo.toml,src/}` into `<repo>/.owo-spec/` with exact `SPEC_VERSION` lockstep.
 - **Checklist (`OwO-Workshop/owo-spec`):**
-  - [x] `SPEC.md`, 9 Draft 2020-12 schemas, golden valid/invalid fixtures, `scripts/validate-owo-ctl.py` (#40 / PR #45).
+  - [x] `SPEC.md`, 10 Draft 2020-12 schemas, golden valid/invalid fixtures, `scripts/validate-owo-ctl.py` (#40 / PR #45).
   - [x] `crates/owo-ctl/` + `scripts/sync-spec.sh` + CI `verify-rust` (macOS + Ubuntu, `--locked`, banned-crate check) (#41 / PR #46).
   - [x] `OWOD.md` + `products/owo-control.md` update (#42 / PR #47).
   - [x] `MIGRATION.md` + `VERIFICATION.md` + `.github/workflows/ci.yml` required-files gate (#43).
@@ -76,7 +76,7 @@ All three product-level hardening gaps identified in the 10-agent IPC audit (plu
   - Add `crates/owod` implementing [`OWOD.md`](OWOD.md):
     - `launchd` LaunchAgent template `launchd/dev.constdecimalserrno.owod.plist` (`SockPathMode = 384`, `KeepAlive = false`, `RunAtLoad = false`, `OwoCtlSocket` + `OwoUiSocket`).
     - Pure `kqueue` reactor (`0%` idle CPU, `0 MB` idle RAM, `< 5 ms` wake, `120 s` idle exit without unlinking `launchd`-owned sockets).
-    - Five in-memory tables (`Registry`, `HealthTable`, `ConfigGeneration`, `UpdateInventory`, `EventBus`), `abilities.get` aggregation (live + `0600` offline cache), and single-point `command.invoke` pipeline (`mcp-policy.toml` + `CallerOrigin` PTY-ancestry + Pillar 5 Micro-Approval Cards).
+    - Six in-memory tables (`Registry`, `HealthTable`, `ConfigGeneration`, `UpdateInventory`, `EventBus`, `StateTable`), `abilities.get` aggregation (live + `0600` offline cache), and single-point `command.invoke` pipeline (`mcp-policy.toml` + `CallerOrigin` PTY-ancestry + Pillar 5 Micro-Approval Cards).
     - Graceful drain (`update.drain` / `SIGTERM`, `ctl.evicted` `"hub_draining"`, `ExitTimeOut = 5 s`).
   - Dual-stack routing in `crates/owo-cli`:
     - `discovery.rs`: probe `owod.sock` first (`250 ms` timeout); merge live `owod` registrations with LaunchServices `OwOComponent` + legacy per-service `control.sock` / `broker.sock` (fixing **GAP-2** fallback order: `owod.sock` -> `owo/mux/control.sock` -> 1-release compat `owo-mux/control.sock`).
@@ -86,7 +86,7 @@ All three product-level hardening gaps identified in the 10-agent IPC audit (plu
   - Ship `Formula/owo.rb` in `OwO-Workshop/homebrew-owo` installing **`bin/owo`** on `$PATH` only, with `owod`, `owo-fetch`, and `owo-hw-broker` placed off `$PATH` in **`libexec/`**.
 - **Per-Product Checklist (`owo-control`):**
   - [ ] Sync `.owo-spec/` and add `owo-ctl = { path = ".owo-spec/crates/owo-ctl" }` with `cargo test --workspace --locked` passing offline.
-  - [ ] Implement `crates/owod` (`kqueue`, `launch_activate_socket`, 5 tables, `command.invoke`, Control Console ring buffer).
+  - [ ] Implement `crates/owod` (`kqueue`, `launch_activate_socket`, 6 tables, `command.invoke`, Control Console ring buffer).
   - [ ] Wire dual-stack `owo mcp`, `owo ui`, `owo abilities`, `owo health`, `owo run`, `owo daemon`.
   - [ ] Close **GAP-2** (`ui_api.rs` path resolution order) and **GAP-3** (`mux.open_ui_surface` + warm `ui.sock`).
   - [ ] Verify `scripts/ci.sh` zero-banned-crate gate and zero-sim-symbol release gate (`VERIFICATION.md` §3.3).
