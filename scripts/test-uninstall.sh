@@ -97,31 +97,47 @@ populate_fake_home() {
 
   mkdir -p -- \
     "${fake_home}/.local/bin" \
+    "${fake_home}/.local/libexec" \
     "${fake_home}/.cargo/bin" \
     "${fake_home}/Library/LaunchAgents" \
     "${fake_home}/Library/Application Support/owo/control" \
     "${fake_home}/Library/Application Support/owo/hardware" \
     "${fake_home}/Library/Application Support/owo/approvals" \
     "${fake_home}/Library/Application Support/owo/mcp" \
+    "${fake_home}/Library/Application Support/owo/cache/abilities" \
     "${fake_home}/Library/Logs/owo" \
     "${fake_home}/Library/Caches/owo-fetch" \
     "${fake_home}/.config/owo/services" \
     "${fake_darwin_tmp}/owo-fetch"
 
   printf '#!/bin/sh\nexit 0\n' > "${fake_home}/.local/bin/owo"
+  printf '#!/bin/sh\nexit 0\n' > "${fake_home}/.local/bin/owod"
   printf '#!/bin/sh\nexit 0\n' > "${fake_home}/.local/bin/owo-fetch"
   printf '#!/bin/sh\nexit 0\n' > "${fake_home}/.cargo/bin/owo-hw-broker"
+  printf '#!/bin/sh\nexit 0\n' > "${fake_home}/.local/libexec/owod"
+  printf '#!/bin/sh\nexit 0\n' > "${fake_home}/.local/libexec/owo-fetch"
+  printf '#!/bin/sh\nexit 0\n' > "${fake_home}/.local/libexec/owo-hw-broker"
   chmod 0755 \
     "${fake_home}/.local/bin/owo" \
+    "${fake_home}/.local/bin/owod" \
     "${fake_home}/.local/bin/owo-fetch" \
-    "${fake_home}/.cargo/bin/owo-hw-broker"
+    "${fake_home}/.cargo/bin/owo-hw-broker" \
+    "${fake_home}/.local/libexec/owod" \
+    "${fake_home}/.local/libexec/owo-fetch" \
+    "${fake_home}/.local/libexec/owo-hw-broker"
 
+  printf '<plist/>\n' > "${fake_home}/Library/LaunchAgents/dev.constdecimalserrno.owod.plist"
   printf '<plist/>\n' > "${fake_home}/Library/LaunchAgents/dev.constdecimalserrno.owo-hw-broker.plist"
+  : > "${fake_home}/Library/Application Support/owo/owod.sock"
+  : > "${fake_home}/Library/Application Support/owo/.owod.lock"
   : > "${fake_home}/Library/Application Support/owo/ui.sock"
   : > "${fake_home}/Library/Application Support/owo/hardware/control.sock"
   : > "${fake_home}/Library/Application Support/owo/hardware/broker.sock"
+  printf '{}\n' > "${fake_home}/Library/Application Support/owo/cache/abilities/mux.json"
   : > "${fake_darwin_tmp}/owo-ui-test.sock"
   : > "${fake_darwin_tmp}/owo-fetch/stage.tmp"
+  printf 'owod log\n' > "${fake_home}/Library/Logs/owo/owod.out.log"
+  printf 'owod err\n' > "${fake_home}/Library/Logs/owo/owod.err.log"
   printf 'broker log\n' > "${fake_home}/Library/Logs/owo/hw-broker.out.log"
   printf 'broker err\n' > "${fake_home}/Library/Logs/owo/hw-broker.err.log"
 
@@ -192,7 +208,9 @@ setup_mock_bin "$T4_BIN" "$T4_LOG" ""
 
 DRY1_OUT="$(HOME="$T4_HOME" DARWIN_USER_TEMP_DIR="$T4_TMP" PATH="${T4_BIN}:${PATH}" \
   /bin/bash "$UNINSTALL_SCRIPT" --dry-run)"
-printf '%s\n' "$DRY1_OUT" | grep -q 'dev.constdecimalserrno.owo-hw-broker' || fail "Tier-1 dry-run missing LaunchAgent"
+printf '%s\n' "$DRY1_OUT" | grep -q 'dev.constdecimalserrno.owod' || fail "Tier-1 dry-run missing owod LaunchAgent"
+printf '%s\n' "$DRY1_OUT" | grep -q 'dev.constdecimalserrno.owo-hw-broker' || fail "Tier-1 dry-run missing hw-broker LaunchAgent"
+printf '%s\n' "$DRY1_OUT" | grep -q 'libexec/owod' || fail "Tier-1 dry-run missing libexec/owod"
 printf '%s\n' "$DRY1_OUT" | grep -q 'owo-fetch' || fail "Tier-1 dry-run missing owo-fetch"
 if printf '%s\n' "$DRY1_OUT" | grep -q 'security delete-generic-password'; then
   fail "Tier-1 dry-run should not mention Keychain deletion"
@@ -221,7 +239,9 @@ setup_mock_bin "$T5_BIN" "$T5_LOG" ""
 HOME="$T5_HOME" DARWIN_USER_TEMP_DIR="$T5_TMP" PATH="${T5_BIN}:${PATH}" \
   /bin/bash "$UNINSTALL_SCRIPT" --yes >/dev/null
 
-grep -q 'launchctl bootout' "$T5_LOG" || fail "Tier-1 did not call launchctl bootout"
+grep -q 'launchctl bootout gui/.*dev.constdecimalserrno.owod' "$T5_LOG" || fail "Tier-1 did not call launchctl bootout for owod"
+grep -q 'launchctl bootout gui/.*dev.constdecimalserrno.owo-hw-broker' "$T5_LOG" || fail "Tier-1 did not call launchctl bootout for owo-hw-broker"
+grep -qE 'pkill -u [0-9]+ -x owod' "$T5_LOG" || fail "Tier-1 did not stop owod with UID scope"
 grep -qE 'pkill -u [0-9]+ -x owo-hw-broker' "$T5_LOG" || fail "Tier-1 did not stop owo-hw-broker with UID scope"
 if grep -q 'security ' "$T5_LOG"; then
   fail "Tier-1 must not touch Keychain"
@@ -231,15 +251,25 @@ if grep -q 'tccutil ' "$T5_LOG"; then
 fi
 
 assert_absent "${T5_HOME}/.local/bin/owo"
+assert_absent "${T5_HOME}/.local/bin/owod"
 assert_absent "${T5_HOME}/.local/bin/owo-fetch"
 assert_absent "${T5_HOME}/.cargo/bin/owo-hw-broker"
+assert_absent "${T5_HOME}/.local/libexec/owod"
+assert_absent "${T5_HOME}/.local/libexec/owo-fetch"
+assert_absent "${T5_HOME}/.local/libexec/owo-hw-broker"
+assert_absent "${T5_HOME}/Library/LaunchAgents/dev.constdecimalserrno.owod.plist"
 assert_absent "${T5_HOME}/Library/LaunchAgents/dev.constdecimalserrno.owo-hw-broker.plist"
+assert_absent "${T5_HOME}/Library/Application Support/owo/owod.sock"
+assert_absent "${T5_HOME}/Library/Application Support/owo/.owod.lock"
 assert_absent "${T5_HOME}/Library/Application Support/owo/ui.sock"
 assert_absent "${T5_HOME}/Library/Application Support/owo/hardware/control.sock"
 assert_absent "${T5_HOME}/Library/Application Support/owo/hardware/broker.sock"
+assert_absent "${T5_HOME}/Library/Application Support/owo/cache/abilities"
 assert_absent "${T5_TMP}/owo-ui-test.sock"
 assert_absent "${T5_TMP}/owo-fetch"
 assert_absent "${T5_HOME}/Library/Caches/owo-fetch"
+assert_absent "${T5_HOME}/Library/Logs/owo/owod.out.log"
+assert_absent "${T5_HOME}/Library/Logs/owo/owod.err.log"
 assert_absent "${T5_HOME}/Library/Logs/owo/hw-broker.out.log"
 assert_absent "${T5_HOME}/Library/Logs/owo/hw-broker.err.log"
 
@@ -328,6 +358,38 @@ assert_exists "${T8B_HOME}/Library/Application Support/owo/control/state.dat"
 if [ -s "$T8B_LOG" ]; then
   fail "preflight symlink refusal must abort before Keychain/launchctl mutations"
 fi
+
+T8C_HOME="${WORK_DIR}/t8c-home"
+T8C_TMP="${WORK_DIR}/t8c-tmp"
+T8C_LOG="${WORK_DIR}/t8c-calls.log"
+T8C_BIN="${WORK_DIR}/t8c-bin"
+populate_fake_home "$T8C_HOME" "$T8C_TMP" 0
+setup_mock_bin "$T8C_BIN" "$T8C_LOG" ""
+rm -f -- "${T8C_HOME}/Library/LaunchAgents/dev.constdecimalserrno.owod.plist"
+ln -s -- "$T8_DECOY" "${T8C_HOME}/Library/LaunchAgents/dev.constdecimalserrno.owod.plist"
+
+if HOME="$T8C_HOME" DARWIN_USER_TEMP_DIR="$T8C_TMP" PATH="${T8C_BIN}:${PATH}" \
+   /bin/bash "$UNINSTALL_SCRIPT" --yes >/dev/null 2>&1; then
+  fail "symlink owod LaunchAgent plist should fail closed"
+fi
+assert_exists "$T8_DECOY"
+assert_exists "${T8C_HOME}/.local/libexec/owod"
+
+T8D_HOME="${WORK_DIR}/t8d-home"
+T8D_TMP="${WORK_DIR}/t8d-tmp"
+T8D_LOG="${WORK_DIR}/t8d-calls.log"
+T8D_BIN="${WORK_DIR}/t8d-bin"
+populate_fake_home "$T8D_HOME" "$T8D_TMP" 0
+setup_mock_bin "$T8D_BIN" "$T8D_LOG" ""
+rm -f -- "${T8D_HOME}/.local/libexec/owod"
+ln -s -- "$T8_DECOY" "${T8D_HOME}/.local/libexec/owod"
+
+if HOME="$T8D_HOME" DARWIN_USER_TEMP_DIR="$T8D_TMP" PATH="${T8D_BIN}:${PATH}" \
+   /bin/bash "$UNINSTALL_SCRIPT" --yes >/dev/null 2>&1; then
+  fail "symlink libexec/owod helper should fail closed"
+fi
+assert_exists "$T8_DECOY"
+assert_exists "${T8D_HOME}/.local/bin/owo"
 
 echo "==> Test 9: Keychain error during Tier-2 fails closed before deleting disk data"
 T9_HOME="${WORK_DIR}/t9-home"

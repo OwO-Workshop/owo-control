@@ -209,3 +209,40 @@ fn pid_ancestry_detects_parent_process() -> Result<(), Box<dyn Error>> {
     assert!(is_pid_descendant_of(my_pid, my_pid)?);
     Ok(())
 }
+
+#[test]
+fn gap_t1_t2_t3_hardening_delegated_to_owo_ctl() -> Result<(), Box<dyn Error>> {
+    // GAP-T1: 0755 user-owned parent dir is auto-tightened to 0700 on bind via owo_ctl::ensure_socket_dir.
+    let tmp = ShortTempDir::new("gap")?;
+    let relaxed_dir = tmp.path.join("d");
+    fs::create_dir(&relaxed_dir)?;
+    fs::set_permissions(&relaxed_dir, fs::Permissions::from_mode(0o755))?;
+    let sock_a = relaxed_dir.join("a.sock");
+    let listener_a = UnixIpcListener::bind(&sock_a)?;
+    let tightened_mode = fs::symlink_metadata(&relaxed_dir)?.permissions().mode() & 0o777;
+    assert_eq!(tightened_mode, 0o700);
+
+    // GAP-T2: second bind on the same socket path fails closed on exclusive flock lockfile,
+    // while a distinct socket in the same directory binds cleanly without lock collision.
+    let dup = UnixIpcListener::bind(&sock_a);
+    assert!(matches!(dup, Err(IpcError::InvalidPath { .. })));
+
+    let sock_b = relaxed_dir.join("b.sock");
+    let _listener_b = UnixIpcListener::bind(&sock_b)?;
+    drop(listener_a);
+
+    // GAP-T3: validate_audit_token_fields rejects all-zero and INVALID_AUDIT_TOKEN ([u32::MAX; 8]).
+    // SAFETY: `geteuid()` is thread-safe and infallible.
+    let euid = unsafe { libc::geteuid() };
+    assert!(owo_ipc::peer::validate_audit_token_fields(&[0u32; 8], euid, None, None).is_err());
+    assert!(
+        owo_ipc::peer::validate_audit_token_fields(
+            &owo_ipc::peer::INVALID_AUDIT_TOKEN,
+            euid,
+            None,
+            None
+        )
+        .is_err()
+    );
+    Ok(())
+}

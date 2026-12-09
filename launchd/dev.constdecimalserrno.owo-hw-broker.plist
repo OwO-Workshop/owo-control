@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Installed off $PATH in libexec/ (e.g. /opt/homebrew/opt/owo/libexec/owo-hw-broker or ~/.local/libexec/owo-hw-broker).
+     __OWO_HW_BROKER_BIN__ and __OWO_LOG_DIR__ are substituted by `owo-hw-broker install-agent`. -->
 <plist version="1.0">
 <dict>
     <key>Label</key>

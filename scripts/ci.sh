@@ -20,27 +20,33 @@ if git grep -nE '(/Users/[a-zA-Z0-9._-]+/|/Volumes/[a-zA-Z0-9._-]+/|100\.(6[4-9]
   exit 1
 fi
 
-echo "==> Auditing Cargo.lock, crates/, and entitlements/ for zero-network & loopback-isolation compliance"
-BANNED_CRATES='name = "(reqwest|hyper|hyper-util|ureq|curl|curl-sys|socket2|tokio|tokio-rustls|rustls|native-tls|openssl-sys|h2|quinn|tungstenite|surf|isahc|attohttpc|http|mio|async-std|smol)"'
+echo "==> Auditing Cargo.lock, owod dep tree, crates/, and entitlements/ for zero-network & loopback-isolation compliance"
+BANNED_CRATES='name = "(reqwest|hyper|hyper-util|ureq|curl|curl-sys|socket2|tokio|tokio-rustls|rustls|native-tls|openssl-sys|h2|quinn|tungstenite|surf|isahc|attohttpc|http|mio|async-std|smol|tonic)"'
 if [ -f "Cargo.lock" ] && grep -nE "$BANNED_CRATES" Cargo.lock; then
   echo "ERROR: Banned network/async crate detected in Cargo.lock!" >&2
+  exit 1
+fi
+if cargo tree -p owod --locked | grep -nE '\b(reqwest|hyper|hyper-util|ureq|curl|curl-sys|socket2|tokio|tokio-rustls|rustls|native-tls|openssl-sys|h2|quinn|tungstenite|surf|isahc|attohttpc|http|mio|async-std|smol|tonic)\b'; then
+  echo "ERROR: Banned network/async crate detected in owod dependency tree!" >&2
   exit 1
 fi
 if git grep -nE '\bUdpSocket\b' -- 'crates/'; then
   echo "ERROR: UDP socket usage detected in crates/!" >&2
   exit 1
 fi
-# Isolate loopback-only std::net::TcpListener strictly to crates/owo-cli/src/ui_http.rs (and its integration tests).
-if git grep -nE '\b(TcpStream|TcpListener)\b' -- 'crates/' ':!crates/owo-cli/src/ui_http.rs' ':!crates/owo-cli/tests/ui_server_tests.rs' ':!crates/owo-cli/tests/ui_launcher_tests.rs'; then
-  echo "ERROR: TCP socket usage outside isolated crates/owo-cli/src/ui_http.rs!" >&2
+# Isolate loopback-only std::net::TcpListener strictly to crates/owo-cli/src/ui_http.rs and crates/owod/src/ui.rs (plus UI integration tests).
+if git grep -nE '\b(TcpStream|TcpListener)\b' -- 'crates/' ':!crates/owo-cli/src/ui_http.rs' ':!crates/owod/src/ui.rs' ':!crates/owo-cli/tests/ui_server_tests.rs' ':!crates/owo-cli/tests/ui_launcher_tests.rs'; then
+  echo "ERROR: TCP socket usage outside isolated loopback modules (ui_http.rs / owod/src/ui.rs)!" >&2
   exit 1
 fi
-if [ -f "crates/owo-cli/src/ui_http.rs" ]; then
-  if grep -nE '\bTcpStream\b|UNSPECIFIED|ToSocketAddrs|0\.0\.0\.0|\[::\]' crates/owo-cli/src/ui_http.rs; then
-    echo "ERROR: Outbound TCP connect or non-loopback bind detected in ui_http.rs!" >&2
-    exit 1
+for loopback_mod in crates/owo-cli/src/ui_http.rs crates/owod/src/ui.rs; do
+  if [ -f "$loopback_mod" ]; then
+    if grep -nE '\bTcpStream\b|UNSPECIFIED|ToSocketAddrs|0\.0\.0\.0|\[::\]' "$loopback_mod"; then
+      echo "ERROR: Outbound TCP connect or non-loopback bind detected in ${loopback_mod}!" >&2
+      exit 1
+    fi
   fi
-fi
+done
 if [ -f "crates/owo-cli/src/ui_assets.rs" ] || [ -d "crates/owo-cli/assets" ]; then
   if grep -rnE 'https?://' crates/owo-cli/src/ui_assets.rs crates/owo-cli/assets 2>/dev/null; then
     echo "ERROR: External http(s) URL detected in embedded UI assets!" >&2
@@ -73,5 +79,43 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 echo "==> Running cargo test --workspace --locked"
 cargo test --workspace --locked
+
+echo "==> Running release-build zero-sim-symbol gate (VERIFICATION.md §3.3) & 2 MiB size check"
+cargo build --release --locked --bins
+SIM_PATTERN='owo_ctl[0-9a-z_]*sim|InMemoryTransport|InMemoryListener|SimClock|SimPeerAuth'
+FOUND_RLIB=0
+for rlib in target/release/deps/libowo_ctl-*.rlib; do
+  if [ ! -f "$rlib" ]; then
+    continue
+  fi
+  FOUND_RLIB=1
+  SIM_SYMS="$(nm -g "$rlib" 2>/dev/null | grep -E "$SIM_PATTERN" || true)"
+  if [ -n "$SIM_SYMS" ]; then
+    printf 'ERROR: sim symbols leaked into %s:\n%s\n' "$rlib" "$SIM_SYMS" >&2
+    exit 1
+  fi
+done
+if [ "$FOUND_RLIB" -eq 0 ]; then
+  echo "ERROR: missing release libowo_ctl-*.rlib artifact for zero-sim-symbol gate" >&2
+  exit 1
+fi
+for bin_name in owo owod owo-fetch owo-hw-broker; do
+  BIN="target/release/${bin_name}"
+  if [ ! -f "$BIN" ]; then
+    echo "ERROR: missing release binary: ${BIN}" >&2
+    exit 1
+  fi
+  SIM_BIN_SYMS="$(nm -g "$BIN" 2>/dev/null | grep -E "$SIM_PATTERN" || true)"
+  if [ -n "$SIM_BIN_SYMS" ]; then
+    printf 'ERROR: sim symbols leaked into %s:\n%s\n' "$BIN" "$SIM_BIN_SYMS" >&2
+    exit 1
+  fi
+  SIZE_BYTES="$(stat -f '%z' "$BIN")"
+  echo "${bin_name} release binary size: ${SIZE_BYTES} bytes"
+  if [ "$SIZE_BYTES" -gt 2097152 ]; then
+    echo "ERROR: ${bin_name} binary exceeds 2 MiB budget (${SIZE_BYTES} bytes)" >&2
+    exit 1
+  fi
+done
 
 echo "==> All CI checks passed"

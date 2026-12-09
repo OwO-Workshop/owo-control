@@ -101,7 +101,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked --bins
-          for name in owo owo-fetch owo-hw-broker; do
+          for name in owo owod owo-fetch owo-hw-broker; do
             BIN="target/release/${name}"
             file "$BIN"
             file "$BIN" | grep -q "arm64"
@@ -142,7 +142,7 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
 
-          for name in owo owo-hw-broker; do
+          for name in owo owod owo-hw-broker; do
             codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "target/release/${name}"
             codesign --verify --deep --strict --verbose=2 "target/release/${name}"
           done
@@ -158,10 +158,21 @@ jobs:
           set -euo pipefail
           STAGE="dist/owo-${VERSION}-aarch64-apple-darwin"
           rm -rf dist
-          mkdir -p "$STAGE/scripts"
-          cp target/release/owo target/release/owo-fetch target/release/owo-hw-broker LICENSE README.md "$STAGE/"
+          mkdir -p "$STAGE/bin" "$STAGE/libexec" "$STAGE/launchd" "$STAGE/scripts"
+          cp target/release/owo "$STAGE/bin/owo"
+          cp target/release/owod target/release/owo-fetch target/release/owo-hw-broker "$STAGE/libexec/"
+          cp launchd/dev.constdecimalserrno.owod.plist launchd/dev.constdecimalserrno.owo-hw-broker.plist "$STAGE/launchd/"
           cp scripts/uninstall.sh "$STAGE/scripts/uninstall.sh"
-          chmod 0755 "$STAGE/owo" "$STAGE/owo-fetch" "$STAGE/owo-hw-broker" "$STAGE/scripts/uninstall.sh"
+          cp LICENSE README.md "$STAGE/"
+          chmod 0755 \
+            "$STAGE/bin/owo" \
+            "$STAGE/libexec/owod" \
+            "$STAGE/libexec/owo-fetch" \
+            "$STAGE/libexec/owo-hw-broker" \
+            "$STAGE/scripts/uninstall.sh"
+          chmod 0644 \
+            "$STAGE/launchd/dev.constdecimalserrno.owod.plist" \
+            "$STAGE/launchd/dev.constdecimalserrno.owo-hw-broker.plist"
           tar -C dist -czf "dist/${ARTIFACT}" "owo-${VERSION}-aarch64-apple-darwin"
           rm -rf "$STAGE"
 
@@ -259,13 +270,19 @@ jobs:
 
           tar -C "$EXTRACT_DIR" -xzf "${VERIFY_DIR}/${ARTIFACT}"
           BIN_DIR="${EXTRACT_DIR}/owo-${VERSION}-aarch64-apple-darwin"
+          test -x "${BIN_DIR}/bin/owo"
+          test -x "${BIN_DIR}/libexec/owod"
+          test -x "${BIN_DIR}/libexec/owo-fetch"
+          test -x "${BIN_DIR}/libexec/owo-hw-broker"
+          test -f "${BIN_DIR}/launchd/dev.constdecimalserrno.owod.plist"
+          test -f "${BIN_DIR}/launchd/dev.constdecimalserrno.owo-hw-broker.plist"
           test -x "${BIN_DIR}/scripts/uninstall.sh"
           /bin/bash -n "${BIN_DIR}/scripts/uninstall.sh"
           UNINSTALL_VERIFY_HOME="${RUNNER_TEMP}/verify-uninstall-home"
           mkdir -p "$UNINSTALL_VERIFY_HOME"
           HOME="$UNINSTALL_VERIFY_HOME" /bin/bash "${BIN_DIR}/scripts/uninstall.sh" --dry-run >/dev/null
           HOME="$UNINSTALL_VERIFY_HOME" /bin/bash "${BIN_DIR}/scripts/uninstall.sh" --purge-data --dry-run >/dev/null
-          OWO_FETCH="${BIN_DIR}/owo-fetch"
+          OWO_FETCH="${BIN_DIR}/libexec/owo-fetch"
           "$OWO_FETCH" --version
           "$OWO_FETCH" \
             --from-file "${VERIFY_DIR}/${ARTIFACT}" \
@@ -274,10 +291,10 @@ jobs:
             --slsa-repo "${GITHUB_REPOSITORY}" \
             --stage-dir "$STAGE_DIR" \
             --json
-          for bin_name in owo owo-hw-broker; do
-            BIN_SHA="$(shasum -a 256 "${BIN_DIR}/${bin_name}" | awk '{print $1}')"
+          for rel_bin in bin/owo libexec/owod libexec/owo-hw-broker; do
+            BIN_SHA="$(shasum -a 256 "${BIN_DIR}/${rel_bin}" | awk '{print $1}')"
             "$OWO_FETCH" \
-              --from-file "${BIN_DIR}/${bin_name}" \
+              --from-file "${BIN_DIR}/${rel_bin}" \
               --sha256 "$BIN_SHA" \
               --entitlements-policy zone-b1 \
               --stage-dir "$STAGE_DIR"

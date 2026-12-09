@@ -1,175 +1,117 @@
-use std::fs;
-use std::os::fd::AsRawFd;
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
+
+pub use owo_ctl::MAX_SUN_PATH_BYTES;
 
 use crate::error::IpcError;
 use crate::peer::{PeerCredentials, verify_peer};
 
-/// macOS `sockaddr_un.sun_path` capacity minus trailing NUL byte.
-pub const MAX_SUN_PATH_BYTES: usize = 103;
-
 static UMASK_LOCK: Mutex<()> = Mutex::new(());
-
-fn current_euid() -> u32 {
-    // SAFETY: `geteuid()` is thread-safe and infallible.
-    unsafe { libc::geteuid() }
-}
 
 /// Validates a Unix socket path against traversal (`..`), NUL/control bytes, and macOS `sun_path` cap.
 pub fn validate_socket_path(path: &Path) -> Result<(), IpcError> {
-    let raw_bytes = path.as_os_str().as_bytes();
-    if raw_bytes.is_empty() {
-        return Err(IpcError::InvalidPath {
-            path: String::new(),
-            reason: "socket path is empty".into(),
-        });
-    }
-    if raw_bytes.len() > MAX_SUN_PATH_BYTES {
-        return Err(IpcError::InvalidPath {
-            path: path.display().to_string(),
-            reason: format!(
-                "socket path is {} bytes, exceeding macOS {MAX_SUN_PATH_BYTES}-byte sun_path limit",
-                raw_bytes.len()
-            ),
-        });
-    }
-    if raw_bytes.iter().any(|&b| b == 0 || b < 0x20) {
-        return Err(IpcError::InvalidPath {
-            path: path.display().to_string(),
-            reason: "socket path contains NUL or control characters".into(),
-        });
-    }
-    for comp in path.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Err(IpcError::InvalidPath {
-                path: path.display().to_string(),
-                reason: "socket path contains disallowed '..' traversal".into(),
-            });
-        }
-    }
-    Ok(())
+    owo_ctl::validate_socket_path(path).map_err(IpcError::from)
 }
 
 /// Verifies that a socket parent directory is non-symlink, owned by `geteuid()`, and mode `0700`.
 pub fn verify_socket_dir(dir: &Path) -> Result<(), IpcError> {
-    let meta = fs::symlink_metadata(dir).map_err(|source| IpcError::Io {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(IpcError::SymlinkRefused(dir.to_path_buf()));
-    }
-    if !meta.is_dir() {
-        return Err(IpcError::InvalidPath {
-            path: dir.display().to_string(),
-            reason: "socket parent is not a directory".into(),
-        });
-    }
-    let expected_uid = current_euid();
-    let uid = meta.uid();
-    let mode = meta.mode() & 0o7777;
-    if uid != expected_uid {
-        return Err(IpcError::InsecurePermissions {
-            path: dir.to_path_buf(),
-            mode,
-            uid,
-            expected_uid,
-            reason: "socket directory is not owned by the current effective user".into(),
-        });
-    }
-    if mode & 0o077 != 0 {
-        return Err(IpcError::InsecurePermissions {
-            path: dir.to_path_buf(),
-            mode,
-            uid,
-            expected_uid,
-            reason: "socket directory exposes group or world permission bits (must be 0700)".into(),
-        });
-    }
-    Ok(())
+    owo_ctl::verify_socket_dir(dir).map_err(|err| IpcError::from_ctl_with_path(err, dir))
 }
 
 /// Verifies an existing socket path via `lstat`: non-symlink, `S_IFSOCK`, owned by `geteuid()`, `0600`.
 pub fn verify_socket_file(path: &Path) -> Result<(), IpcError> {
-    validate_socket_path(path)?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        verify_socket_dir(parent)?;
-    }
-
-    let meta = fs::symlink_metadata(path).map_err(|source| IpcError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(IpcError::SymlinkRefused(path.to_path_buf()));
-    }
-    if !meta.file_type().is_socket() {
-        return Err(IpcError::InvalidPath {
-            path: path.display().to_string(),
-            reason: "path exists and is not a Unix domain socket".into(),
-        });
-    }
-    let expected_uid = current_euid();
-    let uid = meta.uid();
-    let mode = meta.mode() & 0o7777;
-    if uid != expected_uid {
-        return Err(IpcError::InsecurePermissions {
-            path: path.to_path_buf(),
-            mode,
-            uid,
-            expected_uid,
-            reason: "socket is not owned by the current effective user".into(),
-        });
-    }
-    if mode & 0o077 != 0 {
-        return Err(IpcError::InsecurePermissions {
-            path: path.to_path_buf(),
-            mode,
-            uid,
-            expected_uid,
-            reason: "socket exposes group or world permission bits (must be 0600)".into(),
-        });
-    }
-    Ok(())
+    owo_ctl::verify_socket_file(path).map_err(|err| IpcError::from_ctl_with_path(err, path))
 }
 
-/// Strict `0700`/`0600` macOS `AF_UNIX` server listener that authenticates every accepted peer.
+fn per_socket_lock_path(socket_path: &Path) -> Result<PathBuf, IpcError> {
+    let parent = socket_path.parent().ok_or_else(|| IpcError::InvalidPath {
+        path: socket_path.display().to_string(),
+        reason: "socket path has no parent directory".into(),
+    })?;
+    let name = socket_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| IpcError::InvalidPath {
+            path: socket_path.display().to_string(),
+            reason: "socket path has no valid file name".into(),
+        })?;
+    Ok(parent.join(format!(".{name}.lock")))
+}
+
+fn acquire_socket_lock(lock_path: &Path) -> Result<File, IpcError> {
+    let c_path =
+        CString::new(lock_path.as_os_str().as_bytes()).map_err(|_| IpcError::InvalidPath {
+            path: lock_path.display().to_string(),
+            reason: "lock path contains NUL byte".into(),
+        })?;
+
+    // SAFETY: `c_path` is NUL-terminated; `O_NOFOLLOW` refuses symlinks; mode is `0o600`.
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_fd < 0 {
+        let source = std::io::Error::last_os_error();
+        if source.raw_os_error() == Some(libc::ELOOP) {
+            return Err(IpcError::SymlinkRefused(lock_path.to_path_buf()));
+        }
+        return Err(IpcError::Io {
+            path: lock_path.to_path_buf(),
+            source,
+        });
+    }
+    // SAFETY: `raw_fd` is a newly opened valid file descriptor.
+    let file = unsafe { File::from_raw_fd(raw_fd) };
+
+    // SAFETY: `file` is open; `fchmod` enforces `0600` regardless of pre-existing permissions.
+    let _ = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) };
+
+    // SAFETY: `LOCK_EX | LOCK_NB` acquires a non-blocking exclusive advisory lock on `file`.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        return Err(IpcError::InvalidPath {
+            path: lock_path.display().to_string(),
+            reason: "another listener holds the exclusive socket lock".into(),
+        });
+    }
+    Ok(file)
+}
+
+/// Strict `0700`/`0600` macOS `AF_UNIX` server listener holding an exclusive per-socket `flock`
+/// lockfile and authenticating every accepted peer via `owo_ctl::verify_peer`.
 pub struct UnixIpcListener {
     listener: UnixListener,
     path: PathBuf,
+    _lock_file: File,
 }
 
 impl UnixIpcListener {
     /// Binds a `0600` `AF_UNIX` socket inside a verified `0700` directory.
     ///
-    /// Sets `umask(0o077)` around `bind()` and enforces `0600` permissions before returning.
+    /// Delegates directory creation/hardening to `owo_ctl::ensure_socket_dir` (`umask(0o077)` +
+    /// `O_DIRECTORY | O_NOFOLLOW` + `fchmod(0o700)`), serializes stale-socket cleanup with an
+    /// exclusive per-socket `flock` lockfile, and enforces `0600` permissions before returning.
     pub fn bind(path: &Path) -> Result<Self, IpcError> {
         validate_socket_path(path)?;
         let parent = path.parent().ok_or_else(|| IpcError::InvalidPath {
             path: path.display().to_string(),
             reason: "socket path has no parent directory".into(),
         })?;
+        owo_ctl::ensure_socket_dir(parent)
+            .map_err(|err| IpcError::from_ctl_with_path(err, parent))?;
 
-        if !parent.exists() {
-            fs::create_dir_all(parent).map_err(|source| IpcError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|source| {
-                IpcError::Io {
-                    path: parent.to_path_buf(),
-                    source,
-                }
-            })?;
-        }
-        verify_socket_dir(parent)?;
+        let lock_path = per_socket_lock_path(path)?;
+        let lock_file = acquire_socket_lock(&lock_path)?;
 
         // Check if an entry already exists at `path`.
         match fs::symlink_metadata(path) {
@@ -234,6 +176,7 @@ impl UnixIpcListener {
         Ok(Self {
             listener,
             path: path.to_path_buf(),
+            _lock_file: lock_file,
         })
     }
 
@@ -243,12 +186,15 @@ impl UnixIpcListener {
         &self.path
     }
 
-    /// Accepts one connection and immediately verifies peer credentials (`getpeereid` + `LOCAL_PEERPID` + `LOCAL_PEERTOKEN`).
+    /// Accepts one connection, sets `SO_NOSIGPIPE`, and verifies peer credentials
+    /// (`getpeereid` + `LOCAL_PEERPID` + `LOCAL_PEERTOKEN`).
     pub fn accept_verified(&self) -> Result<(UnixStream, PeerCredentials), IpcError> {
         let (stream, _addr) = self.listener.accept().map_err(|source| IpcError::Io {
             path: self.path.clone(),
             source,
         })?;
+        owo_ctl::set_nosigpipe(stream.as_raw_fd())
+            .map_err(|err| IpcError::from_ctl_with_path(err, &self.path))?;
         let creds = verify_peer(stream.as_raw_fd())?;
         Ok((stream, creds))
     }
@@ -280,23 +226,7 @@ pub fn connect_verified(
     path: &Path,
     timeout: Duration,
 ) -> Result<(UnixStream, PeerCredentials), IpcError> {
-    verify_socket_file(path)?;
-    let stream = UnixStream::connect(path).map_err(|source| IpcError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|source| IpcError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|source| IpcError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    let creds = verify_peer(stream.as_raw_fd())?;
-    Ok((stream, creds))
+    owo_ctl::connect_verified(path, timeout)
+        .map(|(stream, peer)| (stream, PeerCredentials::from(peer)))
+        .map_err(|err| IpcError::from_ctl_with_path(err, path))
 }

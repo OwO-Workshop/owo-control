@@ -7,15 +7,17 @@ DRY_RUN=0
 PURGE_DATA=0
 ASSUME_YES=0
 
-LAUNCH_AGENT_LABEL="dev.constdecimalserrno.owo-hw-broker"
+OWOD_LAUNCH_AGENT_LABEL="dev.constdecimalserrno.owod"
+HW_BROKER_LAUNCH_AGENT_LABEL="dev.constdecimalserrno.owo-hw-broker"
 TCC_BUNDLE_ID="dev.constdecimalserrno.owo-control"
 
 usage() {
   cat <<'EOF'
 Usage: scripts/uninstall.sh [OPTIONS]
 
-Cleanly removes OwO Control (owo, owo-hw-broker, owo-fetch, LaunchAgent, and
-runtime sockets) following The OwO Line clean removal contract.
+Cleanly removes OwO Control (bin/owo, libexec/{owod,owo-hw-broker,owo-fetch},
+LaunchAgents, runtime sockets, and abilities cache) following The OwO Line
+clean removal contract.
 
 Options:
   --purge-data   Tier-2 crypto-shred: delete macOS Keychain keys FIRST, then
@@ -232,20 +234,33 @@ preflight_validate() {
   local bin_name
 
   refuse_if_symlink "$launch_agents_dir"
-  refuse_if_symlink "${launch_agents_dir}/${LAUNCH_AGENT_LABEL}.plist"
+  refuse_if_symlink "${launch_agents_dir}/${OWOD_LAUNCH_AGENT_LABEL}.plist"
+  refuse_if_symlink "${launch_agents_dir}/${HW_BROKER_LAUNCH_AGENT_LABEL}.plist"
   refuse_if_symlink "$app_support_owo"
   refuse_if_symlink "${app_support_owo}/hardware"
+  refuse_if_symlink "${app_support_owo}/owod.sock"
+  refuse_if_symlink "${app_support_owo}/.owod.lock"
   refuse_if_symlink "${app_support_owo}/ui.sock"
+  refuse_if_symlink "${app_support_owo}/.ui.sock.lock"
+  refuse_if_symlink "${app_support_owo}/cache"
+  refuse_if_symlink "${app_support_owo}/cache/abilities"
   refuse_if_symlink "${app_support_owo}/hardware/control.sock"
   refuse_if_symlink "${app_support_owo}/hardware/broker.sock"
   refuse_if_symlink "$logs_owo"
+  refuse_if_symlink "${logs_owo}/owod.out.log"
+  refuse_if_symlink "${logs_owo}/owod.err.log"
   refuse_if_symlink "${logs_owo}/hw-broker.out.log"
   refuse_if_symlink "${logs_owo}/hw-broker.err.log"
   refuse_if_symlink "$caches_fetch"
 
+  refuse_if_symlink "${HOME_DIR}/.local/libexec"
+  for bin_name in owod owo-hw-broker owo-fetch; do
+    refuse_if_symlink "${HOME_DIR}/.local/libexec/${bin_name}"
+  done
+
   for dir in "${HOME_DIR}/.local/bin" "${HOME_DIR}/.cargo/bin"; do
     refuse_if_symlink "$dir"
-    for bin_name in owo owo-hw-broker owo-fetch; do
+    for bin_name in owo owod owo-hw-broker owo-fetch; do
       refuse_if_symlink "${dir}/${bin_name}"
     done
   done
@@ -275,7 +290,7 @@ confirm_or_abort() {
   if [ "$PURGE_DATA" -eq 1 ]; then
     printf 'Tier-2 uninstall (--purge-data) will crypto-shred Keychain keys and delete OwO Control config & data.\n'
   else
-    printf 'Tier-1 uninstall will stop owo-hw-broker and remove binaries, LaunchAgent, and runtime sockets (keeping config & data).\n'
+    printf 'Tier-1 uninstall will stop owod and owo-hw-broker and remove binaries, libexec/ helpers, LaunchAgents, runtime sockets, and abilities cache (keeping config & data).\n'
   fi
   printf 'Proceed? [y/N] '
   local reply=""
@@ -297,21 +312,32 @@ confirm_or_abort() {
 stop_services_and_launch_agent() {
   local uid_num
   uid_num="$(id -u)"
-  local plist_path="${HOME_DIR}/Library/LaunchAgents/${LAUNCH_AGENT_LABEL}.plist"
+  local label
+  local proc_name
 
-  if [ "$DRY_RUN" -eq 1 ]; then
-    printf '[dry-run] launchctl bootout gui/%s/%s\n' "$uid_num" "$LAUNCH_AGENT_LABEL"
-    printf '[dry-run] pkill -u %s -x owo-hw-broker\n' "$uid_num"
-  else
-    if command -v launchctl >/dev/null 2>&1; then
-      launchctl bootout "gui/${uid_num}/${LAUNCH_AGENT_LABEL}" >/dev/null 2>&1 || true
+  for label in "$OWOD_LAUNCH_AGENT_LABEL" "$HW_BROKER_LAUNCH_AGENT_LABEL"; do
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '[dry-run] launchctl bootout gui/%s/%s\n' "$uid_num" "$label"
+    else
+      if command -v launchctl >/dev/null 2>&1; then
+        launchctl bootout "gui/${uid_num}/${label}" >/dev/null 2>&1 || true
+      fi
     fi
-    if command -v pkill >/dev/null 2>&1; then
-      pkill -u "$uid_num" -x owo-hw-broker >/dev/null 2>&1 || true
-    fi
-  fi
+  done
 
-  safe_rm_file "$plist_path"
+  for proc_name in owod owo-hw-broker; do
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '[dry-run] pkill -u %s -x %s\n' "$uid_num" "$proc_name"
+    else
+      if command -v pkill >/dev/null 2>&1; then
+        pkill -u "$uid_num" -x "$proc_name" >/dev/null 2>&1 || true
+      fi
+    fi
+  done
+
+  for label in "$OWOD_LAUNCH_AGENT_LABEL" "$HW_BROKER_LAUNCH_AGENT_LABEL"; do
+    safe_rm_file "${HOME_DIR}/Library/LaunchAgents/${label}.plist"
+  done
 }
 
 crypto_shred_keychain() {
@@ -352,8 +378,11 @@ crypto_shred_keychain() {
 remove_binaries() {
   local dir
   local bin_name
+  for bin_name in owod owo-hw-broker owo-fetch; do
+    safe_rm_file "${HOME_DIR}/.local/libexec/${bin_name}"
+  done
   for dir in "${HOME_DIR}/.local/bin" "${HOME_DIR}/.cargo/bin"; do
-    for bin_name in owo owo-hw-broker owo-fetch; do
+    for bin_name in owo owod owo-hw-broker owo-fetch; do
       safe_rm_file "${dir}/${bin_name}"
     done
   done
@@ -367,9 +396,15 @@ remove_runtime_sockets_and_logs() {
   local app_support_owo="${HOME_DIR}/Library/Application Support/owo"
   local logs_owo="${HOME_DIR}/Library/Logs/owo"
 
+  safe_rm_file "${app_support_owo}/owod.sock"
+  safe_rm_file "${app_support_owo}/.owod.lock"
   safe_rm_file "${app_support_owo}/ui.sock"
+  safe_rm_file "${app_support_owo}/.ui.sock.lock"
   safe_rm_file "${app_support_owo}/hardware/control.sock"
   safe_rm_file "${app_support_owo}/hardware/broker.sock"
+  safe_rm_dir "${app_support_owo}/cache/abilities"
+  safe_rm_file "${logs_owo}/owod.out.log"
+  safe_rm_file "${logs_owo}/owod.err.log"
   safe_rm_file "${logs_owo}/hw-broker.out.log"
   safe_rm_file "${logs_owo}/hw-broker.err.log"
   safe_rm_dir "${HOME_DIR}/Library/Caches/owo-fetch"
@@ -379,7 +414,7 @@ remove_runtime_sockets_and_logs() {
   if [ -n "$darwin_tmp" ]; then
     # Scope strictly to owo-control entries so sibling products (e.g. owo-ssh) are untouched.
     local entry
-    for entry in "${darwin_tmp}"/owo-fetch "${darwin_tmp}"/owo-control* "${darwin_tmp}"/owo-ui* "${darwin_tmp}"/owo-hw-broker*; do
+    for entry in "${darwin_tmp}"/owo-fetch "${darwin_tmp}"/owo-control* "${darwin_tmp}"/owo-ui* "${darwin_tmp}"/owo-hw-broker* "${darwin_tmp}"/owod*; do
       if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then
         continue
       fi
@@ -389,6 +424,11 @@ remove_runtime_sockets_and_logs() {
         safe_rm_file "$entry"
       fi
     done
+    if [ -d "${darwin_tmp}/owo" ] && [ ! -L "${darwin_tmp}/owo" ]; then
+      safe_rm_file "${darwin_tmp}/owo/owod.sock"
+      safe_rm_file "${darwin_tmp}/owo/.owod.lock"
+      safe_rm_file "${darwin_tmp}/owo/ui.sock"
+    fi
   fi
 }
 
@@ -411,6 +451,7 @@ purge_control_data_and_config() {
   safe_rmdir_if_empty "${config_owo}/services"
   safe_rmdir_if_empty "$config_owo"
   safe_rmdir_if_empty "$logs_owo"
+  safe_rmdir_if_empty "${app_support_owo}/cache"
   safe_rmdir_if_empty "$app_support_owo"
 }
 
