@@ -89,7 +89,7 @@ impl UiLoopbackServer {
         })
     }
 
-    /// Overrides the Hardware Studio bundle directory (verified fail-closed immediately).
+    /// Overrides the `owo-hardware` UI bundle directory (verified fail-closed immediately).
     #[must_use]
     pub fn with_hardware_bundle_dir(mut self, dir: PathBuf) -> Self {
         self.hardware_bundle = load_hardware_bundle_from_dir(&dir);
@@ -256,7 +256,7 @@ impl UiUnixServer {
         })
     }
 
-    /// Overrides the Hardware Studio bundle directory (verified fail-closed immediately).
+    /// Overrides the `owo-hardware` UI bundle directory (verified fail-closed immediately).
     #[must_use]
     pub fn with_hardware_bundle_dir(mut self, dir: PathBuf) -> Self {
         self.hardware_bundle = load_hardware_bundle_from_dir(&dir);
