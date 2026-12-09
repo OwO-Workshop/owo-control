@@ -68,7 +68,7 @@ impl PrintTestEnv {
 
     fn write_mcp_policy(&self, toml_body: &str) -> Result<(), Box<dyn Error>> {
         write_atomic_secure(
-            &ConfigFile::McpPolicy.path_in(&self.config_dir),
+            &ConfigFile::mcp_policy().path_in(&self.config_dir),
             toml_body.as_bytes(),
         )?;
         Ok(())

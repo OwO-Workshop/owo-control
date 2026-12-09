@@ -1,91 +1,206 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsStr;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::ConfigError;
 
-/// Canonical configuration files under `~/.config/owo/`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ConfigFile {
+/// Core hub configuration files owned directly by OwO Control (`owo.toml`, `mcp-policy.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CoreConfigFile {
     Owo,
-    Mux,
-    Speak,
-    Hardware,
-    Macros,
-    Print,
-    Maker,
-    Harness,
     McpPolicy,
 }
 
-impl ConfigFile {
-    /// All canonical config files in load order.
-    pub const ALL: [Self; 9] = [
-        Self::Owo,
-        Self::Mux,
-        Self::Speak,
-        Self::Hardware,
-        Self::Macros,
-        Self::Print,
-        Self::Maker,
-        Self::Harness,
-        Self::McpPolicy,
-    ];
+impl CoreConfigFile {
+    /// Both core config files in canonical load order.
+    pub const ALL: [Self; 2] = [Self::Owo, Self::McpPolicy];
 
     /// Filename inside `~/.config/owo/`.
     #[must_use]
     pub const fn filename(self) -> &'static str {
         match self {
             Self::Owo => "owo.toml",
-            Self::Mux => "mux.toml",
-            Self::Speak => "speak.toml",
-            Self::Hardware => "hardware.toml",
-            Self::Macros => "macros.toml",
-            Self::Print => "print.toml",
-            Self::Maker => "maker.toml",
-            Self::Harness => "harness.toml",
             Self::McpPolicy => "mcp-policy.toml",
+        }
+    }
+
+    /// Short CLI identifier for this core config file.
+    #[must_use]
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::Owo => "owo",
+            Self::McpPolicy => "mcp-policy",
+        }
+    }
+}
+
+/// Validates a canonical open-world component / service identifier (`^[a-z0-9][a-z0-9_-]{0,31}$`).
+#[must_use]
+pub fn is_valid_component_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Returns `true` if `id` is reserved for a core config file or an `EffectiveConfig` / `owo.toml`
+/// top-level field (prevents `#[serde(flatten)]` collisions and `owo config` prefix hijacking).
+#[must_use]
+pub(crate) fn is_reserved_core_name(id: &str) -> bool {
+    matches!(
+        id,
+        "owo"
+            | "mcp-policy"
+            | "mcp_policy"
+            | "active_profile"
+            | "resolved_mcp_profile"
+            | "theme"
+            | "hotkeys"
+            | "agents"
+            | "security"
+            | "updates"
+            | "profiles"
+            | "helper_hotkeys"
+            | "helper_actions"
+            | "mcp_policy_valid"
+            | "loaded_files"
+            | "components"
+    )
+}
+
+/// Open-world configuration file target under `~/.config/owo/`:
+/// either a core hub file (`owo.toml`, `mcp-policy.toml`) or any validated `<component>.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ConfigFile {
+    Core(CoreConfigFile),
+    Component(String),
+}
+
+impl ConfigFile {
+    /// Core shared hub config (`owo.toml`).
+    #[must_use]
+    pub const fn owo() -> Self {
+        Self::Core(CoreConfigFile::Owo)
+    }
+
+    /// Core fail-closed MCP policy (`mcp-policy.toml`).
+    #[must_use]
+    pub const fn mcp_policy() -> Self {
+        Self::Core(CoreConfigFile::McpPolicy)
+    }
+
+    /// Constructs a validated open-world component config target (`<id>.toml`).
+    /// Returns `None` if `id` is invalid or collides with a reserved core file name.
+    #[must_use]
+    pub fn component(id: impl Into<String>) -> Option<Self> {
+        let id = id.into();
+        if !is_valid_component_id(&id) || is_reserved_core_name(&id) {
+            return None;
+        }
+        Some(Self::Component(id))
+    }
+
+    /// Returns `true` if this target is `owo.toml`.
+    #[must_use]
+    pub const fn is_owo(&self) -> bool {
+        matches!(self, Self::Core(CoreConfigFile::Owo))
+    }
+
+    /// Returns `true` if this target is `mcp-policy.toml`.
+    #[must_use]
+    pub const fn is_mcp_policy(&self) -> bool {
+        matches!(self, Self::Core(CoreConfigFile::McpPolicy))
+    }
+
+    /// Returns `true` if this target is the named component overlay (`<id>.toml`).
+    #[must_use]
+    pub fn is_component(&self, id: &str) -> bool {
+        matches!(self, Self::Component(c) if c == id)
+    }
+
+    /// Returns the component identifier when this target is a component overlay.
+    #[must_use]
+    pub fn component_id(&self) -> Option<&str> {
+        match self {
+            Self::Component(id) => Some(id.as_str()),
+            Self::Core(_) => None,
+        }
+    }
+
+    /// Filename inside `~/.config/owo/`.
+    #[must_use]
+    pub fn filename(&self) -> String {
+        match self {
+            Self::Core(c) => c.filename().to_string(),
+            Self::Component(id) => format!("{id}.toml"),
         }
     }
 
     /// Short CLI identifier for this config file.
     #[must_use]
-    pub const fn short_name(self) -> &'static str {
+    pub fn short_name(&self) -> &str {
         match self {
-            Self::Owo => "owo",
-            Self::Mux => "mux",
-            Self::Speak => "speak",
-            Self::Hardware => "hardware",
-            Self::Macros => "macros",
-            Self::Print => "print",
-            Self::Maker => "maker",
-            Self::Harness => "harness",
-            Self::McpPolicy => "mcp-policy",
+            Self::Core(c) => c.short_name(),
+            Self::Component(id) => id.as_str(),
         }
     }
 
-    /// Parses a short name or filename into a `ConfigFile`.
+    /// Parses a short name or `<id>.toml` filename into an open-world `ConfigFile`.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
-            "owo" | "owo.toml" => Some(Self::Owo),
-            "mux" | "mux.toml" => Some(Self::Mux),
-            "speak" | "speak.toml" => Some(Self::Speak),
-            "hardware" | "hardware.toml" => Some(Self::Hardware),
-            "macros" | "macros.toml" => Some(Self::Macros),
-            "print" | "print.toml" => Some(Self::Print),
-            "maker" | "maker.toml" => Some(Self::Maker),
-            "harness" | "harness.toml" => Some(Self::Harness),
-            "mcp-policy" | "mcp_policy" | "mcp-policy.toml" => Some(Self::McpPolicy),
-            _ => None,
+            "owo" | "owo.toml" => Some(Self::owo()),
+            "mcp-policy" | "mcp_policy" | "mcp-policy.toml" => Some(Self::mcp_policy()),
+            other => {
+                let stem = other.strip_suffix(".toml").unwrap_or(other);
+                Self::component(stem)
+            }
         }
     }
 
     /// Resolves this config file's path inside `config_dir`.
     #[must_use]
-    pub fn path_in(self, config_dir: &Path) -> PathBuf {
+    pub fn path_in(&self, config_dir: &Path) -> PathBuf {
         config_dir.join(self.filename())
     }
+}
+
+/// Discovers core config files (`owo.toml`, `mcp-policy.toml`) plus any existing valid
+/// `<component>.toml` files present in `config_dir` (deterministically sorted).
+#[must_use]
+pub fn discover_config_files_in_dir(config_dir: &Path) -> Vec<ConfigFile> {
+    let mut out = vec![ConfigFile::owo()];
+    let mut component_ids: BTreeSet<String> = BTreeSet::new();
+
+    if let Ok(entries) = fs::read_dir(config_dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".toml") else {
+                continue;
+            };
+            if is_valid_component_id(stem) && !is_reserved_core_name(stem) {
+                component_ids.insert(stem.to_string());
+            }
+        }
+    }
+
+    for id in component_ids {
+        out.push(ConfigFile::Component(id));
+    }
+    out.push(ConfigFile::mcp_policy());
+    out
 }
 
 /// Resolves `$OWO_HOME` using the 4-step harness contract:

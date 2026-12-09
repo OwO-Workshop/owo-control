@@ -5,8 +5,10 @@ use std::process::Command;
 use std::time::Duration;
 
 use owo_config::{
-    expand_config_path, open_secure_read, read_secure_string, resolve_owo_home_env,
-    validate_no_traversal,
+    ConfigFile, ConfigStore, DiscoveredManifest, default_component_share_dirs,
+    discover_component_manifests, discover_component_manifests_in_dirs, expand_config_path,
+    is_valid_component_id, open_secure_read, read_secure_string, register_manifest_schemas,
+    resolve_owo_home_env, validate_no_traversal,
 };
 use owo_ipc::{HealthResult, PingResult, RpcClient, verify_socket_file};
 use serde::{Deserialize, Serialize};
@@ -60,6 +62,8 @@ pub struct DiscoverySnapshot {
     pub owo_home: Option<PathBuf>,
     pub owo_home_exists: bool,
     pub apps: Vec<DiscoveredApp>,
+    #[serde(default)]
+    pub manifests: Vec<DiscoveredManifest>,
     pub sockets: Vec<SocketProbe>,
 }
 
@@ -244,17 +248,38 @@ pub fn load_service_descriptors(config_dir: &Path) -> Vec<(String, PathBuf)> {
 /// Validates a canonical OwO service identifier (`^[a-z0-9][a-z0-9_-]{0,31}$`).
 #[must_use]
 pub fn is_valid_service_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > 32 {
-        return false;
-    }
-    let first = bytes[0];
-    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    is_valid_component_id(name)
+}
+
+/// Discovers validated drop-in component manifests across default share dirs and `app_search_dirs`,
+/// and registers any declared component config schemas with `owo-config`.
+#[must_use]
+pub fn discover_validated_manifests(
+    app_search_dirs: &[PathBuf],
+    require_signed: bool,
+) -> Vec<DiscoveredManifest> {
+    let share_dirs = default_component_share_dirs();
+    let manifests =
+        discover_component_manifests_in_dirs(&share_dirs, app_search_dirs, require_signed);
+    let _ = register_manifest_schemas(&manifests);
+    manifests
+}
+
+/// Discovers drop-in component manifests respecting `owo.toml`'s `[security].require_signed_components`
+/// (fail-closed `true` by default) and registers their config schemas with `owo-config`.
+pub fn ensure_manifest_schemas_registered(config_dir: &Path) {
+    let require_signed = ConfigStore::new(config_dir)
+        .load_file_json(&ConfigFile::owo())
+        .ok()
+        .flatten()
+        .and_then(|(val, _)| {
+            val.get("security")
+                .and_then(|s| s.get("require_signed_components"))
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(true);
+    let manifests = discover_component_manifests(require_signed);
+    let _ = register_manifest_schemas(&manifests);
 }
 
 /// Collects candidate service sockets from canonical Zone 2 paths, `services/*.json` descriptors,
@@ -411,7 +436,21 @@ pub fn discover_system(
     let owo_home = resolve_owo_home_env();
     let owo_home_exists = owo_home.as_ref().is_some_and(|p| p.is_dir());
     let apps = discover_app_bundles(app_search_dirs);
-    let socket_map = collect_service_sockets(config_dir, runtime_dir, &apps);
+    let manifests = discover_validated_manifests(app_search_dirs, true);
+    let mut socket_map = collect_service_sockets(config_dir, runtime_dir, &apps);
+    for discovered in &manifests {
+        if let Some(ref raw_sock) = discovered.manifest.direct_socket
+            && let Ok(expanded) = expand_config_path(raw_sock)
+            && validate_no_traversal(&expanded).is_ok()
+        {
+            socket_map
+                .entry(discovered.manifest.service_id.clone())
+                .or_insert((
+                    expanded,
+                    format!("manifest:{}", discovered.manifest.service_id),
+                ));
+        }
+    }
     let sockets = socket_map
         .into_iter()
         .map(|(svc, (path, source))| probe_socket(&svc, &path, &source))
@@ -421,6 +460,7 @@ pub fn discover_system(
         owo_home,
         owo_home_exists,
         apps,
+        manifests,
         sockets,
     }
 }

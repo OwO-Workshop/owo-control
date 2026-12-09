@@ -10,8 +10,8 @@ use crate::fs_sec::{
     tighten_file_permissions, write_atomic_secure_locked,
 };
 use crate::model::{MuxAppPreset, validate_mux_app_id, validate_mux_app_preset};
-use crate::paths::ConfigFile;
-use crate::schema::parse_and_validate_toml;
+use crate::paths::{ConfigFile, discover_config_files_in_dir};
+use crate::schema::{has_schema_for, parse_and_validate_toml};
 
 /// Maximum serialized byte size of `mux.toml` (per `mux.schema.json`).
 const MAX_MUX_CONFIG_BYTES: usize = 64 * 1024;
@@ -65,7 +65,7 @@ fn split_key_path(key_path: &str) -> Result<Vec<&str>, ConfigError> {
 /// BEFORE touching disk, then commits via `0600` temp file + `rename(2)`.
 pub fn set_config_key(
     dir: &Path,
-    file: ConfigFile,
+    file: &ConfigFile,
     key_path: &str,
     raw_value: &str,
 ) -> Result<FileFingerprint, ConfigError> {
@@ -134,9 +134,10 @@ pub fn upsert_mux_app(
 ) -> Result<FileFingerprint, ConfigError> {
     validate_mux_app_preset(id, preset)?;
     let _lock = DirFlock::acquire(dir)?;
-    let target = ConfigFile::Mux.path_in(dir);
+    let mux_file = ConfigFile::Component("mux".into());
+    let target = mux_file.path_in(dir);
 
-    let mut doc = load_or_init_doc(&target, ConfigFile::Mux)?;
+    let mut doc = load_or_init_doc(&target, &mux_file)?;
 
     let mux_table = ensure_child_table(doc.as_table_mut(), "mux", true, "mux")?;
     let apps_table = ensure_child_table(mux_table, "apps", true, "mux.apps")?;
@@ -165,7 +166,7 @@ pub fn upsert_mux_app(
     set_table_value(entry_table, "dock", TomlValue::from(preset.dock));
 
     let rendered = doc.to_string();
-    validate_and_write_locked(ConfigFile::Mux, &target, &rendered)
+    validate_and_write_locked(&mux_file, &target, &rendered)
 }
 
 /// Comment-preserving atomic removal of `[mux.apps.<id>]` from `<dir>/mux.toml`.
@@ -175,7 +176,8 @@ pub fn upsert_mux_app(
 pub fn remove_mux_app(dir: &Path, id: &str) -> Result<FileFingerprint, ConfigError> {
     validate_mux_app_id(id)?;
     let _lock = DirFlock::acquire(dir)?;
-    let target = ConfigFile::Mux.path_in(dir);
+    let mux_file = ConfigFile::Component("mux".into());
+    let target = mux_file.path_in(dir);
 
     let (existing, _fp) = match std::fs::symlink_metadata(&target) {
         Ok(_) => read_secure_string(&target)?,
@@ -194,7 +196,7 @@ pub fn remove_mux_app(dir: &Path, id: &str) -> Result<FileFingerprint, ConfigErr
         existing
             .parse::<DocumentMut>()
             .map_err(|err| ConfigError::TomlParse {
-                file: ConfigFile::Mux.filename().to_string(),
+                file: mux_file.filename(),
                 message: err.to_string(),
             })?;
 
@@ -235,15 +237,15 @@ pub fn remove_mux_app(dir: &Path, id: &str) -> Result<FileFingerprint, ConfigErr
     }
 
     let rendered = doc.to_string();
-    validate_and_write_locked(ConfigFile::Mux, &target, &rendered)
+    validate_and_write_locked(&mux_file, &target, &rendered)
 }
 
 fn validate_and_write_locked(
-    file: ConfigFile,
+    file: &ConfigFile,
     target: &Path,
     rendered: &str,
 ) -> Result<FileFingerprint, ConfigError> {
-    if file == ConfigFile::Mux && rendered.len() > MAX_MUX_CONFIG_BYTES {
+    if file.is_component("mux") && rendered.len() > MAX_MUX_CONFIG_BYTES {
         return Err(ConfigError::FileTooLarge {
             path: target.to_path_buf(),
             max_bytes: MAX_MUX_CONFIG_BYTES,
@@ -253,26 +255,27 @@ fn validate_and_write_locked(
     write_atomic_secure_locked(target, rendered.as_bytes())
 }
 
-fn load_or_init_doc(target: &Path, file: ConfigFile) -> Result<DocumentMut, ConfigError> {
+fn load_or_init_doc(target: &Path, file: &ConfigFile) -> Result<DocumentMut, ConfigError> {
     match std::fs::symlink_metadata(target) {
         Ok(_) => {
             let (existing, _fp) = read_secure_string(target)?;
             existing
                 .parse::<DocumentMut>()
                 .map_err(|err| ConfigError::TomlParse {
-                    file: file.filename().to_string(),
+                    file: file.filename(),
                     message: err.to_string(),
                 })
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let starter = match file {
-                ConfigFile::McpPolicy => "schema_version = 1\ndefault_action = \"off\"\n",
-                _ => "schema_version = 1\n",
+            let starter = if file.is_mcp_policy() {
+                "schema_version = 1\ndefault_action = \"off\"\n"
+            } else {
+                "schema_version = 1\n"
             };
             starter
                 .parse()
                 .map_err(|e: toml_edit::TomlError| ConfigError::TomlParse {
-                    file: file.filename().to_string(),
+                    file: file.filename(),
                     message: e.to_string(),
                 })
         }
@@ -342,7 +345,7 @@ pub fn get_effective_key(
 /// Reads a dotted key path directly from a specific TOML file in `dir`.
 pub fn get_file_key(
     dir: &Path,
-    file: ConfigFile,
+    file: &ConfigFile,
     key_path: &str,
 ) -> Result<JsonValue, ConfigError> {
     let segments = split_key_path(key_path)?;
@@ -427,10 +430,13 @@ pub fn bootstrap_ui_config_dir(dir: &Path) -> Result<BootstrapReport, ConfigErro
 
     let _lock = DirFlock::acquire(dir)?;
 
-    for file in ConfigFile::ALL {
+    for file in discover_config_files_in_dir(dir) {
+        if !has_schema_for(&file) {
+            continue;
+        }
         let path = file.path_in(dir);
         match tighten_file_permissions(&path) {
-            Ok(true) => report.tightened_files.push(file.filename().to_string()),
+            Ok(true) => report.tightened_files.push(file.filename()),
             Ok(false) => {}
             Err(ConfigError::SymlinkRefused(_) | ConfigError::InsecurePermissions { .. }) => {
                 // Fail-closed: never touch symlinks or files owned by another user.
@@ -454,20 +460,19 @@ pub fn bootstrap_ui_config_dir(dir: &Path) -> Result<BootstrapReport, ConfigErro
         };
         if !doc.contains_key("schema_version") {
             let migrated = format!("schema_version = 1\n{existing}");
-            if parse_and_validate_toml(file, &migrated).is_ok() {
+            if parse_and_validate_toml(&file, &migrated).is_ok() {
                 write_atomic_secure_locked(&path, migrated.as_bytes())?;
-                report
-                    .migrated_schema_files
-                    .push(file.filename().to_string());
+                report.migrated_schema_files.push(file.filename());
             }
         }
     }
 
-    let policy_path = ConfigFile::McpPolicy.path_in(dir);
+    let policy_file = ConfigFile::mcp_policy();
+    let policy_path = policy_file.path_in(dir);
     if let Err(err) = std::fs::symlink_metadata(&policy_path)
         && err.kind() == std::io::ErrorKind::NotFound
     {
-        parse_and_validate_toml(ConfigFile::McpPolicy, DEFAULT_MCP_POLICY_TOML)?;
+        parse_and_validate_toml(&policy_file, DEFAULT_MCP_POLICY_TOML)?;
         write_atomic_secure_locked(&policy_path, DEFAULT_MCP_POLICY_TOML.as_bytes())?;
         report.created_mcp_policy = true;
     }

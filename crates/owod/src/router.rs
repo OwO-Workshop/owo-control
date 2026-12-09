@@ -1,13 +1,15 @@
 //! Unified `owo-ctl/v1` method router, `CommandSpec.input_schema` validator, and fail-closed
 //! `mcp-policy.toml` evaluator (`OWOD.md` §3.3).
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use owo_config::{
-    ConfigFile as OwoConfigFile, LkgConfigStore, McpPolicyConfig, PolicyTier,
-    parse_and_validate_toml, read_secure_string, set_config_key, toml_doc_to_json,
+    ConfigFile as OwoConfigFile, DiscoveredManifest, LkgConfigStore, McpPolicyConfig, PolicyTier,
+    default_component_share_dirs, default_manifest_app_dirs, discover_component_manifests_in_dirs,
+    has_schema_for, parse_and_validate_toml, read_secure_string, set_config_key,
+    sync_manifest_schemas, toml_doc_to_json,
 };
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, CallerOrigin, CommandInvokeParams, CommandSpec,
@@ -104,6 +106,10 @@ pub struct HubRouter {
     pub audit: AuditLog,
     pub updater: UpdateOrchestrator,
     pub config_store: LkgConfigStore,
+    pub discovered_manifests: BTreeMap<String, DiscoveredManifest>,
+    pub manifest_share_dirs: Vec<PathBuf>,
+    pub manifest_app_dirs: Vec<PathBuf>,
+    pub require_signed_manifests: bool,
     pub started_at: Instant,
     pub draining: bool,
     pub owns_socket_file: bool,
@@ -111,13 +117,45 @@ pub struct HubRouter {
 
 impl HubRouter {
     /// Initializes all 6 in-memory tables, loads fail-closed `LkgConfigStore`, and primes
-    /// initial config fingerprints.
+    /// initial config fingerprints and drop-in component manifests.
     pub fn new(
         config_dir: std::path::PathBuf,
         runtime_dir: std::path::PathBuf,
         daemon_version: String,
         owns_socket_file: bool,
     ) -> Self {
+        Self::new_with_manifests(
+            config_dir,
+            runtime_dir,
+            daemon_version,
+            owns_socket_file,
+            default_component_share_dirs(),
+            default_manifest_app_dirs(),
+            true,
+        )
+    }
+
+    /// Initializes the hub router with explicit manifest search directories and signature policy.
+    pub fn new_with_manifests(
+        config_dir: std::path::PathBuf,
+        runtime_dir: std::path::PathBuf,
+        daemon_version: String,
+        owns_socket_file: bool,
+        manifest_share_dirs: Vec<PathBuf>,
+        manifest_app_dirs: Vec<PathBuf>,
+        require_signed_manifests: bool,
+    ) -> Self {
+        let initial_manifests = discover_component_manifests_in_dirs(
+            &manifest_share_dirs,
+            &manifest_app_dirs,
+            require_signed_manifests,
+        );
+        sync_manifest_schemas(&initial_manifests);
+        let discovered_manifests: BTreeMap<String, DiscoveredManifest> = initial_manifests
+            .into_iter()
+            .map(|m| (m.manifest.service_id.clone(), m))
+            .collect();
+
         let config_store = LkgConfigStore::new(&config_dir, None);
         let mut config_gen = ConfigGeneration::default();
         config_gen.prime_dir(&config_dir);
@@ -153,9 +191,81 @@ impl HubRouter {
             state_table: StateTable::default(),
             updater: UpdateOrchestrator::default(),
             config_store,
+            discovered_manifests,
+            manifest_share_dirs,
+            manifest_app_dirs,
+            require_signed_manifests,
             started_at: Instant::now(),
             draining: false,
             owns_socket_file,
+        }
+    }
+
+    /// Rescans drop-in component manifest directories on `EVFILT_VNODE`, updates the dynamic
+    /// schema registry, and emits `registry.changed` notifications for added/updated/removed
+    /// manifests to all handshaken peers (forwarded by `owo mcp` as `notifications/tools/list_changed`).
+    pub fn handle_manifest_dirs_changed(
+        &mut self,
+        handshaken_peers: &[(ConnId, CallerOrigin, i32)],
+    ) -> Vec<RouteAction> {
+        let scanned = discover_component_manifests_in_dirs(
+            &self.manifest_share_dirs,
+            &self.manifest_app_dirs,
+            self.require_signed_manifests,
+        );
+        let next: BTreeMap<String, DiscoveredManifest> = scanned
+            .iter()
+            .cloned()
+            .map(|m| (m.manifest.service_id.clone(), m))
+            .collect();
+
+        let mut added: Vec<String> = Vec::new();
+        let mut updated: Vec<String> = Vec::new();
+        let mut removed: Vec<String> = Vec::new();
+
+        for (id, manifest) in &next {
+            match self.discovered_manifests.get(id) {
+                None => added.push(id.clone()),
+                Some(prev) if prev != manifest => updated.push(id.clone()),
+                Some(_) => {}
+            }
+        }
+        for id in self.discovered_manifests.keys() {
+            if !next.contains_key(id) {
+                removed.push(id.clone());
+            }
+        }
+
+        if added.is_empty() && updated.is_empty() && removed.is_empty() {
+            return Vec::new();
+        }
+
+        sync_manifest_schemas(&scanned);
+        self.discovered_manifests = next;
+        let _ = self.config_store.reload();
+
+        let targets: Vec<ConnId> = handshaken_peers.iter().map(|(id, _, _)| *id).collect();
+        if targets.is_empty() {
+            return Vec::new();
+        }
+
+        let services: Vec<String> = self.discovered_manifests.keys().cloned().collect();
+        let params = json!({
+            "added": added,
+            "updated": updated,
+            "removed": removed,
+            "services": services,
+            "ts_ms": now_unix_ms(),
+        });
+        if let Value::Object(map) = params {
+            vec![RouteAction::BroadcastNotify {
+                targets,
+                method: "registry.changed".into(),
+                params: map,
+                coalesce: EventCoalesceKey::None,
+            }]
+        } else {
+            Vec::new()
         }
     }
 
@@ -876,7 +986,7 @@ impl HubRouter {
             .unwrap_or_else(|| "owo_brass".into());
         if let Err(err) = set_config_key(
             &self.config_dir,
-            OwoConfigFile::Owo,
+            &OwoConfigFile::owo(),
             "theme.preset",
             &preset_str,
         ) {
@@ -1413,42 +1523,57 @@ impl HubRouter {
                 "hotkeys": effective.hotkeys,
                 "owo": effective.owo,
             }),
-            "mux.toml" => opt_json(effective.mux.as_ref()),
-            "speak.toml" => opt_json(effective.speak.as_ref()),
-            "hardware.toml" => opt_json(effective.hardware.as_ref()),
-            "macros.toml" => opt_json(effective.macros.as_ref()),
-            "print.toml" => opt_json(effective.print.as_ref()),
-            "maker.toml" => opt_json(effective.maker.as_ref()),
-            "harness.toml" => opt_json(effective.harness.as_ref()),
             "mcp-policy.toml" => {
                 serde_json::to_value(&effective.mcp_policy).unwrap_or_else(|_| json!({}))
             }
             other => {
-                let path = self.config_dir.join(other);
-                match std::fs::symlink_metadata(&path) {
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => json!({}),
-                    Err(err) => {
-                        return vec![RouteAction::ReplyErr {
-                            conn_id,
-                            req_id,
-                            error: ErrorObject::new(
-                                ErrorCode::PolicyDenied,
-                                format!("refused to inspect '{other}': {err}"),
-                            ),
-                            close_after: false,
-                        }];
-                    }
-                    Ok(_) => match read_secure_string(&path) {
-                        Ok((raw, _)) => match raw.parse::<toml_edit::DocumentMut>() {
-                            Ok(doc) => match toml_doc_to_json(&doc, other) {
-                                Ok(val) => val,
+                if let Some(cfg_file) = OwoConfigFile::from_name(other)
+                    && let Some(slug) = cfg_file.component_id()
+                    && has_schema_for(&cfg_file)
+                {
+                    effective
+                        .components
+                        .get(slug)
+                        .cloned()
+                        .unwrap_or_else(|| json!({}))
+                } else {
+                    let path = self.config_dir.join(other);
+                    match std::fs::symlink_metadata(&path) {
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => json!({}),
+                        Err(err) => {
+                            return vec![RouteAction::ReplyErr {
+                                conn_id,
+                                req_id,
+                                error: ErrorObject::new(
+                                    ErrorCode::PolicyDenied,
+                                    format!("refused to inspect '{other}': {err}"),
+                                ),
+                                close_after: false,
+                            }];
+                        }
+                        Ok(_) => match read_secure_string(&path) {
+                            Ok((raw, _)) => match raw.parse::<toml_edit::DocumentMut>() {
+                                Ok(doc) => match toml_doc_to_json(&doc, other) {
+                                    Ok(val) => val,
+                                    Err(err) => {
+                                        return vec![RouteAction::ReplyErr {
+                                            conn_id,
+                                            req_id,
+                                            error: ErrorObject::new(
+                                                ErrorCode::InvalidParams,
+                                                format!("failed to convert '{other}': {err}"),
+                                            ),
+                                            close_after: false,
+                                        }];
+                                    }
+                                },
                                 Err(err) => {
                                     return vec![RouteAction::ReplyErr {
                                         conn_id,
                                         req_id,
                                         error: ErrorObject::new(
                                             ErrorCode::InvalidParams,
-                                            format!("failed to convert '{other}': {err}"),
+                                            format!("malformed TOML in '{other}': {err}"),
                                         ),
                                         close_after: false,
                                     }];
@@ -1459,25 +1584,14 @@ impl HubRouter {
                                     conn_id,
                                     req_id,
                                     error: ErrorObject::new(
-                                        ErrorCode::InvalidParams,
-                                        format!("malformed TOML in '{other}': {err}"),
+                                        ErrorCode::PolicyDenied,
+                                        format!("refused insecure or symlinked '{other}': {err}"),
                                     ),
                                     close_after: false,
                                 }];
                             }
                         },
-                        Err(err) => {
-                            return vec![RouteAction::ReplyErr {
-                                conn_id,
-                                req_id,
-                                error: ErrorObject::new(
-                                    ErrorCode::PolicyDenied,
-                                    format!("refused insecure or symlinked '{other}': {err}"),
-                                ),
-                                close_after: false,
-                            }];
-                        }
-                    },
+                    }
                 }
             }
         };
@@ -2203,11 +2317,6 @@ pub enum PolicyDecision {
     Deny(String),
 }
 
-fn opt_json<T: serde::Serialize>(v: Option<&T>) -> Value {
-    v.and_then(|inner| serde_json::to_value(inner).ok())
-        .unwrap_or_else(|| json!({}))
-}
-
 fn is_pid_descendant_of_any(pid: i32, mux_pids: &[i32]) -> bool {
     mux_pids.iter().any(|&mux_pid| {
         pid != mux_pid && owo_ctl::is_pid_descendant_of(pid, mux_pid).unwrap_or(true)
@@ -2216,11 +2325,12 @@ fn is_pid_descendant_of_any(pid: i32, mux_pids: &[i32]) -> bool {
 
 /// Loads and schema-validates `~/.config/owo/mcp-policy.toml` fail-closed (`0600`, no symlinks).
 pub fn load_mcp_policy(config_dir: &Path) -> Result<McpPolicyConfig, &'static str> {
-    let policy_path = config_dir.join(OwoConfigFile::McpPolicy.filename());
+    let policy_file = OwoConfigFile::mcp_policy();
+    let policy_path = config_dir.join(policy_file.filename());
     let (raw, _) = read_secure_string(&policy_path).map_err(
         |_| "mcp-policy.toml missing, symlinked, or insecurely permissioned (fail-closed).",
     )?;
-    parse_and_validate_toml(OwoConfigFile::McpPolicy, &raw)
+    parse_and_validate_toml(&policy_file, &raw)
         .ok()
         .and_then(|(_, val)| serde_json::from_value(val).ok())
         .ok_or("mcp-policy.toml failed schema validation (fail-closed to off).")

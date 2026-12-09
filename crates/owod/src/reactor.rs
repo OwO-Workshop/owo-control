@@ -4,7 +4,7 @@
 //! `EVFILT_READ`/`EVFILT_WRITE`, `EVFILT_VNODE` (`2 ms` debounce), `EVFILT_SIGNAL`,
 //! `EVFILT_PROC` (`NOTE_EXIT`), and `EVFILT_USER` 4-thread `QOS_CLASS_USER_INITIATED` worker pool.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -36,6 +36,7 @@ const STOP_IDENT: usize = 2;
 const IDLE_TIMER_IDENT: usize = 10;
 const DEBOUNCE_TIMER_IDENT: usize = 11;
 const TICK_TIMER_IDENT: usize = 12;
+const MANIFEST_DEBOUNCE_TIMER_IDENT: usize = 13;
 
 const WORKER_POOL_THREADS: usize = 4;
 const CONFIG_DEBOUNCE_MS: isize = 2;
@@ -47,6 +48,7 @@ pub struct ReactorConfig {
     pub config_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub app_search_dirs: Vec<PathBuf>,
+    pub manifest_share_dirs: Vec<PathBuf>,
     pub daemon_version: String,
     pub idle_timeout: Duration,
     pub verify_code_signing: bool,
@@ -61,7 +63,8 @@ impl ReactorConfig {
         Self {
             config_dir,
             runtime_dir,
-            app_search_dirs: vec![PathBuf::from("/Applications")],
+            app_search_dirs: owo_config::default_manifest_app_dirs(),
+            manifest_share_dirs: owo_config::default_component_share_dirs(),
             daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
             idle_timeout: Duration::from_secs(idle_timeout_secs),
             verify_code_signing: true,
@@ -256,6 +259,8 @@ pub struct OwodReactor {
     ctl_sock: ManagedSocket,
     ui_sock: Option<ManagedSocket>,
     _vnode_dir_fd: Option<OwnedFd>,
+    _manifest_vnode_fds: Vec<OwnedFd>,
+    manifest_vnode_fd_set: HashSet<RawFd>,
     config: ReactorConfig,
     router: HubRouter,
     auth_cache: PeerAuthCache,
@@ -351,6 +356,33 @@ impl OwodReactor {
             });
         }
 
+        // Open existing manifest search dirs for EVFILT_VNODE hot-plug discovery.
+        let mut manifest_vnode_fds: Vec<OwnedFd> = Vec::new();
+        let mut manifest_vnode_fd_set: HashSet<RawFd> = HashSet::new();
+        for mdir in config
+            .manifest_share_dirs
+            .iter()
+            .chain(config.app_search_dirs.iter())
+        {
+            if let Ok(fd) = open_vnode_watch_dir(mdir) {
+                let raw = fd.as_raw_fd();
+                changes.push(libc::kevent {
+                    ident: raw as usize,
+                    filter: libc::EVFILT_VNODE,
+                    flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
+                    fflags: libc::NOTE_WRITE
+                        | libc::NOTE_RENAME
+                        | libc::NOTE_DELETE
+                        | libc::NOTE_EXTEND
+                        | libc::NOTE_ATTRIB,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                });
+                manifest_vnode_fd_set.insert(raw);
+                manifest_vnode_fds.push(fd);
+            }
+        }
+
         if config.install_signal_handlers {
             mask_signals_for_kqueue();
             for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
@@ -368,11 +400,14 @@ impl OwodReactor {
         apply_kevents(kq.as_raw_fd(), &changes)?;
 
         let owns_socket_file = ctl_sock.owns_socket_file();
-        let router = HubRouter::new(
+        let router = HubRouter::new_with_manifests(
             config.config_dir.clone(),
             config.runtime_dir.clone(),
             config.daemon_version.clone(),
             owns_socket_file,
+            config.manifest_share_dirs.clone(),
+            config.app_search_dirs.clone(),
+            config.verify_code_signing,
         );
         let ui_ctx = OwodUiContext::new(
             config.config_dir.clone(),
@@ -386,6 +421,8 @@ impl OwodReactor {
             ctl_sock,
             ui_sock,
             _vnode_dir_fd: vnode_dir_fd,
+            _manifest_vnode_fds: manifest_vnode_fds,
+            manifest_vnode_fd_set,
             config,
             router,
             auth_cache: PeerAuthCache::new(),
@@ -451,7 +488,14 @@ impl OwodReactor {
                 match ev.filter {
                     libc::EVFILT_READ => self.handle_readable(ev.ident as RawFd, now),
                     libc::EVFILT_WRITE => self.handle_writable(ev.ident as RawFd, now),
-                    libc::EVFILT_VNODE => self.arm_config_debounce(),
+                    libc::EVFILT_VNODE => {
+                        let ident = if self.manifest_vnode_fd_set.contains(&(ev.ident as RawFd)) {
+                            MANIFEST_DEBOUNCE_TIMER_IDENT
+                        } else {
+                            DEBOUNCE_TIMER_IDENT
+                        };
+                        self.arm_debounce_timer(ident);
+                    }
                     libc::EVFILT_SIGNAL => self.handle_signal(ev.ident as libc::c_int, now),
                     libc::EVFILT_PROC => self.handle_proc_exit(ev.ident as i32),
                     libc::EVFILT_USER => {
@@ -475,6 +519,10 @@ impl OwodReactor {
                         } else if ev.ident == DEBOUNCE_TIMER_IDENT {
                             let handshaken = self.handshaken_peers_snapshot();
                             let actions = self.router.handle_config_dir_changed(&handshaken);
+                            self.execute_actions(actions, now);
+                        } else if ev.ident == MANIFEST_DEBOUNCE_TIMER_IDENT {
+                            let handshaken = self.handshaken_peers_snapshot();
+                            let actions = self.router.handle_manifest_dirs_changed(&handshaken);
                             self.execute_actions(actions, now);
                         } else if ev.ident == TICK_TIMER_IDENT {
                             self.handle_active_tick(now);
@@ -539,9 +587,9 @@ impl OwodReactor {
         }
     }
 
-    fn arm_config_debounce(&self) {
+    fn arm_debounce_timer(&self, ident: usize) {
         let ev = libc::kevent {
-            ident: DEBOUNCE_TIMER_IDENT,
+            ident,
             filter: libc::EVFILT_TIMER,
             flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
             fflags: 0,

@@ -1,122 +1,287 @@
-use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use regex_lite::Regex;
 use serde_json::{Map, Number, Value};
 use toml_edit::{DocumentMut, Item, TableLike, Value as TomlValue};
 
 use crate::error::ConfigError;
+use crate::manifest::{DiscoveredManifest, read_manifest_file_safe};
 use crate::model::{MuxApps, validate_mux_app_preset};
-use crate::paths::ConfigFile;
+use crate::paths::{ConfigFile, CoreConfigFile, is_reserved_core_name, is_valid_component_id};
 use crate::secrets::{scan_json_for_secrets, scan_raw_text_for_secrets};
 
+/// Core schemas embedded directly in `owo-config`.
 const OWO_SCHEMA_JSON: &str = include_str!("../../../.owo-spec/schemas/v1/owo.schema.json");
-const MUX_SCHEMA_JSON: &str = include_str!("../../../.owo-spec/schemas/v1/mux.schema.json");
-const SPEAK_SCHEMA_JSON: &str = include_str!("../../../.owo-spec/schemas/v1/speak.schema.json");
-const HARDWARE_SCHEMA_JSON: &str =
-    include_str!("../../../.owo-spec/schemas/v1/hardware.schema.json");
-const MACROS_SCHEMA_JSON: &str = include_str!("../../../.owo-spec/schemas/v1/macros.schema.json");
-const PRINT_SCHEMA_JSON: &str = include_str!("../../../.owo-spec/schemas/v1/print.schema.json");
-const MAKER_SCHEMA_JSON: &str = include_str!("../../../.owo-spec/schemas/v1/maker.schema.json");
-const HARNESS_SCHEMA_JSON: &str = include_str!("../../../.owo-spec/schemas/v1/harness.schema.json");
 const MCP_POLICY_SCHEMA_JSON: &str =
     include_str!("../../../.owo-spec/schemas/v1/mcp-policy.schema.json");
+const COMPONENT_MANIFEST_SCHEMA_JSON: &str =
+    include_str!("../../../.owo-spec/schemas/v1/component-manifest.schema.json");
 
-/// Returns the canonical JSON Schema text synced from `OwO-Workshop/owo-spec`.
-#[must_use]
-pub const fn raw_schema_json(file: ConfigFile) -> &'static str {
-    match file {
-        ConfigFile::Owo => OWO_SCHEMA_JSON,
-        ConfigFile::Mux => MUX_SCHEMA_JSON,
-        ConfigFile::Speak => SPEAK_SCHEMA_JSON,
-        ConfigFile::Hardware => HARDWARE_SCHEMA_JSON,
-        ConfigFile::Macros => MACROS_SCHEMA_JSON,
-        ConfigFile::Print => PRINT_SCHEMA_JSON,
-        ConfigFile::Maker => MAKER_SCHEMA_JSON,
-        ConfigFile::Harness => HARNESS_SCHEMA_JSON,
-        ConfigFile::McpPolicy => MCP_POLICY_SCHEMA_JSON,
-    }
+/// Built-in offline fallback schemas for migration compatibility when a drop-in manifest is not
+/// yet installed on disk. Dynamic schemas registered from validated drop-in manifests always win.
+const BUILTIN_FALLBACK_SCHEMAS: &[(&str, &str)] = &[
+    (
+        "mux",
+        include_str!("../../../.owo-spec/schemas/v1/mux.schema.json"),
+    ),
+    (
+        "speak",
+        include_str!("../../../.owo-spec/schemas/v1/speak.schema.json"),
+    ),
+    (
+        "hardware",
+        include_str!("../../../.owo-spec/schemas/v1/hardware.schema.json"),
+    ),
+    (
+        "macros",
+        include_str!("../../../.owo-spec/schemas/v1/macros.schema.json"),
+    ),
+    (
+        "print",
+        include_str!("../../../.owo-spec/schemas/v1/print.schema.json"),
+    ),
+    (
+        "maker",
+        include_str!("../../../.owo-spec/schemas/v1/maker.schema.json"),
+    ),
+    (
+        "harness",
+        include_str!("../../../.owo-spec/schemas/v1/harness.schema.json"),
+    ),
+];
+
+fn dynamic_registry() -> &'static RwLock<HashMap<String, Arc<Value>>> {
+    static REGISTRY: OnceLock<RwLock<HashMap<String, Arc<Value>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn parsed_schema(file: ConfigFile) -> Result<&'static Value, ConfigError> {
-    fn parse_once<'a>(
-        slot: &'a OnceLock<Result<Value, String>>,
-        raw: &str,
-        name: &str,
-    ) -> Result<&'a Value, ConfigError> {
-        let res = slot.get_or_init(|| serde_json::from_str(raw).map_err(|e| e.to_string()));
-        match res {
-            Ok(v) => Ok(v),
-            Err(msg) => Err(ConfigError::SchemaViolation {
-                file: name.to_string(),
-                json_path: "$".into(),
-                message: format!("failed to parse embedded schema: {msg}"),
-            }),
+fn builtin_fallback_cache() -> &'static RwLock<HashMap<String, Arc<Value>>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, Arc<Value>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Maximum JSON Schema validation / `$ref` recursion depth (prevents stack overflow on cyclic `$ref`).
+const MAX_SCHEMA_DEPTH: usize = 64;
+
+fn parse_component_schema(service_id: &str, raw_json: &str) -> Result<Arc<Value>, ConfigError> {
+    if !is_valid_component_id(service_id) || is_reserved_core_name(service_id) {
+        return Err(ConfigError::InvalidKey(format!(
+            "invalid component schema id '{service_id}'"
+        )));
+    }
+    let label = format!("{service_id}.schema.json");
+    scan_raw_text_for_secrets(&label, raw_json)?;
+    let parsed: Value =
+        serde_json::from_str(raw_json).map_err(|err| ConfigError::SchemaViolation {
+            file: label.clone(),
+            json_path: "$".into(),
+            message: format!("failed to parse component schema JSON: {err}"),
+        })?;
+    if !parsed.is_object() {
+        return Err(ConfigError::SchemaViolation {
+            file: label,
+            json_path: "$".into(),
+            message: "component schema root must be a JSON object".into(),
+        });
+    }
+    scan_json_for_secrets(&label, &parsed)?;
+    Ok(Arc::new(parsed))
+}
+
+/// Registers a Draft 2020-12 JSON Schema for a drop-in component (`<service_id>.toml`).
+pub fn register_component_schema_json(service_id: &str, raw_json: &str) -> Result<(), ConfigError> {
+    let schema = parse_component_schema(service_id, raw_json)?;
+    let mut guard = dynamic_registry()
+        .write()
+        .map_err(|_| ConfigError::LockPoisoned)?;
+    guard.insert(service_id.to_string(), schema);
+    Ok(())
+}
+
+/// Loads and registers config schemas from a slice of validated [`DiscoveredManifest`]s.
+/// Returns the number of component schemas successfully registered.
+pub fn register_manifest_schemas(manifests: &[DiscoveredManifest]) -> usize {
+    let mut count = 0usize;
+    for discovered in manifests {
+        let Some(ref schema_path) = discovered.resolved_schema_path else {
+            continue;
+        };
+        let Ok(raw) = read_manifest_file_safe(schema_path) else {
+            continue;
+        };
+        if register_component_schema_json(&discovered.manifest.service_id, &raw).is_ok() {
+            count += 1;
         }
     }
+    count
+}
 
-    static OWO: OnceLock<Result<Value, String>> = OnceLock::new();
-    static MUX: OnceLock<Result<Value, String>> = OnceLock::new();
-    static SPEAK: OnceLock<Result<Value, String>> = OnceLock::new();
-    static HARDWARE: OnceLock<Result<Value, String>> = OnceLock::new();
-    static MACROS: OnceLock<Result<Value, String>> = OnceLock::new();
-    static PRINT: OnceLock<Result<Value, String>> = OnceLock::new();
-    static MAKER: OnceLock<Result<Value, String>> = OnceLock::new();
-    static HARNESS: OnceLock<Result<Value, String>> = OnceLock::new();
-    static MCP_POLICY: OnceLock<Result<Value, String>> = OnceLock::new();
-
-    match file {
-        ConfigFile::Owo => parse_once(&OWO, OWO_SCHEMA_JSON, file.filename()),
-        ConfigFile::Mux => parse_once(&MUX, MUX_SCHEMA_JSON, file.filename()),
-        ConfigFile::Speak => parse_once(&SPEAK, SPEAK_SCHEMA_JSON, file.filename()),
-        ConfigFile::Hardware => parse_once(&HARDWARE, HARDWARE_SCHEMA_JSON, file.filename()),
-        ConfigFile::Macros => parse_once(&MACROS, MACROS_SCHEMA_JSON, file.filename()),
-        ConfigFile::Print => parse_once(&PRINT, PRINT_SCHEMA_JSON, file.filename()),
-        ConfigFile::Maker => parse_once(&MAKER, MAKER_SCHEMA_JSON, file.filename()),
-        ConfigFile::Harness => parse_once(&HARNESS, HARNESS_SCHEMA_JSON, file.filename()),
-        ConfigFile::McpPolicy => parse_once(&MCP_POLICY, MCP_POLICY_SCHEMA_JSON, file.filename()),
+/// Replaces the dynamic component schema registry with schemas from `manifests`.
+/// Components whose manifests were removed are unregistered automatically.
+pub fn sync_manifest_schemas(manifests: &[DiscoveredManifest]) {
+    let mut next: HashMap<String, Arc<Value>> = HashMap::new();
+    for discovered in manifests {
+        let Some(ref schema_path) = discovered.resolved_schema_path else {
+            continue;
+        };
+        let Ok(raw) = read_manifest_file_safe(schema_path) else {
+            continue;
+        };
+        if let Ok(schema) = parse_component_schema(&discovered.manifest.service_id, &raw) {
+            next.insert(discovered.manifest.service_id.clone(), schema);
+        }
+    }
+    if let Ok(mut guard) = dynamic_registry().write() {
+        *guard = next;
     }
 }
 
-/// Parses TOML text, rejects secrets, converts to JSON, and validates against `schemas/v1/<file>.schema.json`.
+/// Returns the canonical embedded JSON Schema text for core files or built-in offline fallbacks.
+#[must_use]
+pub fn raw_schema_json(file: &ConfigFile) -> Option<&'static str> {
+    match file {
+        ConfigFile::Core(CoreConfigFile::Owo) => Some(OWO_SCHEMA_JSON),
+        ConfigFile::Core(CoreConfigFile::McpPolicy) => Some(MCP_POLICY_SCHEMA_JSON),
+        ConfigFile::Component(id) => BUILTIN_FALLBACK_SCHEMAS
+            .iter()
+            .find(|(k, _)| *k == id.as_str())
+            .map(|(_, v)| *v),
+    }
+}
+
+/// Returns `true` if a schema is available (core, dynamic manifest, or built-in fallback) for `file`.
+#[must_use]
+pub fn has_schema_for(file: &ConfigFile) -> bool {
+    match file {
+        ConfigFile::Core(_) => true,
+        ConfigFile::Component(id) => {
+            if let Ok(guard) = dynamic_registry().read()
+                && guard.contains_key(id.as_str())
+            {
+                return true;
+            }
+            BUILTIN_FALLBACK_SCHEMAS
+                .iter()
+                .any(|(k, _)| *k == id.as_str())
+        }
+    }
+}
+
+fn parse_static_schema(
+    slot: &'static OnceLock<Result<Arc<Value>, String>>,
+    raw: &str,
+    name: &str,
+) -> Result<Arc<Value>, ConfigError> {
+    let res = slot.get_or_init(|| {
+        serde_json::from_str::<Value>(raw)
+            .map(Arc::new)
+            .map_err(|e| e.to_string())
+    });
+    match res {
+        Ok(v) => Ok(Arc::clone(v)),
+        Err(msg) => Err(ConfigError::SchemaViolation {
+            file: name.to_string(),
+            json_path: "$".into(),
+            message: format!("failed to parse embedded schema: {msg}"),
+        }),
+    }
+}
+
+fn parsed_schema(file: &ConfigFile) -> Result<Arc<Value>, ConfigError> {
+    static OWO: OnceLock<Result<Arc<Value>, String>> = OnceLock::new();
+    static MCP_POLICY: OnceLock<Result<Arc<Value>, String>> = OnceLock::new();
+
+    match file {
+        ConfigFile::Core(CoreConfigFile::Owo) => {
+            parse_static_schema(&OWO, OWO_SCHEMA_JSON, CoreConfigFile::Owo.filename())
+        }
+        ConfigFile::Core(CoreConfigFile::McpPolicy) => parse_static_schema(
+            &MCP_POLICY,
+            MCP_POLICY_SCHEMA_JSON,
+            CoreConfigFile::McpPolicy.filename(),
+        ),
+        ConfigFile::Component(id) => {
+            // 1. Dynamic schema from validated drop-in component manifest wins.
+            if let Ok(guard) = dynamic_registry().read()
+                && let Some(schema) = guard.get(id.as_str())
+            {
+                return Ok(Arc::clone(schema));
+            }
+            // 2. Built-in offline fallback cache for migration compatibility.
+            if let Ok(guard) = builtin_fallback_cache().read()
+                && let Some(schema) = guard.get(id.as_str())
+            {
+                return Ok(Arc::clone(schema));
+            }
+            if let Some((_, raw)) = BUILTIN_FALLBACK_SCHEMAS
+                .iter()
+                .find(|(k, _)| *k == id.as_str())
+            {
+                let parsed: Value =
+                    serde_json::from_str(raw).map_err(|msg| ConfigError::SchemaViolation {
+                        file: file.filename(),
+                        json_path: "$".into(),
+                        message: format!("failed to parse fallback schema: {msg}"),
+                    })?;
+                let arc = Arc::new(parsed);
+                if let Ok(mut guard) = builtin_fallback_cache().write() {
+                    guard.insert(id.clone(), Arc::clone(&arc));
+                }
+                return Ok(arc);
+            }
+            // 3. Fail-closed: unknown component with no registered schema.
+            Err(ConfigError::SchemaViolation {
+                file: file.filename(),
+                json_path: "$".into(),
+                message: format!(
+                    "no registered component manifest schema for '{id}' (drop-in manifest required)"
+                ),
+            })
+        }
+    }
+}
+
+/// Validates a parsed JSON value against `component-manifest.schema.json`.
+pub fn validate_component_manifest_value(file: &str, val: &Value) -> Result<(), ConfigError> {
+    static MANIFEST_SCHEMA: OnceLock<Result<Arc<Value>, String>> = OnceLock::new();
+    let schema = parse_static_schema(
+        &MANIFEST_SCHEMA,
+        COMPONENT_MANIFEST_SCHEMA_JSON,
+        "component-manifest.schema.json",
+    )?;
+    validate_against_schema(file, &schema, &schema, val, "$", false, 0)
+}
+
+/// Parses TOML text, rejects secrets, converts to JSON, and validates against the resolved
+/// Draft 2020-12 JSON Schema (core embedded, drop-in component manifest, or offline fallback).
 pub fn parse_and_validate_toml(
-    file: ConfigFile,
+    file: &ConfigFile,
     toml_text: &str,
 ) -> Result<(DocumentMut, Value), ConfigError> {
     let fname = file.filename();
-    scan_raw_text_for_secrets(fname, toml_text)?;
+    scan_raw_text_for_secrets(&fname, toml_text)?;
 
     let doc: DocumentMut =
         toml_text
             .parse::<DocumentMut>()
             .map_err(|err| ConfigError::TomlParse {
-                file: fname.to_string(),
+                file: fname.clone(),
                 message: err.to_string(),
             })?;
 
-    let json_val = toml_doc_to_json(&doc, fname)?;
-    scan_json_for_secrets(fname, &json_val)?;
+    let json_val = toml_doc_to_json(&doc, &fname)?;
+    scan_json_for_secrets(&fname, &json_val)?;
 
     let schema = parsed_schema(file)?;
-    if file == ConfigFile::Owo
-        && let Some(updates_val) = json_val.get("updates")
-    {
-        validate_owo_updates_section(fname, updates_val)?;
-        let mut stripped = json_val.clone();
-        if let Some(map) = stripped.as_object_mut() {
-            map.remove("updates");
-        }
-        validate_against_schema(fname, schema, schema, &stripped, "$", false)?;
-    } else {
-        validate_against_schema(fname, schema, schema, &json_val, "$", false)?;
-    }
+    validate_against_schema(&fname, &schema, &schema, &json_val, "$", false, 0)?;
 
-    if file == ConfigFile::Mux
+    if file.is_component("mux")
         && let Some(mux_ns) = json_val.get("mux")
     {
         let parsed: MuxApps =
             serde_json::from_value(mux_ns.clone()).map_err(|err| ConfigError::Decode {
-                file: fname.to_string(),
+                file: fname.clone(),
                 message: err.to_string(),
             })?;
         for (id, preset) in &parsed.apps {
@@ -125,33 +290,6 @@ pub fn parse_and_validate_toml(
     }
 
     Ok((doc, json_val))
-}
-
-fn validate_owo_updates_section(file: &str, val: &Value) -> Result<(), ConfigError> {
-    let Some(map) = val.as_object() else {
-        return Err(ConfigError::SchemaViolation {
-            file: file.to_string(),
-            json_path: "$.updates".into(),
-            message: "expected type 'object'".into(),
-        });
-    };
-    for (k, v) in map {
-        if !matches!(k.as_str(), "auto_check" | "auto_apply") {
-            return Err(ConfigError::SchemaViolation {
-                file: file.to_string(),
-                json_path: format!("$.updates.{k}"),
-                message: format!("unexpected property '{k}' (additionalProperties is false)"),
-            });
-        }
-        if !v.is_boolean() {
-            return Err(ConfigError::SchemaViolation {
-                file: file.to_string(),
-                json_path: format!("$.updates.{k}"),
-                message: "expected type 'boolean'".into(),
-            });
-        }
-    }
-    Ok(())
 }
 
 /// Converts a `toml_edit::DocumentMut` to `serde_json::Value`.
@@ -236,14 +374,30 @@ fn validate_against_schema(
     instance: &Value,
     path: &str,
     inherit_no_additional: bool,
+    depth: usize,
 ) -> Result<(), ConfigError> {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return Err(ConfigError::SchemaViolation {
+            file: file.to_string(),
+            json_path: path.to_string(),
+            message: format!("schema validation exceeded maximum depth ({MAX_SCHEMA_DEPTH})"),
+        });
+    }
     let Some(obj) = schema.as_object() else {
         return Ok(());
     };
 
     if let Some(Value::String(reference)) = obj.get("$ref") {
         let target = resolve_ref(root, reference, file, path)?;
-        validate_against_schema(file, root, target, instance, path, inherit_no_additional)?;
+        validate_against_schema(
+            file,
+            root,
+            target,
+            instance,
+            path,
+            inherit_no_additional,
+            depth + 1,
+        )?;
     }
 
     if let Some(expected_const) = obj.get("const")
@@ -267,7 +421,7 @@ fn validate_against_schema(
     }
 
     if let Some(not_schema) = obj.get("not")
-        && validate_against_schema(file, root, not_schema, instance, path, false).is_ok()
+        && validate_against_schema(file, root, not_schema, instance, path, false, depth + 1).is_ok()
     {
         return Err(ConfigError::SchemaViolation {
             file: file.to_string(),
@@ -299,14 +453,16 @@ fn validate_against_schema(
     match instance {
         Value::String(s) => validate_string(file, obj, s, path)?,
         Value::Number(n) => validate_number(file, obj, n, path)?,
-        Value::Array(arr) => validate_array(file, root, obj, arr, path)?,
-        Value::Object(map) => validate_object(file, root, obj, map, path, inherit_no_additional)?,
+        Value::Array(arr) => validate_array(file, root, obj, arr, path, depth + 1)?,
+        Value::Object(map) => {
+            validate_object(file, root, obj, map, path, inherit_no_additional, depth + 1)?
+        }
         Value::Null | Value::Bool(_) => {}
     }
 
     if let Some(Value::Array(branches)) = obj.get("anyOf") {
         let matched = branches.iter().any(|branch| {
-            validate_against_schema(file, root, branch, instance, path, false).is_ok()
+            validate_against_schema(file, root, branch, instance, path, false, depth + 1).is_ok()
         });
         if !matched {
             return Err(ConfigError::SchemaViolation {
@@ -319,7 +475,7 @@ fn validate_against_schema(
 
     if let Some(Value::Array(branches)) = obj.get("allOf") {
         for branch in branches {
-            validate_against_schema(file, root, branch, instance, path, false)?;
+            validate_against_schema(file, root, branch, instance, path, false, depth + 1)?;
         }
     }
 
@@ -333,7 +489,17 @@ fn validate_against_schema(
             && !obj.contains_key("patternProperties");
         let mut match_count = 0usize;
         for branch in branches {
-            if validate_against_schema(file, root, branch, instance, path, enforce_closed).is_ok() {
+            if validate_against_schema(
+                file,
+                root,
+                branch,
+                instance,
+                path,
+                enforce_closed,
+                depth + 1,
+            )
+            .is_ok()
+            {
                 match_count += 1;
             }
         }
@@ -431,6 +597,7 @@ fn validate_array(
     obj: &Map<String, Value>,
     arr: &[Value],
     path: &str,
+    depth: usize,
 ) -> Result<(), ConfigError> {
     if let Some(min_items) = obj.get("minItems").and_then(Value::as_u64)
         && (arr.len() as u64) < min_items
@@ -478,6 +645,7 @@ fn validate_array(
                 item,
                 &format!("{path}[{idx}]"),
                 false,
+                depth,
             )?;
         }
     }
@@ -491,6 +659,7 @@ fn validate_object(
     map: &Map<String, Value>,
     path: &str,
     inherit_no_additional: bool,
+    depth: usize,
 ) -> Result<(), ConfigError> {
     if let Some(Value::Array(req)) = obj.get("required") {
         for key in req {
@@ -525,7 +694,7 @@ fn validate_object(
             && let Some(prop_schema) = props_map.get(key)
         {
             matched = true;
-            validate_against_schema(file, root, prop_schema, val, &child_path, false)?;
+            validate_against_schema(file, root, prop_schema, val, &child_path, false, depth)?;
         }
 
         if let Some(pat_map) = pat_props {
@@ -537,7 +706,15 @@ fn validate_object(
                 })?;
                 if re.is_match(key) {
                     matched = true;
-                    validate_against_schema(file, root, pat_schema, val, &child_path, false)?;
+                    validate_against_schema(
+                        file,
+                        root,
+                        pat_schema,
+                        val,
+                        &child_path,
+                        false,
+                        depth,
+                    )?;
                 }
             }
         }

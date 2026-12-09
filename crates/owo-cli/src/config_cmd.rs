@@ -1,15 +1,17 @@
 use std::path::Path;
 
 use owo_config::{
-    ConfigFile, ConfigStore, ExportFormat, build_env_map, format_env_exports, get_effective_key,
-    get_file_key, set_config_key,
+    ConfigFile, ConfigStore, ExportFormat, build_env_map, discover_config_files_in_dir,
+    format_env_exports, get_effective_key, get_file_key, has_schema_for, set_config_key,
 };
 use serde_json::json;
 
+use crate::discovery::ensure_manifest_schemas_registered;
 use crate::ui_assets::normalize_theme_preset;
 
 /// Executes `owo config <subcommand>` and returns stdout text.
 pub fn run_config_command(config_dir: &Path, args: &[String]) -> Result<String, String> {
+    ensure_manifest_schemas_registered(config_dir);
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(config_usage().to_string());
     };
@@ -36,6 +38,7 @@ fn config_usage() -> &'static str {
 fn split_optional_file_prefix(raw_key: &str) -> (Option<ConfigFile>, &str) {
     if let Some((prefix, rest)) = raw_key.split_once('.')
         && let Some(file) = ConfigFile::from_name(prefix)
+        && has_schema_for(&file)
     {
         return (Some(file), rest);
     }
@@ -80,9 +83,9 @@ fn cmd_get(config_dir: &Path, args: &[String]) -> Result<String, String> {
     let (prefix_file, stripped_key) = split_optional_file_prefix(&raw_key);
 
     let val = if let Some(file) = file_opt {
-        get_file_key(config_dir, file, &raw_key).map_err(|e| e.to_string())?
-    } else if let Some(file) = prefix_file
-        && file != ConfigFile::Owo
+        get_file_key(config_dir, &file, &raw_key).map_err(|e| e.to_string())?
+    } else if let Some(file) = prefix_file.as_ref()
+        && !file.is_owo()
     {
         get_file_key(config_dir, file, stripped_key).map_err(|e| e.to_string())?
     } else {
@@ -90,13 +93,13 @@ fn cmd_get(config_dir: &Path, args: &[String]) -> Result<String, String> {
         let (eff, _) = store
             .load_strict(profile.as_deref())
             .map_err(|e| e.to_string())?;
-        let lookup_key = if prefix_file == Some(ConfigFile::Owo) {
+        let lookup_key = if prefix_file.as_ref().is_some_and(ConfigFile::is_owo) {
             stripped_key
         } else {
             raw_key.as_str()
         };
         get_effective_key(&eff, lookup_key)
-            .or_else(|_| get_file_key(config_dir, ConfigFile::Owo, lookup_key))
+            .or_else(|_| get_file_key(config_dir, &ConfigFile::owo(), lookup_key))
             .map_err(|e| e.to_string())?
     };
 
@@ -144,17 +147,17 @@ fn cmd_set(config_dir: &Path, args: &[String]) -> Result<String, String> {
         let (pref, stripped) = split_optional_file_prefix(raw_key);
         match pref {
             Some(f) => (f, stripped),
-            None => (ConfigFile::Owo, raw_key.as_str()),
+            None => (ConfigFile::owo(), raw_key.as_str()),
         }
     };
 
-    let value_to_set = if file == ConfigFile::Owo && key_path == "theme.preset" {
+    let value_to_set = if file.is_owo() && key_path == "theme.preset" {
         normalize_theme_preset(raw_val).unwrap_or(raw_val.as_str())
     } else {
         raw_val.as_str()
     };
 
-    set_config_key(config_dir, file, key_path, value_to_set).map_err(|e| e.to_string())?;
+    set_config_key(config_dir, &file, key_path, value_to_set).map_err(|e| e.to_string())?;
     Ok(format!(
         "updated {}: {} = {}\n",
         file.filename(),
@@ -226,7 +229,7 @@ fn cmd_profile(config_dir: &Path, args: &[String]) -> Result<String, String> {
                 .get(1)
                 .copied()
                 .ok_or("usage: owo config profile use <name>")?;
-            set_config_key(config_dir, ConfigFile::Owo, "active_profile", name)
+            set_config_key(config_dir, &ConfigFile::owo(), "active_profile", name)
                 .map_err(|e| e.to_string())?;
             Ok(format!("active_profile set to '{name}'\n"))
         }
@@ -265,17 +268,17 @@ fn cmd_validate(config_dir: &Path, args: &[String]) -> Result<String, String> {
         errors.push((config_dir.display().to_string(), e.to_string()));
     }
 
-    let files_to_check: Vec<ConfigFile> = match file_opt {
-        Some(f) => vec![f],
-        None => ConfigFile::ALL.to_vec(),
+    let files_to_check: Vec<ConfigFile> = match &file_opt {
+        Some(f) => vec![f.clone()],
+        None => discover_config_files_in_dir(config_dir),
     };
 
     if errors.is_empty() {
         for f in files_to_check {
-            match store.load_file_json(f) {
-                Ok(Some(_)) => validated.push(f.filename().to_string()),
+            match store.load_file_json(&f) {
+                Ok(Some(_)) => validated.push(f.filename()),
                 Ok(None) => {}
-                Err(e) => errors.push((f.filename().to_string(), e.to_string())),
+                Err(e) => errors.push((f.filename(), e.to_string())),
             }
         }
         if file_opt.is_none()

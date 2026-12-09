@@ -4,6 +4,7 @@
 //! `~/Library/Application Support/owo/approvals/` (`0700`) so `owo mcp` and `owo ui approve`
 //! share one fail-closed queue without ever allowing silent MCP privilege escalation.
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -21,6 +22,7 @@ use owo_config::{
 use serde::{Deserialize, Serialize};
 
 use crate::discovery::is_valid_service_name;
+use crate::install::known_component_specs;
 use crate::mcp::is_privileged_hardware_action;
 use crate::touch_id::{LocalAuthPresenceVerifier, PresenceVerifier};
 use crate::ui_assets::normalize_theme_preset;
@@ -39,23 +41,45 @@ pub const MAX_PENDING_APPROVALS: usize = 64;
 /// Retention window (24 hours) for pruning resolved/expired approval cards.
 const RESOLVED_RETENTION_SECS: u64 = 86_400;
 
-/// Strict allowlist of modular OwO components installable via Micro-Approval Cards.
-pub const ALLOWED_COMPONENTS: [&str; 9] = [
-    "owo-mux",
-    "owo-speak",
-    "owo-hardware",
-    "owo-macros",
-    "owo-print",
-    "owo-maker",
-    "owo-harness",
-    "owo-control",
-    "owo-mcp",
-];
+/// Returns the dynamic list of known OwO components (discovered validated drop-in manifests +
+/// built-in `owo-control` and offline install catalog).
+#[must_use]
+pub fn allowed_components() -> Vec<String> {
+    known_component_specs()
+        .into_iter()
+        .map(|spec| spec.id)
+        .collect()
+}
 
-/// Strict allowlist of MCP policy service keys.
-pub const ALLOWED_POLICY_SERVICES: [&str; 9] = [
-    "control", "mux", "speak", "hardware", "macros", "print", "maker", "config", "harness",
-];
+/// Returns `true` if `component` is in the dynamic allowlist of known OwO components.
+#[must_use]
+pub fn is_allowed_component(component: &str) -> bool {
+    allowed_components().iter().any(|c| c == component)
+}
+
+/// Returns the dynamic list of MCP policy service keys: core `config` service plus all built-in
+/// and discovered validated drop-in component `service_id`s.
+#[must_use]
+pub fn allowed_policy_services() -> Vec<String> {
+    let mut set: BTreeSet<String> = BTreeSet::from(["config".to_string()]);
+    for spec in known_component_specs() {
+        let svc = spec
+            .id
+            .strip_prefix("owo-")
+            .unwrap_or(spec.id.as_str())
+            .to_string();
+        if is_valid_service_name(&svc) && svc != "mcp" {
+            set.insert(svc);
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// Returns `true` if `service` is an allowed MCP policy service key.
+#[must_use]
+pub fn is_allowed_policy_service(service: &str) -> bool {
+    is_valid_service_name(service) && allowed_policy_services().iter().any(|s| s == service)
+}
 
 /// Strict allowlist of MCP policy tiers.
 pub const ALLOWED_POLICY_MODES: [&str; 4] = ["off", "read-only", "prompt-user", "allow"];
@@ -587,10 +611,11 @@ fn validate_and_describe(
     match kind {
         ApprovalKind::InstallComponent { component } => {
             let trimmed = component.trim().to_ascii_lowercase();
-            if !ALLOWED_COMPONENTS.contains(&trimmed.as_str()) {
+            let allowed = allowed_components();
+            if !allowed.iter().any(|c| c == &trimmed) {
                 return Err(format!(
                     "unknown OwO component '{component}' (allowed: {})",
-                    ALLOWED_COMPONENTS.join(", ")
+                    allowed.join(", ")
                 ));
             }
             Ok((
@@ -615,10 +640,11 @@ fn validate_and_describe(
             sha256,
         } => {
             let trimmed = component.trim().to_ascii_lowercase();
-            if !ALLOWED_COMPONENTS.contains(&trimmed.as_str()) {
+            let allowed = allowed_components();
+            if !allowed.iter().any(|c| c == &trimmed) {
                 return Err(format!(
                     "unknown OwO component '{component}' (allowed: {})",
-                    ALLOWED_COMPONENTS.join(", ")
+                    allowed.join(", ")
                 ));
             }
             for opt_str in [
@@ -682,10 +708,11 @@ fn validate_and_describe(
             purge_data,
         } => {
             let trimmed = component.trim().to_ascii_lowercase();
-            if trimmed != "all" && !ALLOWED_COMPONENTS.contains(&trimmed.as_str()) {
+            let allowed = allowed_components();
+            if trimmed != "all" && !allowed.iter().any(|c| c == &trimmed) {
                 return Err(format!(
                     "unknown OwO component '{component}' (allowed: {}, all)",
-                    ALLOWED_COMPONENTS.join(", ")
+                    allowed.join(", ")
                 ));
             }
             let target_flag = if trimmed == "all" {
@@ -737,10 +764,11 @@ fn validate_and_describe(
         ApprovalKind::UpdateMcpPolicy { service, mode } => {
             let svc = service.trim().to_ascii_lowercase();
             let tier = mode.trim().to_ascii_lowercase();
-            if !ALLOWED_POLICY_SERVICES.contains(&svc.as_str()) {
+            let allowed = allowed_policy_services();
+            if !is_valid_service_name(&svc) || !allowed.iter().any(|s| s == &svc) {
                 return Err(format!(
                     "unknown MCP policy service '{service}' (allowed: {})",
-                    ALLOWED_POLICY_SERVICES.join(", ")
+                    allowed.join(", ")
                 ));
             }
             if !ALLOWED_POLICY_MODES.contains(&tier.as_str()) {
@@ -772,13 +800,13 @@ fn validate_and_describe(
             let Some(cfg_file) = ConfigFile::from_name(file.trim()) else {
                 return Err(format!("unknown config file '{file}'"));
             };
-            if cfg_file == ConfigFile::McpPolicy {
+            if cfg_file.is_mcp_policy() {
                 return Err("use update_mcp_policy for mcp-policy.toml edits".into());
             }
-            if is_mux_apps_key(cfg_file, &key) {
+            if is_mux_apps_key(&cfg_file, &key) {
                 return Err("use set_mux_app/remove_mux_app for [mux.*] edits".into());
             }
-            let normalized_val = if cfg_file == ConfigFile::Owo && key.trim() == "theme.preset" {
+            let normalized_val = if cfg_file.is_owo() && key.trim() == "theme.preset" {
                 normalize_theme_preset(&value)
                     .ok_or_else(|| format!("unknown theme preset '{value}'"))?
                     .to_string()
@@ -786,13 +814,14 @@ fn validate_and_describe(
                 value.trim().to_string()
             };
             let key_clean = key.trim().to_string();
+            let fname = cfg_file.filename();
             Ok((
-                format!("Update {} ({key_clean})", cfg_file.filename()),
-                cfg_file.filename().into(),
+                format!("Update {fname} ({key_clean})"),
+                fname.clone(),
                 "Human confirmation required before committing declarative config change.".into(),
-                format!("~/.config/owo/{} · {key_clean}", cfg_file.filename()),
+                format!("~/.config/owo/{fname} · {key_clean}"),
                 vec![
-                    format!("@@ ~/.config/owo/{} @@", cfg_file.filename()),
+                    format!("@@ ~/.config/owo/{fname} @@"),
                     format!("+ {key_clean} = \"{normalized_val}\""),
                 ],
                 false,
@@ -992,7 +1021,7 @@ fn validate_and_describe(
 fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<String, String> {
     match action {
         ApprovalKind::InstallComponent { component } => {
-            if !ALLOWED_COMPONENTS.contains(&component.as_str()) {
+            if !is_allowed_component(component) {
                 return Err(format!("component '{component}' not in allowlist"));
             }
             Ok(format!(
@@ -1005,7 +1034,7 @@ fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<Str
             url,
             ..
         } => {
-            if !ALLOWED_COMPONENTS.contains(&component.as_str()) {
+            if !is_allowed_component(component) {
                 return Err(format!("component '{component}' not in allowlist"));
             }
             let cmd = if let Some(f) = from_file {
@@ -1027,7 +1056,7 @@ fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<Str
             component,
             purge_data,
         } => {
-            if component != "all" && !ALLOWED_COMPONENTS.contains(&component.as_str()) {
+            if component != "all" && !is_allowed_component(component) {
                 return Err(format!("component '{component}' not in allowlist"));
             }
             let target = if component == "all" {
@@ -1042,28 +1071,28 @@ fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<Str
             ))
         }
         ApprovalKind::UpdateMcpPolicy { service, mode } => {
-            if !ALLOWED_POLICY_SERVICES.contains(&service.as_str())
-                || !ALLOWED_POLICY_MODES.contains(&mode.as_str())
+            if !is_allowed_policy_service(service) || !ALLOWED_POLICY_MODES.contains(&mode.as_str())
             {
                 return Err("policy update target failed allowlist re-validation".into());
             }
             let key = format!("services.{service}.mode");
-            set_config_key(config_dir, ConfigFile::McpPolicy, &key, mode)
+            set_config_key(config_dir, &ConfigFile::mcp_policy(), &key, mode)
                 .map_err(|e| e.to_string())?;
             Ok(format!(
                 "updated ~/.config/owo/mcp-policy.toml: {key} = {mode}"
             ))
         }
         ApprovalKind::ConfigSet { file, key, value } => {
+            crate::discovery::ensure_manifest_schemas_registered(config_dir);
             let cfg_file = ConfigFile::from_name(file)
                 .ok_or_else(|| format!("unknown config file '{file}'"))?;
-            if cfg_file == ConfigFile::McpPolicy {
+            if cfg_file.is_mcp_policy() {
                 return Err("mcp-policy.toml cannot be updated via ConfigSet".into());
             }
-            if is_mux_apps_key(cfg_file, key) {
+            if is_mux_apps_key(&cfg_file, key) {
                 return Err("[mux.*] cannot be updated via ConfigSet".into());
             }
-            set_config_key(config_dir, cfg_file, key, value).map_err(|e| e.to_string())?;
+            set_config_key(config_dir, &cfg_file, key, value).map_err(|e| e.to_string())?;
             Ok(format!("updated {}: {key} = {value}", cfg_file.filename()))
         }
         ApprovalKind::HelperActionsSet { actions } => {
@@ -1132,9 +1161,9 @@ fn now_secs() -> u64 {
 }
 
 /// `[mux.*]` launchers must only change through the danger-gated `SetMuxApp`/`RemoveMuxApp` cards.
-fn is_mux_apps_key(file: ConfigFile, key: &str) -> bool {
+fn is_mux_apps_key(file: &ConfigFile, key: &str) -> bool {
     let key = key.trim();
-    file == ConfigFile::Mux && (key == "mux" || key.starts_with("mux."))
+    file.is_component("mux") && (key == "mux" || key.starts_with("mux."))
 }
 
 fn preset_argv(preset: &MuxAppPreset) -> Vec<String> {
@@ -1148,7 +1177,7 @@ fn lookup_existing_mux_app(config_dir: Option<&Path>, id: &str) -> Option<MuxApp
     let dir = config_dir?;
     let lkg = LkgConfigStore::new(dir, None);
     let eff = lkg.current().ok()?;
-    eff.mux.as_ref()?.apps().get(id).cloned()
+    eff.mux()?.apps().get(id).cloned()
 }
 
 fn push_mux_app_diff_lines(

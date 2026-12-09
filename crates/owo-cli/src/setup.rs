@@ -17,11 +17,11 @@ use serde::Serialize;
 
 use crate::doctor::run_system_doctor;
 use crate::install::{
-    COMPONENT_SPECS, ComponentSpec, InstallOptions, InstallPaths, RealSystemOps, SystemOps,
-    UninstallOptions, is_homebrew_managed, lookup_component, run_install, run_uninstall,
+    ComponentSpec, InstallOptions, InstallPaths, RealSystemOps, SystemOps, UninstallOptions,
+    is_homebrew_managed, known_component_specs, lookup_component, run_install, run_uninstall,
 };
 use crate::mcp_print::render_mcp_print;
-use crate::ui_approvals::ALLOWED_COMPONENTS;
+use crate::ui_approvals::allowed_components;
 
 /// Canonical Persona Suite definition for `owo setup` and `owo ui setup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,8 +186,9 @@ pub fn build_setup_status(
         .map(|eff| eff.owo.updates.clone())
         .unwrap_or_default();
 
-    let mut components = Vec::with_capacity(COMPONENT_SPECS.len());
-    for spec in &COMPONENT_SPECS {
+    let specs = known_component_specs();
+    let mut components = Vec::with_capacity(specs.len());
+    for spec in &specs {
         components.push(detect_component_status(spec, paths, &doctor.discovery));
     }
 
@@ -376,7 +377,7 @@ pub fn run_setup(
         if lookup_component(comp).is_none() {
             return Err(format!(
                 "unknown or disallowed component '{comp}'; allowed: {}",
-                ALLOWED_COMPONENTS.join(", ")
+                allowed_components().join(", ")
             ));
         }
     }
@@ -737,7 +738,7 @@ pub fn run_update(
         if lookup_component(comp).is_none() {
             return Err(format!(
                 "unknown or disallowed component '{comp}'; allowed: {}",
-                ALLOWED_COMPONENTS.join(", ")
+                allowed_components().join(", ")
             ));
         }
         status.components.iter().filter(|c| c.id == *comp).collect()
@@ -1045,8 +1046,8 @@ fn detect_component_status(
         .iter()
         .any(|s| s.service == spec.runtime_subdir && s.reachable);
 
-    if let Some(app_name) = spec.app_bundle_name
-        && let Some(app) = discovery.apps.iter().find(|a| a.name == app_name)
+    if let Some(ref app_name) = spec.app_bundle_name
+        && let Some(app) = discovery.apps.iter().find(|a| a.name == *app_name)
     {
         return ComponentSetupStatus {
             id: spec.id.to_string(),
@@ -1063,11 +1064,11 @@ fn detect_component_status(
     let mut search_bins = paths.bin_dirs.clone();
     search_bins.push(PathBuf::from("/opt/homebrew/bin"));
     for dir in &search_bins {
-        for bin in spec.binary_names {
+        for bin in &spec.binary_names {
             let candidate = dir.join(bin);
             if fs::symlink_metadata(&candidate).is_ok() {
                 let code_signed = verify_binary_codesign(&candidate);
-                let version = if *bin == "owo" {
+                let version = if bin == "owo" {
                     Some(env!("CARGO_PKG_VERSION").to_string())
                 } else {
                     None

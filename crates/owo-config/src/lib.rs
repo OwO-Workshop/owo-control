@@ -8,6 +8,7 @@ pub mod error;
 pub mod export;
 pub mod fs_sec;
 pub mod helper;
+pub mod manifest;
 pub mod model;
 pub mod paths;
 pub mod schema;
@@ -36,22 +37,35 @@ pub use helper::{
     try_write_helper_actions_if_ungated, validate_helper_actions, validate_helper_hotkeys,
     write_helper_actions, write_helper_hotkeys,
 };
+pub use manifest::{
+    APP_BUNDLE_MANIFEST_FILENAME, ColdStartKind, ColdStartManifest, ComponentManifest,
+    DiscoveredManifest, ManifestSourceKind, OWO_COMPONENT_DIRS_ENV, PurgeMetadata,
+    UiSurfaceManifest, default_component_share_dirs, default_manifest_app_dirs,
+    discover_component_manifests, discover_component_manifests_in_dirs, load_app_bundle_manifest,
+    load_share_manifest, parse_and_validate_manifest_json, read_manifest_file_safe,
+    verify_codesign_strict, verify_manifest_dir_safe,
+};
 pub use model::{
     AgentProfile, HardwareConfig, HarnessConfig, HarnessWorkspaceConfig, HotkeysConfig,
     MacroAction, MacrosConfig, MacrosSettings, MakerBlenderConfig, MakerConfig, MakerDfmConfig,
     MakerEcadConfig, MakerMcadConfig, McpAuditPolicy, McpControlServicePolicy,
-    McpHardwareServicePolicy, McpHarnessServicePolicy, McpMacrosServicePolicy,
-    McpMakerServicePolicy, McpMuxServicePolicy, McpPolicyConfig, McpPrintServicePolicy,
-    McpProfilePolicy, McpReadOnlyServicePolicy, McpServicesPolicy, McpSpeakServicePolicy,
-    MuxAppPreset, MuxApps, MuxConfig, OwoConfig, PolicyTier, PrintConfig, PrintDaemonConfig,
-    PrintMuxBridgeConfig, PrintPrinterProfile, PrintSafetyConfig, PrintSlicerConfig,
-    ProfileOverlay, SecurityConfig, SpeakConfig, ThemeConfig, UpdatesConfig, validate_mux_app_id,
-    validate_mux_app_preset,
+    McpGenericServicePolicy, McpHardwareServicePolicy, McpHarnessServicePolicy,
+    McpMacrosServicePolicy, McpMakerServicePolicy, McpMuxServicePolicy, McpPolicyConfig,
+    McpPrintServicePolicy, McpProfilePolicy, McpReadOnlyServicePolicy, McpServicesPolicy,
+    McpSpeakServicePolicy, MuxAppPreset, MuxApps, MuxConfig, OwoConfig, PolicyTier, PrintConfig,
+    PrintDaemonConfig, PrintMuxBridgeConfig, PrintPrinterProfile, PrintSafetyConfig,
+    PrintSlicerConfig, ProfileOverlay, SecurityConfig, SpeakConfig, ThemeConfig, UpdatesConfig,
+    validate_mux_app_id, validate_mux_app_preset,
 };
 pub use paths::{
-    ConfigFile, default_app_support_dir, default_config_dir, expand_config_path, resolve_owo_home,
+    ConfigFile, CoreConfigFile, default_app_support_dir, default_config_dir,
+    discover_config_files_in_dir, expand_config_path, is_valid_component_id, resolve_owo_home,
     resolve_owo_home_env, validate_no_traversal,
 };
-pub use schema::{parse_and_validate_toml, raw_schema_json, toml_doc_to_json};
+pub use schema::{
+    has_schema_for, parse_and_validate_toml, raw_schema_json, register_component_schema_json,
+    register_manifest_schemas, sync_manifest_schemas, toml_doc_to_json,
+    validate_component_manifest_value,
+};
 pub use secrets::{detect_secret_in_str, scan_json_for_secrets, scan_raw_text_for_secrets};
 pub use watcher::ConfigWatcher;

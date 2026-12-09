@@ -288,7 +288,7 @@ redact_arguments = true
 "#,
         audit_log.display()
     );
-    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     write_atomic_secure(&policy_path, policy_toml.as_bytes())?;
 
     let gw = McpGateway::new(McpOptions {
@@ -378,7 +378,7 @@ redact_arguments = true
 fn mcp_tampered_0644_policy_fails_closed_and_service_filter_intersects()
 -> Result<(), Box<dyn Error>> {
     let env = ShortEnv::new("tam")?;
-    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     let policy_toml = r#"
 schema_version = 1
 default_action = "off"
@@ -546,7 +546,7 @@ fn status_doctor_and_config_cli_commands_work_end_to_end() -> Result<(), Box<dyn
     assert!(doctor_txt.contains("ADR-0004"));
 
     // Add valid 0600 mcp-policy.toml -> doctor turns healthy.
-    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     write_atomic_secure(
         &policy_path,
         b"schema_version = 1\ndefault_action = \"off\"\n[services.config]\nmode = \"read-only\"\n",
@@ -561,7 +561,7 @@ fn status_doctor_and_config_cli_commands_work_end_to_end() -> Result<(), Box<dyn
 #[test]
 fn mcp_kqueue_emits_tools_list_changed_notification() -> Result<(), Box<dyn Error>> {
     let env = ShortEnv::new("kq")?;
-    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     write_atomic_secure(
         &policy_path,
         b"schema_version = 1\ndefault_action = \"off\"\n[audit]\nenabled = false\n",
@@ -641,7 +641,7 @@ fn mcp_kqueue_emits_tools_list_changed_notification() -> Result<(), Box<dyn Erro
 #[test]
 fn mcp_pillar5_control_tools_and_prompt_user_approval_cards() -> Result<(), Box<dyn Error>> {
     let env = ShortEnv::new("p5")?;
-    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
 
     // 1. control = prompt-user exposes safe tools + staging tools (never silently mutates!).
     let policy_toml = r#"
@@ -906,7 +906,7 @@ fn print_service_policy_discovery_and_mcp_routing() -> Result<(), Box<dyn Error>
     });
 
     // 3. Policy with control=prompt-user and print=read-only: only read-only print tools exposed.
-    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     let ro_policy = r#"
 schema_version = 1
 default_action = "off"
@@ -1047,7 +1047,7 @@ mode = "read-only"
 enabled = false
 "#;
     write_atomic_secure(
-        &ConfigFile::McpPolicy.path_in(&env.config_dir),
+        &ConfigFile::mcp_policy().path_in(&env.config_dir),
         policy.as_bytes(),
     )?;
 
@@ -1183,8 +1183,8 @@ enabled = false
 #[test]
 fn mcp_mux_apps_read_only_list_and_micro_approval_gated_mutations() -> Result<(), Box<dyn Error>> {
     let env = ShortEnv::new("mxa")?;
-    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
-    let mux_path = ConfigFile::Mux.path_in(&env.config_dir);
+    let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
+    let mux_path = ConfigFile::Component("mux".into()).path_in(&env.config_dir);
 
     // Pre-seed one valid preset in mux.toml.
     let initial_mux = r#"
@@ -1446,7 +1446,7 @@ enabled = false
 fn mcp_mux_apps_approval_card_shows_replaced_command_and_rejects_inline_interpreters()
 -> Result<(), Box<dyn Error>> {
     let env = ShortEnv::new("mxd")?;
-    let mux_path = ConfigFile::Mux.path_in(&env.config_dir);
+    let mux_path = ConfigFile::Component("mux".into()).path_in(&env.config_dir);
     write_atomic_secure(
         &mux_path,
         br#"schema_version = 1
@@ -1460,7 +1460,7 @@ dock = true
 "#,
     )?;
     write_atomic_secure(
-        &ConfigFile::McpPolicy.path_in(&env.config_dir),
+        &ConfigFile::mcp_policy().path_in(&env.config_dir),
         b"schema_version = 1\ndefault_action = \"off\"\n\n[services.control]\nmode = \"allow\"\n\n[audit]\nenabled = false\n",
     )?;
 
@@ -1792,7 +1792,7 @@ fn maker_service_policy_discovery_approvals_and_mcp_routing() -> Result<(), Box<
     });
 
     // 3. Policy with control=prompt-user and maker=read-only.
-    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     let ro_policy = r#"
 schema_version = 1
 default_action = "off"
@@ -2030,7 +2030,7 @@ fn macros_service_policy_discovery_approvals_and_mcp_routing() -> Result<(), Box
     });
 
     // 3. Policy with control=prompt-user and macros=read-only.
-    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     let ro_policy = r#"
 schema_version = 1
 default_action = "off"
@@ -2222,7 +2222,7 @@ fn canonical_persona_suite_profiles_filter_tools_and_fail_closed_on_unknown()
     });
 
     // Policy with NO [profiles.*] tables; speak omitted (defaults to off).
-    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     let policy_toml = r#"
 schema_version = 1
 default_action = "off"
@@ -2484,7 +2484,7 @@ fn hardware_pillar5_factory_wipe_and_espflash_always_stage_high_risk_approval_an
     });
 
     // 1. Policy with hardware.mode = "allow" + allow_factory_wipe = false + allow_firmware_flash = false
-    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     write_atomic_secure(
         &policy_path,
         br#"
@@ -2618,7 +2618,7 @@ allow_firmware_flash = false
 #[test]
 fn mcp_control_read_spec_lists_reads_and_rejects_traversal() -> Result<(), Box<dyn Error>> {
     let env = ShortEnv::new("readspec")?;
-    let policy_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     let policy_toml = r#"schema_version = 1
 default_action = "off"
 
@@ -2735,7 +2735,7 @@ enabled = false
 fn mcp_read_spec_includes_owo_ctl_v1_protocol_docs() -> Result<(), Box<dyn Error>> {
     let env = ShortEnv::new("ctlspec")?;
     write_atomic_secure(
-        &ConfigFile::McpPolicy.path_in(&env.config_dir),
+        &ConfigFile::mcp_policy().path_in(&env.config_dir),
         b"schema_version = 1\ndefault_action = \"off\"\n\n[services.control]\nmode = \"read-only\"\n",
     )?;
     let gw = McpGateway::new(McpOptions {
@@ -2846,7 +2846,7 @@ fn mcp_routes_through_owod_emits_list_changed_and_never_falls_back_on_security_d
 
     let env = ShortEnv::new("mcpowod")?;
     write_atomic_secure(
-        &ConfigFile::McpPolicy.path_in(&env.config_dir),
+        &ConfigFile::mcp_policy().path_in(&env.config_dir),
         br#"
 schema_version = 1
 default_action = "off"

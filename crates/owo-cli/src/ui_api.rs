@@ -594,10 +594,11 @@ impl UiAppState {
             return self.handle_helper_actions_set(req.key.trim(), &req.value);
         }
 
+        crate::discovery::ensure_manifest_schemas_registered(&self.config_dir);
         let Some(file) = ConfigFile::from_name(file_name) else {
             return ApiReply::err(400, format!("unknown config file '{}'", req.file));
         };
-        if file == ConfigFile::McpPolicy {
+        if file.is_mcp_policy() {
             return ApiReply::err(
                 403,
                 "mcp-policy.toml requires a Concept C Micro-Approval Card via /api/approve/stage",
@@ -612,7 +613,7 @@ impl UiAppState {
         };
 
         let key = req.key.trim();
-        let is_theme_preset = file == ConfigFile::Owo && key == "theme.preset";
+        let is_theme_preset = file.is_owo() && key == "theme.preset";
         let value = if is_theme_preset {
             match normalize_theme_preset(raw_val) {
                 Some(norm) => norm.to_string(),
@@ -634,7 +635,7 @@ impl UiAppState {
             };
         }
 
-        match set_config_key(&self.config_dir, file, key, &value) {
+        match set_config_key(&self.config_dir, &file, key, &value) {
             Ok(_) => ApiReply::ok(json!({
                 "ok": true,
                 "file": file.filename(),
@@ -684,11 +685,7 @@ impl UiAppState {
         let lkg = LkgConfigStore::new(&self.config_dir, None);
         match lkg.current() {
             Ok(eff) => {
-                let apps = eff
-                    .mux
-                    .as_ref()
-                    .map(|m| m.apps().clone())
-                    .unwrap_or_default();
+                let apps = eff.mux().map(|m| m.apps().clone()).unwrap_or_default();
                 ApiReply::ok(json!({ "apps": apps }))
             }
             Err(err) => ApiReply::err(500, err.to_string()),
@@ -1064,7 +1061,7 @@ impl UiAppState {
                 Ok(res) => {
                     // Ensure `self.config_dir/owo.toml` is persisted even if `owod` ran against
                     // a different config dir in tests, and push only to unmigrated legacy apps.
-                    set_config_key(&self.config_dir, ConfigFile::Owo, "theme.preset", preset)
+                    set_config_key(&self.config_dir, &ConfigFile::owo(), "theme.preset", preset)
                         .map_err(|err| ApiReply::err(400, err.to_string()))?;
                     if !res.notified_services.iter().any(|s| s == "mux") {
                         self.propagate_theme_to_mux(preset);
@@ -1086,7 +1083,7 @@ impl UiAppState {
             }
         }
 
-        set_config_key(&self.config_dir, ConfigFile::Owo, "theme.preset", preset)
+        set_config_key(&self.config_dir, &ConfigFile::owo(), "theme.preset", preset)
             .map_err(|err| ApiReply::err(400, err.to_string()))?;
         self.propagate_theme_to_mux(preset);
         self.propagate_theme_to_speak(preset);
@@ -1443,7 +1440,7 @@ impl UiAppState {
 /// 2. Canonical `<runtime_dir>/mux/control.sock` (`~/Library/Application Support/owo/mux/control.sock`).
 /// 3. 1-release compat `<runtime_dir>/../owo-mux/control.sock` (only if canonical is absent and compat exists).
 fn mux_control_socket(config_dir: &Path, runtime_dir: &Path) -> Result<PathBuf, String> {
-    let mux_toml = ConfigFile::Mux.path_in(config_dir);
+    let mux_toml = ConfigFile::Component("mux".into()).path_in(config_dir);
     let configured = match read_secure_string(&mux_toml) {
         Ok((text, _)) => text
             .parse::<toml_edit::DocumentMut>()
