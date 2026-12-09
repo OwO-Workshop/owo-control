@@ -57,7 +57,7 @@ All OwO Line releases use **two orthogonal cryptographic layers** with zero long
   2. Notarize with `xcrun notarytool submit --wait` and staple both the `.app` and the outer `.dmg` (`xcrun stapler staple` — dual-stapled).
   3. Run the **CI zero-network entitlements lint**: verify `codesign -d --entitlements :-` on every Zone B1 binary contains neither `com.apple.security.network.client` nor `com.apple.security.network.server`.
 - **CLI / Daemon Mach-O binaries (`owo-control`, `owo-print`, `owo-maker`, `owo-harness` companions):**
-  - Sign with **Developer ID Application** + `--options runtime --timestamp` whenever signing credentials are configured (mandatory for `v1.0.0` and `owo-fetch` Zone B3 Team ID enforcement).
+  - Unconditionally required on **all published macOS `v*` and `<component>-v*` releases** across all OwO repos (covering CLI/daemon Mach-O binaries as well as `.app`/`.dmg` bundles): sign with **Developer ID Application** (`--options runtime --timestamp`), submit for Apple notarization (`xcrun notarytool submit --wait`), and pass the **CI zero-network entitlements lint** (zero `com.apple.security.network.client` / `com.apple.security.network.server` on Zone B1 binaries). **Ad-hoc signing (`codesign -s -`) is strictly for local dev builds only** and MUST NEVER ship in a published `v*` or `<component>-v*` release.
 
 ---
 
@@ -67,10 +67,10 @@ Every release workflow MUST run a fail-closed **`verify-release`** job (or post-
 
 1. **Checksum verification:** `shasum -a 256 -c SHA256SUMS.txt` against the downloaded release assets.
 2. **Provenance verification:** `gh attestation verify` against `OwO-Workshop/<repo>` for every artifact and `SHA256SUMS.txt`, plus presence check for offline `.sigstore.json` bundles.
-3. **macOS signature & entitlements verification (for `.app`/`.dmg`):**
-   - `codesign --verify --deep --strict --verbose=2`
-   - `spctl --assess --type execute --verbose` (on `.app`) and `xcrun stapler validate` (on both `.app` and `.dmg`)
-   - Zero-network entitlements lint (Zone B1 binaries must have zero `network.client` / `network.server` entitlements).
+3. **macOS signature, notarization & entitlements verification (mandatory for all macOS `.app`/`.dmg` bundles and CLI/daemon Mach-O release binaries):**
+   - `codesign --verify --deep --strict --verbose=2` (on `.app`/`.dmg` and every extracted CLI/daemon Mach-O binary)
+   - `spctl --assess --type execute --verbose` (on `.app`), `xcrun stapler validate` (on both `.app` and `.dmg`), and notarization verification for CLI/daemon Mach-O release binaries/archives
+   - Zero-network entitlements lint (every Zone B1 `.app` and CLI/daemon Mach-O binary must have zero `com.apple.security.network.client` / `com.apple.security.network.server` entitlements).
 4. **Tap bump dispatch:** Only after all checks pass does CI dispatch a verified Formula/Cask bump PR to `OwO-Workshop/homebrew-owo` (passing version + verified SHA-256).
 
 ---
@@ -83,7 +83,7 @@ To avoid duplicating release logic across repositories, common gates live in `Ow
 |---|---|---|
 | `check-owo-spec.yml` | PR / `main` | Enforces zero drift against `OwO-Workshop/owo-spec` `.owo-spec/` payload. |
 | `verify-version-sync.yml` | PR / `v*` tag | Verifies internal manifest version agreement (on PR) and exact match with pushed `vX.Y.Z` tag (on release). |
-| `attest-and-verify-release.yml` | `v*` tag | Generates sorted `SHA256SUMS.txt`, runs SHA-pinned `actions/attest-build-provenance`, attaches offline `.sigstore.json` bundles, and runs the fail-closed self-verification gate (`shasum -c`, `gh attestation verify`, optional macOS `codesign`/`stapler`/entitlements lint). |
+| `attest-and-verify-release.yml` | `v*` tag | Generates sorted `SHA256SUMS.txt`, runs SHA-pinned `actions/attest-build-provenance`, attaches offline `.sigstore.json` bundles, and runs the fail-closed self-verification gate (`shasum -c`, `gh attestation verify`, and mandatory macOS `codesign`/notarization/`stapler`/entitlements lint for macOS release artifacts). |
 
 - **Action SHA pinning:** All third-party GitHub Actions in release and reusable workflows MUST be pinned to full 40-character commit SHAs (with a trailing `# vX.Y.Z` version comment).
 - **Minimal permissions:** Default workflow permissions remain `contents: read`; write/OIDC scopes (`contents: write`, `id-token: write`, `attestations: write`) are granted **only** at the job level in tag-triggered release jobs.
