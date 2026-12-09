@@ -262,14 +262,7 @@ pub fn generate_csprng_hex(byte_len: usize) -> String {
     out
 }
 
-/// Validates an approval ID (`apr_<16..32 hex>`).
-#[must_use]
-pub fn is_valid_approval_id(id: &str) -> bool {
-    let Some(hex) = id.strip_prefix("apr_") else {
-        return false;
-    };
-    (16..=32).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit())
-}
+pub use owo_ctl::is_valid_approval_id;
 
 /// Dedicated `flock(LOCK_EX)` on `.approvals.lock` (separate from `.owo-config.lock` to avoid nested lock deadlock).
 struct ApprovalsLock {

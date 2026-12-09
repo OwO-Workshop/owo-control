@@ -25,8 +25,25 @@ use crate::vial::{
     vial_get_protocol_version, vial_reset_eeprom, vial_set_keycode, vial_set_macro_buffer,
 };
 
-/// Service identifier registered in `~/.config/owo/services/hardware.json`.
+/// Service identifier registered with `owod` (`AbilityManifest` + `StateTable`).
 pub const HARDWARE_SERVICE_NAME: &str = "hardware";
+
+/// Snapshot of live USB CDC Terminal and Vial HID Pad hardware presence.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HardwarePresence {
+    pub terminal_connected: bool,
+    pub terminal_port: Option<String>,
+    pub vial_connected: bool,
+    pub vial_device: Option<crate::vial::VialDeviceInfo>,
+}
+
+impl HardwarePresence {
+    /// Returns `true` if either OwO Terminal USB CDC or OwO Pad Vial HID is connected.
+    #[must_use]
+    pub const fn any_connected(&self) -> bool {
+        self.terminal_connected || self.vial_connected
+    }
+}
 
 /// Returns `true` for canonical Pillar 5 approval-gated hardware actions that require a verified
 /// Concept C Micro-Approval Card (`owo ui approve`) before execution.
@@ -151,16 +168,80 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
         self.commands_served.load(Ordering::Acquire)
     }
 
-    fn dispatch_safe_tool(&self, params: ToolCallParams) -> Result<ToolCallResult, BrokerError> {
-        self.touch_activity();
-        if is_forbidden_hardware_action(&params.name) {
-            return Err(BrokerError::ForbiddenAction(params.name));
-        }
+    /// Captures a live presence snapshot for OwO Terminal USB CDC and OwO Pad Vial HID.
+    pub fn presence_snapshot(&self) -> Result<HardwarePresence, BrokerError> {
+        let (terminal_connected, terminal_port) = {
+            let guard = self
+                .transport
+                .lock()
+                .map_err(|_| BrokerError::LockPoisoned)?;
+            (guard.is_connected(), guard.port_path().map(String::from))
+        };
+        let (vial_connected, vial_device) = {
+            let guard = self.vial.lock().map_err(|_| BrokerError::LockPoisoned)?;
+            (guard.is_connected(), guard.device_info())
+        };
+        Ok(HardwarePresence {
+            terminal_connected,
+            terminal_port,
+            vial_connected,
+            vial_device,
+        })
+    }
 
-        let action = params
-            .name
-            .strip_prefix("owo_hardware_")
-            .unwrap_or(&params.name);
+    /// Dispatches an `owo-ctl/v1` `command.invoke` call (`hardware.<action>`) through the same
+    /// validation, forbidden-action, and Pillar 5 approval gates as direct Service RPC v1.
+    pub fn invoke_ctl_command(
+        &self,
+        command: &str,
+        arguments: Value,
+    ) -> Result<Value, BrokerError> {
+        let action = command
+            .strip_prefix("hardware.")
+            .or_else(|| command.strip_prefix("owo_hardware_"))
+            .unwrap_or(command);
+        self.dispatch_action_value(action, command, &arguments)
+    }
+
+    /// Mirrors a 6-state `owod` `SummaryState` onto the OwO Terminal AMOLED Buddy avatar.
+    ///
+    /// Returns `Ok(true)` if the frame was delivered, `Ok(false)` when no Terminal is plugged in.
+    pub fn mirror_buddy_state(
+        &self,
+        state: owo_ctl::SummaryState,
+        subtitle: Option<&str>,
+    ) -> Result<bool, BrokerError> {
+        let mut args = serde_json::Map::new();
+        args.insert(
+            "state".into(),
+            Value::String(crate::owod_bridge::summary_state_as_avatar(state).into()),
+        );
+        if let Some(sub) = subtitle
+            && !sub.is_empty()
+        {
+            let truncated: String = sub.chars().take(64).collect();
+            args.insert("subtitle".into(), Value::String(truncated));
+        }
+        match self.dispatch_terminal_cdc("set_avatar_state", &Value::Object(args)) {
+            Ok(_) => {
+                self.commands_served.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            }
+            Err(BrokerError::Disconnected(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn dispatch_action_value(
+        &self,
+        action: &str,
+        raw_name: &str,
+        arguments: &Value,
+    ) -> Result<Value, BrokerError> {
+        self.touch_activity();
+        if is_forbidden_hardware_action(raw_name) || is_forbidden_hardware_action(action) {
+            return Err(BrokerError::ForbiddenAction(raw_name.to_string()));
+        }
 
         let response = match action {
             // OwO Terminal USB CDC tools
@@ -169,22 +250,22 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
             | "set_ambient_rgb"
             | "show_status_card"
             | "clear_card"
-            | "get_terminal_status" => self.dispatch_terminal_cdc(action, &params.arguments)?,
+            | "get_terminal_status" => self.dispatch_terminal_cdc(action, arguments)?,
 
             // OwO Terminal privileged destructive/flashing tools (high-risk approval-gated)
             "system_factory_wipe" | "espflash" => {
-                self.dispatch_privileged_terminal_cdc(action, &params.arguments)?
+                self.dispatch_privileged_terminal_cdc(action, arguments)?
             }
 
             // OwO Pad Vial HID read-only tools (allowed directly)
             "vial_get_protocol_version"
             | "vial_get_layer_count"
             | "vial_get_keymap"
-            | "vial_get_macro_buffer" => self.dispatch_vial_read(action, &params.arguments)?,
+            | "vial_get_macro_buffer" => self.dispatch_vial_read(action, arguments)?,
 
-            // OwO Pad Vial HID write tools (approval-gated via #14 ServiceCall approval cards)
+            // OwO Pad Vial HID write tools (approval-gated via ServiceCall approval cards)
             "vial_set_keymap" | "vial_set_macro_buffer" | "vial_reset_eeprom" => {
-                self.dispatch_vial_write(action, &params.arguments)?
+                self.dispatch_vial_write(action, arguments)?
             }
 
             other => return Err(BrokerError::UnknownTool(other.to_string())),
@@ -192,7 +273,15 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
 
         self.commands_served.fetch_add(1, Ordering::Relaxed);
         self.touch_activity();
+        Ok(response)
+    }
 
+    fn dispatch_safe_tool(&self, params: ToolCallParams) -> Result<ToolCallResult, BrokerError> {
+        let action = params
+            .name
+            .strip_prefix("owo_hardware_")
+            .unwrap_or(&params.name);
+        let response = self.dispatch_action_value(action, &params.name, &params.arguments)?;
         let text = serde_json::to_string_pretty(&response).map_err(|_| BrokerError::Framing)?;
         Ok(ToolCallResult {
             content: vec![ToolContent::text(text)],

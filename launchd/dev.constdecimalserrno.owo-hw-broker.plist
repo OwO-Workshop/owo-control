@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Installed off $PATH in libexec/ (e.g. /opt/homebrew/opt/owo/libexec/owo-hw-broker or ~/.local/libexec/owo-hw-broker).
-     __OWO_HW_BROKER_BIN__ and __OWO_LOG_DIR__ are substituted by `owo-hw-broker install-agent`. -->
+     __OWO_HW_BROKER_BIN__, __OWO_RUNTIME_DIR__, and __OWO_LOG_DIR__ are substituted by `owo-hw-broker install-agent`. -->
 <plist version="1.0">
 <dict>
     <key>Label</key>
@@ -9,15 +9,30 @@
     <key>ProgramArguments</key>
     <array>
         <string>__OWO_HW_BROKER_BIN__</string>
+        <string>--launchd</string>
         <string>--idle-timeout-secs</string>
-        <string>0</string>
+        <string>300</string>
     </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
+    <key>Sockets</key>
+    <dict>
+        <key>OwoHwBrokerSocket</key>
+        <dict>
+            <key>SockFamily</key>
+            <string>Unix</string>
+            <key>SockType</key>
+            <string>Stream</string>
+            <key>SockPathName</key>
+            <string>__OWO_RUNTIME_DIR__/hardware/broker.sock</string>
+            <key>SockPathMode</key>
+            <integer>384</integer>
+        </dict>
+    </dict>
     <key>ProcessType</key>
     <string>Background</string>
+    <key>ExitTimeOut</key>
+    <integer>5</integer>
+    <key>ThrottleInterval</key>
+    <integer>1</integer>
     <key>StandardOutPath</key>
     <string>__OWO_LOG_DIR__/hw-broker.out.log</string>
     <key>StandardErrorPath</key>

@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use owo_config::{current_euid, default_config_dir};
+use owo_config::current_euid;
+use owo_ctl::resolve_socket_path;
 use owo_hw_broker::{
     BrokerServerConfig, HardwareBroker, LAUNCH_AGENT_LABEL, LaunchAgentPaths, MacOsSerialTransport,
     MacOsVialHidTransport, OWO_PAD_DEFAULT_PID, OWO_PAD_DEFAULT_VID, SystemLaunchctlRunner,
@@ -42,7 +43,7 @@ fn main() -> ExitCode {
 fn usage() -> &'static str {
     "owo-hw-broker — Zero-network Apple Silicon USB CDC + Vial HID hardware broker\n\n\
 Usage:\n\
-  owo-hw-broker [--socket <path>] [--config-dir <dir>] [--approvals-dir <dir>] [--serial-port <path>] [--vial-vid <hex>] [--vial-pid <hex>] [--idle-timeout-secs <n>] [--response-timeout-ms <ms>]\n\
+  owo-hw-broker [--launchd] [--socket <path>] [--owod-socket <path>] [--approvals-dir <dir>] [--serial-port <path>] [--vial-vid <hex>] [--vial-pid <hex>] [--idle-timeout-secs <n>] [--response-timeout-ms <ms>]\n\
   owo-hw-broker --list-ports\n\
   owo-hw-broker install-agent [--binary <path>] [--dry-run]\n\
   owo-hw-broker uninstall-agent [--dry-run]\n\
@@ -158,8 +159,9 @@ fn run() -> Result<(), String> {
         }
     }
 
+    let mut launchd_mode = false;
     let mut socket_path: Option<PathBuf> = None;
-    let mut config_dir: Option<PathBuf> = None;
+    let mut owod_socket_path: Option<PathBuf> = None;
     let mut approvals_dir: Option<PathBuf> = None;
     let mut serial_port: Option<String> = None;
     let mut vial_vid: u16 = OWO_PAD_DEFAULT_VID;
@@ -179,6 +181,7 @@ fn run() -> Result<(), String> {
                 println!("owo-hw-broker {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
+            "--launchd" => launchd_mode = true,
             "--list-ports" => list_ports = true,
             "--socket" => {
                 i += 1;
@@ -186,12 +189,18 @@ fn run() -> Result<(), String> {
                     args.get(i).ok_or("--socket requires a path")?,
                 ));
             }
-            "--config-dir" => {
+            "--owod-socket" => {
                 i += 1;
-                config_dir = Some(PathBuf::from(
-                    args.get(i)
-                        .ok_or("--config-dir requires a directory path")?,
+                owod_socket_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--owod-socket requires a path")?,
                 ));
+            }
+            "--config-dir" => {
+                // Retired legacy flag (services/hardware.json removed); accept and ignore cleanly.
+                i += 1;
+                let _ = args
+                    .get(i)
+                    .ok_or("--config-dir requires a directory path")?;
             }
             "--approvals-dir" => {
                 i += 1;
@@ -279,9 +288,9 @@ fn run() -> Result<(), String> {
         Some(p) => p,
         None => default_broker_socket_path().map_err(|e| e.to_string())?,
     };
-    let cfg_dir = match config_dir {
-        Some(d) => d,
-        None => default_config_dir().map_err(|e| e.to_string())?,
+    let resolved_owod_sock = match owod_socket_path {
+        Some(p) => Some(p),
+        None => resolve_socket_path().ok(),
     };
     let resolved_approvals_dir = match approvals_dir {
         Some(d) => Some(d),
@@ -315,7 +324,9 @@ fn run() -> Result<(), String> {
         timeout,
         resolved_approvals_dir,
     ));
-    let server_cfg = BrokerServerConfig::new(sock, cfg_dir, idle);
+    let server_cfg = BrokerServerConfig::new(sock, idle)
+        .with_launchd(launchd_mode)
+        .with_owod_socket(resolved_owod_sock);
 
     let reason = serve_broker_until(&server_cfg, broker, Arc::clone(&shutdown))
         .map_err(|e| e.to_string())?;

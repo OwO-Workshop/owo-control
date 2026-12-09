@@ -203,7 +203,7 @@ fn broker_multiplexes_concurrent_clients_cleanly_over_0600_unix_socket()
     let sock_path = sock_dir.join("control.sock");
     let shutdown = Arc::new(AtomicBool::new(false));
     let broker = Arc::new(HardwareBroker::new(MockHardwareTransport::default()));
-    let server_cfg = BrokerServerConfig::new(sock_path.clone(), cfg_dir.clone(), None);
+    let server_cfg = BrokerServerConfig::new(sock_path.clone(), None);
 
     let broker_bg = Arc::clone(&broker);
     let shutdown_bg = Arc::clone(&shutdown);
@@ -212,19 +212,13 @@ fn broker_multiplexes_concurrent_clients_cleanly_over_0600_unix_socket()
 
     wait_for_socket(&sock_path)?;
 
-    // Verify 0600 socket and registered 0600 ~/.config/owo/services/hardware.json descriptor!
+    // Verify 0600 socket and confirm legacy ~/.config/owo/services/hardware.json is NOT written.
     let sock_mode = fs::symlink_metadata(&sock_path)?.permissions().mode() & 0o777;
     assert_eq!(sock_mode, 0o600);
     let desc_path = cfg_dir.join("services").join("hardware.json");
-    wait_for_socket(&desc_path)?;
-    assert!(desc_path.is_file());
-    let desc_mode = fs::symlink_metadata(&desc_path)?.permissions().mode() & 0o777;
-    assert_eq!(desc_mode, 0o600);
-    let desc_json: Value = serde_json::from_str(&fs::read_to_string(&desc_path)?)?;
-    assert_eq!(desc_json["service"], "hardware");
-    assert_eq!(
-        desc_json["socket_path"],
-        sock_path.to_string_lossy().as_ref()
+    assert!(
+        !desc_path.exists(),
+        "legacy services/hardware.json registration must be retired"
     );
 
     // Exercise Service RPC v1 metadata & permanent refusal of factory_wipe over IPC.
@@ -339,7 +333,7 @@ fn factory_wipe_and_espflash_require_high_risk_approval_and_confirm()
         Duration::from_millis(500),
         Some(approvals_dir.clone()),
     ));
-    let server_cfg = BrokerServerConfig::new(sock_path.clone(), cfg_dir, None);
+    let server_cfg = BrokerServerConfig::new(sock_path.clone(), None);
     let server_thread = thread::spawn({
         let broker = Arc::clone(&broker);
         let shutdown = Arc::clone(&shutdown);
@@ -519,8 +513,7 @@ fn broker_auto_exits_cleanly_on_idle_timeout() -> Result<(), Box<dyn std::error:
     let sock_path = sock_dir.join("control.sock");
     let shutdown = Arc::new(AtomicBool::new(false));
     let broker = Arc::new(HardwareBroker::new(MockHardwareTransport::default()));
-    let server_cfg =
-        BrokerServerConfig::new(sock_path.clone(), cfg_dir, Some(Duration::from_millis(120)));
+    let server_cfg = BrokerServerConfig::new(sock_path.clone(), Some(Duration::from_millis(120)));
 
     let server_thread = thread::spawn(move || serve_broker_until(&server_cfg, broker, shutdown));
     wait_for_socket(&sock_path)?;

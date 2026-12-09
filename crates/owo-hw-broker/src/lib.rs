@@ -6,6 +6,7 @@ pub mod approval;
 pub mod broker;
 pub mod error;
 pub mod launchd;
+pub mod owod_bridge;
 pub mod protocol;
 pub mod registry;
 pub mod serial;
@@ -13,17 +14,22 @@ pub mod server;
 pub mod vial;
 
 pub use approval::{
-    default_approvals_dir, verify_and_consume_hardware_approval,
+    MAX_APPROVAL_FILES_SCAN, default_approvals_dir, verify_and_consume_hardware_approval,
     verify_and_consume_vial_write_approval,
 };
 pub use broker::{
-    HARDWARE_SERVICE_NAME, HardwareBroker, is_approval_gated_hardware_action,
+    HARDWARE_SERVICE_NAME, HardwareBroker, HardwarePresence, is_approval_gated_hardware_action,
     is_forbidden_hardware_action, safe_hardware_tools,
 };
 pub use error::BrokerError;
 pub use launchd::{
-    LAUNCH_AGENT_LABEL, LaunchAgentPaths, LaunchctlRunner, SystemLaunchctlRunner,
-    install_launch_agent, render_launch_agent_plist, uninstall_launch_agent,
+    LAUNCH_AGENT_LABEL, LAUNCHD_BROKER_SOCKET_NAME, LaunchAgentPaths, LaunchctlRunner,
+    SystemLaunchctlRunner, adopt_launchd_socket, install_launch_agent, render_launch_agent_plist,
+    uninstall_launch_agent,
+};
+pub use owod_bridge::{
+    BuddyMirrorState, OwodBridgeConfig, build_presence_publish_params, hardware_ability_manifest,
+    run_owod_bridge_until, summary_state_as_avatar,
 };
 pub use protocol::{
     DecodedWireFrame, OWO_PROTOCOL_MAX_COBS_BYTES, OWO_PROTOCOL_MAX_RAW_FRAME_BYTES,
@@ -32,11 +38,13 @@ pub use protocol::{
     decode_canonical_cobs, encode_canonical_cobs, pack_wire_frame, select_terminal_serial_ports,
     take_next_sequence, unpack_wire_frame, validate_hello_response_frame,
 };
-pub use registry::{default_broker_socket_path, register_hardware_service};
+pub use registry::default_broker_socket_path;
 pub use serial::{
     HardwareTransport, MacOsSerialTransport, MockHardwareTransport, enumerate_serial_ports,
 };
-pub use server::{BrokerExitReason, BrokerServerConfig, serve_broker_until};
+pub use server::{
+    BrokerExitReason, BrokerServerConfig, serve_broker_until, serve_broker_with_listener,
+};
 pub use vial::{
     MacOsVialHidTransport, MockVialHidTransport, OWO_PAD_DEFAULT_PID, OWO_PAD_DEFAULT_VID,
     VIAL_DEFAULT_TIMEOUT_MS, VIAL_HID_REPORT_LEN, VIAL_MAX_BUFFER_BYTES, VIAL_USAGE,

@@ -154,6 +154,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "owo-config",
+ "owo-ctl",
  "owo-ipc",
  "serde",
  "serde_json",
