@@ -9,8 +9,6 @@ permissions:
   contents: read
 
 jobs:
-  # NOTE: Switch to OwO-Workshop/.github/.github/workflows/verify-version-sync.yml@main
-  # once OwO-Workshop/.github#2 lands.
   verify-version-sync:
     name: Verify Version Sync
     runs-on: ubuntu-latest
@@ -30,7 +28,7 @@ jobs:
               sys.exit(f"Invalid or missing [workspace.package].version: {pkg_ver!r}")
 
           deps = cargo.get("workspace", {}).get("dependencies", {})
-          for crate_name in ("owo-config", "owo-ipc"):
+          for crate_name in ("owo-config", "owo-ipc", "owo-cli"):
               dep = deps.get(crate_name, {})
               dep_ver = dep.get("version") if isinstance(dep, dict) else dep
               if dep_ver != pkg_ver:
@@ -56,8 +54,9 @@ jobs:
           cargo build --release --locked --bins
           for name in owo owo-fetch owo-hw-broker owod; do
             BIN="target/release/${name}"
-            file "$BIN"
-            file "$BIN" | grep -q "arm64"
+            FILE_OUT="$(file "$BIN")"
+            printf '%s\n' "$FILE_OUT"
+            grep -q "arm64" <<< "$FILE_OUT"
             SIZE_BYTES="$(stat -f '%z' "$BIN")"
             echo "${name} release binary size: ${SIZE_BYTES} bytes"
             if [ "$SIZE_BYTES" -gt 2097152 ]; then
