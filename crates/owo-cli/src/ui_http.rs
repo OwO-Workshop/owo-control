@@ -18,9 +18,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_config::bootstrap_ui_config_dir;
+use owo_ctl::{CommandInvokeParams, CommandInvokeResult};
 use owo_ipc::{IpcError, UnixIpcListener, verify_socket_file};
-use serde_json::json;
+use serde_json::{Map, Value, json};
 
+use crate::discovery::SOCKET_PROBE_TIMEOUT;
+use crate::mcp::{connect_owod_client, is_clean_owod_fallback, owod_call_typed};
 use crate::ui_api::{ApiReply, UiAppState, mux_call_is_orchestrate};
 use crate::ui_approvals::generate_csprng_hex;
 use crate::ui_assets::{embedded_asset, render_hardware_fallback_html, render_index_html};
@@ -342,6 +345,12 @@ pub fn try_open_in_mux(surface: UiSurface, runtime_dir: &Path) -> bool {
 
 /// Checks if `OwO Mux` is live and attempts to open `surface` (with optional validated subpath)
 /// inside its terminal-space `WKWebView`.
+///
+/// Resolution order (closes GAP-2 & GAP-3):
+/// 1. `owod.sock` `command.invoke("mux.open_ui_surface")` (zero subprocess spawn).
+/// 2. Standalone fallback (only on `ENOENT`/`ECONNREFUSED`/`UNAVAILABLE`, never on security
+///    denials): canonical `<runtime_dir>/mux/control.sock` first, then 1-release compat
+///    `<runtime_dir>/../owo-mux/control.sock`, spawning `owo-mux ctl ui open`.
 #[must_use]
 pub fn try_open_in_mux_path(surface: UiSurface, path: Option<&str>, runtime_dir: &Path) -> bool {
     if let Some(p) = path
@@ -350,11 +359,43 @@ pub fn try_open_in_mux_path(surface: UiSurface, path: Option<&str>, runtime_dir:
         return false;
     }
 
+    // 1. Primary path: route through `owod.sock` without spawning `owo-mux`.
+    let mut args = Map::new();
+    args.insert(
+        "surface".to_owned(),
+        Value::String(surface.as_str().to_owned()),
+    );
+    if let Some(p) = path {
+        args.insert("path".to_owned(), Value::String(p.to_owned()));
+    }
+    let owod_res = connect_owod_client(runtime_dir, "owo-ui", "origin:ui", SOCKET_PROBE_TIMEOUT)
+        .and_then(|mut client| {
+            let params = CommandInvokeParams {
+                command: "mux.open_ui_surface".to_owned(),
+                arguments: args,
+                timeout_ms: Some(2_000),
+                approval_token: None,
+            };
+            owod_call_typed::<_, CommandInvokeResult>(&mut client, "command.invoke", &params)
+        });
+    match owod_res {
+        Ok(_) => return true,
+        Err(err) if is_clean_owod_fallback(&err) => {
+            // Fall through to standalone fallback when `owod` is absent or `mux` is offline.
+        }
+        Err(_) => {
+            // Fail closed: never downgrade to legacy subprocess on security/policy denials.
+            return false;
+        }
+    }
+
+    // 2. Guarded standalone fallback: canonical `owo/mux/control.sock` before 1-release compat
+    // `owo-mux/control.sock` (GAP-2).
     let candidates = [
+        Some(runtime_dir.join("mux").join("control.sock")),
         runtime_dir
             .parent()
             .map(|p| p.join("owo-mux").join("control.sock")),
-        Some(runtime_dir.join("mux").join("control.sock")),
     ];
     let mux_live = candidates
         .iter()

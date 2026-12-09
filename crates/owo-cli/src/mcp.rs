@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, ErrorKind, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_config::{
@@ -14,9 +17,16 @@ use owo_config::{
     resolve_owo_home_env, set_config_key, try_write_helper_actions_if_ungated,
     validate_no_traversal, write_helper_hotkeys,
 };
+use owo_ctl::{
+    AbilitiesGetParams, AbilitiesGetResult, ClientIdentity, CommandInvokeParams,
+    CommandInvokeResult, CtlClient, CtlError, Envelope, ErrorCode, EventSubscribeParams,
+    HelloParams, MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, RiskTier,
+    darwin_user_temp_dir, resolve_socket_path_with,
+};
 use owo_ipc::{RpcClient, ToolCallResult, ToolContent, read_frame_bytes, write_frame};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::discovery::{SOCKET_PROBE_TIMEOUT, collect_service_sockets, default_app_search_dirs};
 use crate::install::{InstallPaths, RealSystemOps};
@@ -110,7 +120,102 @@ const EMBEDDED_SPEC_DOCS: &[(&str, &str)] = &[
         "schemas/v1/speak.schema.json",
         include_str!("../../../.owo-spec/schemas/v1/speak.schema.json"),
     ),
+    (
+        "protocols/owo-ctl/v1/SPEC.md",
+        include_str!("../../../.owo-spec/protocols/owo-ctl/v1/SPEC.md"),
+    ),
+    (
+        "protocols/owo-ctl/v1/OWOD.md",
+        include_str!("../../../.owo-spec/protocols/owo-ctl/v1/OWOD.md"),
+    ),
+    (
+        "protocols/owo-ctl/v1/MIGRATION.md",
+        include_str!("../../../.owo-spec/protocols/owo-ctl/v1/MIGRATION.md"),
+    ),
+    (
+        "protocols/owo-ctl/v1/VERIFICATION.md",
+        include_str!("../../../.owo-spec/protocols/owo-ctl/v1/VERIFICATION.md"),
+    ),
 ];
+
+/// Resolves the `owod.sock` path for `runtime_dir` per `SPEC.md` §2.1 (`SUN_LEN <= 103`).
+pub(crate) fn resolve_owod_socket_path(runtime_dir: &Path) -> Result<PathBuf, CtlError> {
+    let env_sock = std::env::var_os("OWO_CTL_SOCK").map(PathBuf::from);
+    let darwin_tmp = darwin_user_temp_dir();
+    resolve_socket_path_with(
+        env_sock.as_deref(),
+        Some(runtime_dir),
+        None,
+        darwin_tmp.as_deref(),
+    )
+}
+
+/// Returns `true` ONLY for clean dual-stack fallback triggers (`ENOENT`, `ECONNREFUSED`,
+/// `ErrorCode::Unavailable`). Security denials (`POLICY_DENIED`, `APPROVAL_REQUIRED`,
+/// `SECRET_REJECTED`, `UNAUTHORIZED`, `PTY_ANCESTRY_DENIED`, peer/permission failures)
+/// ALWAYS return `false` so callers fail closed without downgrading to legacy sockets.
+#[must_use]
+pub(crate) fn is_clean_owod_fallback(err: &CtlError) -> bool {
+    match err {
+        CtlError::Io { source, .. } => {
+            matches!(
+                source.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            )
+        }
+        CtlError::Remote(remote) => remote.code == ErrorCode::Unavailable,
+        _ => false,
+    }
+}
+
+/// Connects to `owod.sock` and completes the mandatory `hello` handshake with `origin_cap`.
+pub(crate) fn connect_owod_client(
+    runtime_dir: &Path,
+    client_name: &str,
+    origin_cap: &str,
+    timeout: Duration,
+) -> Result<CtlClient<UnixStream>, CtlError> {
+    let sock_path = resolve_owod_socket_path(runtime_dir)?;
+    let mut client = CtlClient::connect(&sock_path, timeout)?;
+    let hello = HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_version: PROTOCOL_VERSION,
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid: std::process::id(),
+            instance_id: format!("{client_name}-{}", std::process::id()),
+        },
+        capabilities: if origin_cap.is_empty() {
+            Vec::new()
+        } else {
+            vec![origin_cap.to_owned()]
+        },
+    };
+    let _ = client.handshake(&hello)?;
+    Ok(client)
+}
+
+/// Performs a typed `owo-ctl/v1` RPC call over an already-handshaken [`CtlClient`].
+pub(crate) fn owod_call_typed<P: Serialize, R: DeserializeOwned>(
+    client: &mut CtlClient<UnixStream>,
+    method: &str,
+    params: &P,
+) -> Result<R, CtlError> {
+    let params_val = serde_json::to_value(params)
+        .map_err(|e| CtlError::InvalidFrame(format!("serialize {method}: {e}")))?;
+    let Value::Object(params_map) = params_val else {
+        return Err(CtlError::InvalidFrame(format!(
+            "{method} params did not serialize to JSON object"
+        )));
+    };
+    let res_map = client.call(method, params_map)?;
+    serde_json::from_value(Value::Object(res_map))
+        .map_err(|e| CtlError::InvalidFrame(format!("decode {method} result: {e}")))
+}
 
 fn spec_doc_title(key: &str, content: &str) -> String {
     if key.ends_with(".md") {
@@ -156,6 +261,10 @@ enum ToolBackend {
     },
     BuiltinConfig(&'static str),
     BuiltinHarness(&'static str),
+    OwodCommand {
+        command: String,
+        legacy_fallback: Option<(PathBuf, String, Option<usize>)>,
+    },
     ExternalUnix {
         socket_path: PathBuf,
         remote_action: String,
@@ -262,6 +371,9 @@ impl McpGateway {
             None
         };
 
+        let stop_owod_events = Arc::new(AtomicBool::new(false));
+        let mut owod_event_thread: Option<thread::JoinHandle<()>> = None;
+
         loop {
             let raw = match read_frame_bytes(&mut reader) {
                 Ok(Some(bytes)) => bytes,
@@ -286,9 +398,22 @@ impl McpGateway {
                 }
             };
 
+            let is_init = req.method == "initialize";
             if let Some(reply) = self.handle_request(req) {
                 send_json(&shared_writer, &reply)?;
             }
+            if is_init && owod_event_thread.is_none() {
+                owod_event_thread = spawn_owod_event_listener(
+                    self.opts.runtime_dir.clone(),
+                    Arc::clone(&shared_writer),
+                    Arc::clone(&stop_owod_events),
+                );
+            }
+        }
+
+        stop_owod_events.store(true, Ordering::Relaxed);
+        if let Some(handle) = owod_event_thread {
+            let _ = handle.join();
         }
 
         Ok(())
@@ -387,6 +512,32 @@ impl McpGateway {
                 self.exec_builtin_config(action, &effective, &arguments)
             }
             ToolBackend::BuiltinHarness(action) => self.exec_builtin_harness(action, &arguments),
+            ToolBackend::OwodCommand {
+                command,
+                legacy_fallback,
+            } => {
+                let approval_token = params
+                    .get("approval_token")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        arguments
+                            .as_object()
+                            .and_then(|m| m.get("approval_token"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::to_owned);
+                let mut args_map = arguments.as_object().cloned().unwrap_or_default();
+                if approval_token.is_some() {
+                    let _ = args_map.remove("approval_token");
+                }
+                self.exec_owod_command(
+                    command,
+                    args_map,
+                    approval_token,
+                    legacy_fallback.as_ref(),
+                    &mut audit_decision,
+                )
+            }
             ToolBackend::ExternalUnix {
                 action,
                 stage_approval: true,
@@ -498,12 +649,110 @@ impl McpGateway {
             }
         }
 
-        // 3. Dynamically discovered AF_UNIX services (`services/*.json` + canonical sockets).
+        // 3. Primary path: query live `owod.sock` (`abilities.get`, `include_offline: false`).
+        // Fall back to legacy per-service `control.sock` ONLY on `ENOENT`, `ECONNREFUSED`, or
+        // `UNAVAILABLE` (NEVER on security/peer/permission denials).
         let discovered =
             collect_service_sockets(&self.opts.config_dir, &self.opts.runtime_dir, &[]);
+        let mux_allow_orch = policy
+            .services
+            .mux
+            .as_ref()
+            .is_some_and(|m| m.allow_orchestrate);
+        let mut owod_services: HashSet<String> = HashSet::new();
+
+        match query_owod_abilities(&self.opts.runtime_dir) {
+            Ok(abilities) => {
+                for prod in abilities.products {
+                    if !prod.online {
+                        continue;
+                    }
+                    let svc = prod.service_id;
+                    if matches!(svc.as_str(), "control" | "config" | "harness") {
+                        continue;
+                    }
+                    let tier = service_permitted(&svc);
+                    if !tier.is_enabled() {
+                        continue;
+                    }
+                    if svc == "hardware"
+                        && policy.services.hardware.as_ref().is_some_and(|h| {
+                            h.allow_factory_wipe
+                                || h.allow_firmware_flash
+                                || h.allow_vial_eeprom_write
+                        })
+                    {
+                        continue;
+                    }
+                    let speak_cap = if svc == "speak" {
+                        Some(
+                            policy
+                                .services
+                                .speak
+                                .as_ref()
+                                .map_or(16384, |s| s.max_window_bytes.min(16384)),
+                        )
+                    } else {
+                        None
+                    };
+                    let legacy_sock = discovered.get(&svc).map(|(p, _)| p.clone());
+                    owod_services.insert(svc.clone());
+
+                    for cmd in prod.abilities.commands {
+                        let Some((cmd_svc, raw_action)) = cmd.name.split_once('.') else {
+                            continue;
+                        };
+                        if cmd_svc != svc {
+                            continue;
+                        }
+                        let Some((wire_name, action)) = normalize_wire_tool_name(&svc, raw_action)
+                        else {
+                            continue;
+                        };
+                        let read_only = cmd.risk_tier == RiskTier::ReadOnly;
+                        if is_hard_denied(&svc, &action, read_only, false, tier, mux_allow_orch) {
+                            continue;
+                        }
+                        if !passes_profile_lists(&wire_name, profile_cfg) {
+                            continue;
+                        }
+                        let legacy_fallback = legacy_sock
+                            .as_ref()
+                            .map(|p| (p.clone(), action.clone(), speak_cap));
+                        tools.insert(
+                            wire_name.clone(),
+                            ResolvedTool {
+                                wire_name: wire_name.clone(),
+                                service: svc.clone(),
+                                descriptor: McpToolDescriptor {
+                                    name: wire_name,
+                                    description: cmd.description,
+                                    input_schema: Value::Object(cmd.input_schema),
+                                },
+                                backend: ToolBackend::OwodCommand {
+                                    command: cmd.name,
+                                    legacy_fallback,
+                                },
+                            },
+                        );
+                    }
+                }
+            }
+            Err(err) if is_clean_owod_fallback(&err) => {
+                // Pillar 1 standalone fallback: `owod` absent/draining -> probe legacy sockets.
+            }
+            Err(_) => {
+                // Fail-closed: security/peer/permission error on `owod.sock` MUST NOT fall back.
+                return tools;
+            }
+        }
+
+        // 4. Dual-stack fallback for services not registered in `owod` (or when `owod` is absent).
         for (svc, (sock_path, _source)) in discovered {
             // Built-in services cannot be shadowed by external socket descriptors.
-            if matches!(svc.as_str(), "control" | "config" | "harness") {
+            if matches!(svc.as_str(), "control" | "config" | "harness")
+                || owod_services.contains(&svc)
+            {
                 continue;
             }
             let tier = service_permitted(&svc);
@@ -525,11 +774,6 @@ impl McpGateway {
                 continue;
             };
 
-            let mux_allow_orch = policy
-                .services
-                .mux
-                .as_ref()
-                .is_some_and(|m| m.allow_orchestrate);
             let speak_cap = if svc == "speak" {
                 Some(
                     policy
@@ -1171,6 +1415,84 @@ impl McpGateway {
         }
     }
 
+    fn exec_owod_command(
+        &self,
+        command: &str,
+        arguments: Map<String, Value>,
+        approval_token: Option<String>,
+        legacy_fallback: Option<&(PathBuf, String, Option<usize>)>,
+        audit_decision: &mut &'static str,
+    ) -> Result<ToolCallResult, String> {
+        let invoke_res = connect_owod_client(
+            &self.opts.runtime_dir,
+            "owo-mcp",
+            "origin:mcp",
+            EXTERNAL_CALL_TIMEOUT,
+        )
+        .and_then(|mut client| {
+            let params = CommandInvokeParams {
+                command: command.to_owned(),
+                arguments: arguments.clone(),
+                timeout_ms: Some(EXTERNAL_CALL_TIMEOUT.as_millis() as u64),
+                approval_token,
+            };
+            owod_call_typed::<_, CommandInvokeResult>(&mut client, "command.invoke", &params)
+        });
+
+        match invoke_res {
+            Ok(res) => {
+                let text = serde_json::to_string_pretty(&res.output).map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            Err(CtlError::Remote(err)) if err.code == ErrorCode::ApprovalRequired => {
+                *audit_decision = "prompt_user";
+                let payload = json!({
+                    "status": "approval_required",
+                    "code": "APPROVAL_REQUIRED",
+                    "approval_id": err.approval_id,
+                    "ui_surface": "approve",
+                    "ui_command": "owo ui approve",
+                    "message": err.message,
+                    "data": err.data,
+                });
+                let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            Err(err) if is_clean_owod_fallback(&err) => {
+                if let Some((sock, remote_action, max_window_bytes)) = legacy_fallback {
+                    self.exec_external_unix(
+                        sock,
+                        remote_action,
+                        &Value::Object(arguments),
+                        *max_window_bytes,
+                    )
+                } else {
+                    Err(format!("UNAVAILABLE: {err}"))
+                }
+            }
+            Err(CtlError::Remote(err)) => {
+                // Fail closed: NEVER fall back to legacy sockets on security/policy/schema denials.
+                *audit_decision = "denied";
+                let code_str = serde_json::to_value(err.code)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| format!("{:?}", err.code));
+                Err(format!("{code_str}: {}", err.message))
+            }
+            Err(err) => {
+                // Fail closed on peer/permission/protocol errors.
+                *audit_decision = "denied";
+                Err(err.to_string())
+            }
+        }
+    }
+
     fn exec_external_unix(
         &self,
         socket_path: &Path,
@@ -1256,6 +1578,71 @@ impl McpGateway {
             let _ = f.write_all(&line);
         }
     }
+}
+
+fn query_owod_abilities(runtime_dir: &Path) -> Result<AbilitiesGetResult, CtlError> {
+    let mut client =
+        connect_owod_client(runtime_dir, "owo-mcp", "origin:mcp", SOCKET_PROBE_TIMEOUT)?;
+    let params = AbilitiesGetParams {
+        service_id: None,
+        include_offline: false,
+    };
+    owod_call_typed(&mut client, "abilities.get", &params)
+}
+
+fn spawn_owod_event_listener<W: Write + Send + 'static>(
+    runtime_dir: PathBuf,
+    writer: Arc<Mutex<W>>,
+    stop: Arc<AtomicBool>,
+) -> Option<thread::JoinHandle<()>> {
+    let Ok(mut client) = connect_owod_client(
+        &runtime_dir,
+        "owo-mcp-events",
+        "origin:mcp",
+        SOCKET_PROBE_TIMEOUT,
+    ) else {
+        return None;
+    };
+    let sub = EventSubscribeParams {
+        topics: vec!["registry.*".to_owned(), "control.*".to_owned()],
+    };
+    let _ =
+        owod_call_typed::<_, owo_ctl::EventSubscribeResult>(&mut client, "event.subscribe", &sub);
+    let max_frame_bytes = client.max_frame_bytes();
+    let mut stream = client.into_inner();
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+
+    Some(thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            match owo_ctl::read_frame(&mut stream, max_frame_bytes) {
+                Ok(Envelope::Notify { method, .. })
+                    if matches!(
+                        method.as_str(),
+                        "registry.changed" | "config.changed" | "event.emit"
+                    ) =>
+                {
+                    let note = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/tools/list_changed"
+                    });
+                    if let Ok(mut guard) = writer.lock() {
+                        let _ = write_frame(&mut *guard, &note);
+                    }
+                }
+                Ok(Envelope::Ping { ts_ms }) => {
+                    let _ = owo_ctl::write_frame(
+                        &mut stream,
+                        &Envelope::Pong { ts_ms },
+                        max_frame_bytes,
+                    );
+                }
+                Ok(_) => {}
+                Err(CtlError::Io { source, .. })
+                    if matches!(source.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}
+                Err(_) => break,
+            }
+        }
+    }))
 }
 
 fn send_json<W: Write>(writer: &Arc<Mutex<W>>, val: &Value) -> Result<(), String> {

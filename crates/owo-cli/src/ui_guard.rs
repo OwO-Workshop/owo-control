@@ -258,6 +258,8 @@ pub enum ApiEndpoint {
     ApproveList,
     ApproveStage,
     ApproveConfirm,
+    ConsoleStream,
+    ConsoleInvoke,
     Bye,
     /// One allowlisted OwO Mux control tool from [`MUX_SETTINGS_TOOLS`].
     MuxTool(&'static str),
@@ -389,6 +391,8 @@ pub fn route(req: &Request<'_>, mode: TransportMode<'_>) -> Result<Route, Denial
             (Method::Get, "/api/approve/list") => (ApiEndpoint::ApproveList, false),
             (Method::Post, "/api/approve/stage") => (ApiEndpoint::ApproveStage, true),
             (Method::Post, "/api/approve/confirm") => (ApiEndpoint::ApproveConfirm, true),
+            (Method::Get, "/api/console/stream") => (ApiEndpoint::ConsoleStream, false),
+            (Method::Post, "/api/console/invoke") => (ApiEndpoint::ConsoleInvoke, true),
             (Method::Post, "/api/bye") => (ApiEndpoint::Bye, true),
             (Method::Post, _) if path.starts_with(MUX_TOOL_PREFIX) => (mux_tool(path)?, true),
             (Method::Post, _) if path.starts_with(SVC_TOOL_PREFIX) => (svc_tool(path)?, true),
