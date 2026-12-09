@@ -1,5 +1,32 @@
-use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+
+const SPEC_DOC_KEYS: &[&str] = &[
+    "CHARTER.md",
+    "products/README.md",
+    "products/owo-control.md",
+    "products/owo-hardware.md",
+    "products/owo-harness.md",
+    "products/owo-macros.md",
+    "products/owo-maker.md",
+    "products/owo-mux.md",
+    "products/owo-print.md",
+    "products/owo-speak.md",
+    "schemas/v1/hardware.schema.json",
+    "schemas/v1/harness.schema.json",
+    "schemas/v1/macros.schema.json",
+    "schemas/v1/maker.schema.json",
+    "schemas/v1/mcp-policy.schema.json",
+    "schemas/v1/mux.schema.json",
+    "schemas/v1/owo.schema.json",
+    "schemas/v1/print.schema.json",
+    "schemas/v1/speak.schema.json",
+    "protocols/owo-ctl/v1/SPEC.md",
+    "protocols/owo-ctl/v1/OWOD.md",
+    "protocols/owo-ctl/v1/MIGRATION.md",
+    "protocols/owo-ctl/v1/VERIFICATION.md",
+];
 
 fn main() -> ExitCode {
     match build() {
@@ -15,12 +42,19 @@ fn build() -> Result<(), String> {
     println!("cargo:rerun-if-changed=src/touch_id.m");
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
 
+    let out_dir =
+        PathBuf::from(std::env::var("OUT_DIR").map_err(|_| "OUT_DIR is not set".to_string())?);
+    let manifest_dir = PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR")
+            .map_err(|_| "CARGO_MANIFEST_DIR is not set".to_string())?,
+    );
+    let spec_root = manifest_dir.join("../../.owo-spec");
+    build_compressed_spec_docs(&spec_root, &out_dir)?;
+
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return Ok(());
     }
 
-    let out_dir =
-        PathBuf::from(std::env::var("OUT_DIR").map_err(|_| "OUT_DIR is not set".to_string())?);
     let obj_path = out_dir.join("touch_id.o");
     let lib_path = out_dir.join("libowo_touch_id.a");
 
@@ -70,5 +104,94 @@ fn build() -> Result<(), String> {
     println!("cargo:rustc-link-lib=static=owo_touch_id");
     println!("cargo:rustc-link-lib=framework=LocalAuthentication");
     println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=z");
     Ok(())
+}
+
+fn build_compressed_spec_docs(spec_root: &Path, out_dir: &Path) -> Result<(), String> {
+    let docs_dir = out_dir.join("spec_docs_z");
+    fs::create_dir_all(&docs_dir).map_err(|e| format!("create spec_docs_z dir: {e}"))?;
+
+    let mut generated = String::from(
+        "/// Static allowlist of zlib-compressed `.owo-spec/` docs (zero filesystem/network I/O).\n\
+         const EMBEDDED_SPEC_DOCS: &[(&str, &str, usize, &[u8])] = &[\n",
+    );
+
+    for (idx, key) in SPEC_DOC_KEYS.iter().enumerate() {
+        let src_path = spec_root.join(key);
+        println!("cargo:rerun-if-changed={}", src_path.display());
+        let raw = fs::read_to_string(&src_path)
+            .map_err(|e| format!("read {}: {e}", src_path.display()))?;
+        let title = extract_title(key, &raw);
+        let compressed = compress_zlib(raw.as_bytes())?;
+        let bin_name = format!("doc_{idx}.zlib");
+        let bin_path = docs_dir.join(&bin_name);
+        fs::write(&bin_path, &compressed)
+            .map_err(|e| format!("write {}: {e}", bin_path.display()))?;
+        generated.push_str(&format!(
+            "    ({key:?}, {title:?}, {}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/spec_docs_z/{bin_name}\"))),\n",
+            raw.len()
+        ));
+    }
+    generated.push_str("];\n");
+
+    let rs_path = out_dir.join("embedded_spec_docs.rs");
+    fs::write(&rs_path, generated).map_err(|e| format!("write {}: {e}", rs_path.display()))?;
+    Ok(())
+}
+
+fn extract_title(key: &str, content: &str) -> String {
+    if key.ends_with(".md") {
+        if let Some(first) = content.lines().find(|l| !l.trim().is_empty()) {
+            let trimmed = first.trim_start_matches('#').trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    } else if key.ends_with(".json") {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("\"title\"")
+                && let Some((_, val_part)) = rest.split_once(':')
+            {
+                let v = val_part.trim().trim_end_matches(',').trim();
+                if let Some(inner) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                    && !inner.is_empty()
+                {
+                    return inner.to_string();
+                }
+            }
+        }
+    }
+    key.to_string()
+}
+
+fn compress_zlib(input: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+
+    let mut child = Command::new("/usr/bin/python3")
+        .args([
+            "-c",
+            "import sys, zlib; sys.stdout.buffer.write(zlib.compress(sys.stdin.buffer.read(), 9))",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn /usr/bin/python3 for zlib compression: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(input)
+            .map_err(|e| format!("write stdin to python3 zlib: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("wait python3 zlib: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "python3 zlib compression failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(output.stdout)
 }

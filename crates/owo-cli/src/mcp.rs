@@ -45,98 +45,38 @@ const MAX_HARNESS_DOC_BYTES: usize = 64 * 1024;
 const EXTERNAL_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const EMBEDDED_SPEC_VERSION: &str = include_str!("../../../.owo-spec/SPEC_VERSION");
 
-/// Static allowlist of compile-time embedded `.owo-spec/` docs (zero filesystem or network I/O).
-const EMBEDDED_SPEC_DOCS: &[(&str, &str)] = &[
-    ("CHARTER.md", include_str!("../../../.owo-spec/CHARTER.md")),
-    (
-        "products/README.md",
-        include_str!("../../../.owo-spec/products/README.md"),
-    ),
-    (
-        "products/owo-control.md",
-        include_str!("../../../.owo-spec/products/owo-control.md"),
-    ),
-    (
-        "products/owo-hardware.md",
-        include_str!("../../../.owo-spec/products/owo-hardware.md"),
-    ),
-    (
-        "products/owo-harness.md",
-        include_str!("../../../.owo-spec/products/owo-harness.md"),
-    ),
-    (
-        "products/owo-macros.md",
-        include_str!("../../../.owo-spec/products/owo-macros.md"),
-    ),
-    (
-        "products/owo-maker.md",
-        include_str!("../../../.owo-spec/products/owo-maker.md"),
-    ),
-    (
-        "products/owo-mux.md",
-        include_str!("../../../.owo-spec/products/owo-mux.md"),
-    ),
-    (
-        "products/owo-print.md",
-        include_str!("../../../.owo-spec/products/owo-print.md"),
-    ),
-    (
-        "products/owo-speak.md",
-        include_str!("../../../.owo-spec/products/owo-speak.md"),
-    ),
-    (
-        "schemas/v1/hardware.schema.json",
-        include_str!("../../../.owo-spec/schemas/v1/hardware.schema.json"),
-    ),
-    (
-        "schemas/v1/harness.schema.json",
-        include_str!("../../../.owo-spec/schemas/v1/harness.schema.json"),
-    ),
-    (
-        "schemas/v1/macros.schema.json",
-        include_str!("../../../.owo-spec/schemas/v1/macros.schema.json"),
-    ),
-    (
-        "schemas/v1/maker.schema.json",
-        include_str!("../../../.owo-spec/schemas/v1/maker.schema.json"),
-    ),
-    (
-        "schemas/v1/mcp-policy.schema.json",
-        include_str!("../../../.owo-spec/schemas/v1/mcp-policy.schema.json"),
-    ),
-    (
-        "schemas/v1/mux.schema.json",
-        include_str!("../../../.owo-spec/schemas/v1/mux.schema.json"),
-    ),
-    (
-        "schemas/v1/owo.schema.json",
-        include_str!("../../../.owo-spec/schemas/v1/owo.schema.json"),
-    ),
-    (
-        "schemas/v1/print.schema.json",
-        include_str!("../../../.owo-spec/schemas/v1/print.schema.json"),
-    ),
-    (
-        "schemas/v1/speak.schema.json",
-        include_str!("../../../.owo-spec/schemas/v1/speak.schema.json"),
-    ),
-    (
-        "protocols/owo-ctl/v1/SPEC.md",
-        include_str!("../../../.owo-spec/protocols/owo-ctl/v1/SPEC.md"),
-    ),
-    (
-        "protocols/owo-ctl/v1/OWOD.md",
-        include_str!("../../../.owo-spec/protocols/owo-ctl/v1/OWOD.md"),
-    ),
-    (
-        "protocols/owo-ctl/v1/MIGRATION.md",
-        include_str!("../../../.owo-spec/protocols/owo-ctl/v1/MIGRATION.md"),
-    ),
-    (
-        "protocols/owo-ctl/v1/VERIFICATION.md",
-        include_str!("../../../.owo-spec/protocols/owo-ctl/v1/VERIFICATION.md"),
-    ),
-];
+include!(concat!(env!("OUT_DIR"), "/embedded_spec_docs.rs"));
+
+unsafe extern "C" {
+    fn uncompress(
+        dest: *mut u8,
+        dest_len: *mut libc::c_ulong,
+        source: *const u8,
+        source_len: libc::c_ulong,
+    ) -> libc::c_int;
+}
+
+fn decompress_spec_doc(compressed: &[u8], expected_len: usize) -> Result<String, String> {
+    let mut out = vec![0u8; expected_len];
+    let mut dest_len = expected_len as libc::c_ulong;
+    // SAFETY: `out` has `expected_len` writable bytes matching `dest_len`, and `compressed` is a
+    // valid slice of length `compressed.len()`. System `libz::uncompress` writes at most
+    // `dest_len` bytes and returns `0` (`Z_OK`) on success.
+    let rc = unsafe {
+        uncompress(
+            out.as_mut_ptr(),
+            &mut dest_len,
+            compressed.as_ptr(),
+            compressed.len() as libc::c_ulong,
+        )
+    };
+    if rc != 0 || dest_len as usize != expected_len {
+        return Err(format!(
+            "failed to decompress embedded spec doc (zlib rc={rc}, len={dest_len}/{expected_len})"
+        ));
+    }
+    String::from_utf8(out).map_err(|e| format!("embedded spec doc utf-8 error: {e}"))
+}
 
 /// Resolves the `owod.sock` path for `runtime_dir` per `SPEC.md` §2.1 (`SUN_LEN <= 103`).
 fn resolve_owod_socket_path(runtime_dir: &Path) -> Result<PathBuf, CtlError> {
@@ -215,24 +155,6 @@ pub(crate) fn owod_call_typed<P: Serialize, R: DeserializeOwned>(
     let res_map = client.call(method, params_map)?;
     serde_json::from_value(Value::Object(res_map))
         .map_err(|e| CtlError::InvalidFrame(format!("decode {method} result: {e}")))
-}
-
-fn spec_doc_title(key: &str, content: &str) -> String {
-    if key.ends_with(".md") {
-        if let Some(first) = content.lines().find(|l| !l.trim().is_empty()) {
-            let trimmed = first.trim_start_matches('#').trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    } else if key.ends_with(".json")
-        && let Ok(val) = serde_json::from_str::<Value>(content)
-        && let Some(title) = val.get("title").and_then(Value::as_str)
-        && !title.is_empty()
-    {
-        return title.to_string();
-    }
-    key.to_string()
 }
 
 /// Options configuring an `owo mcp` gateway instance.
@@ -920,11 +842,11 @@ impl McpGateway {
                 None | Some(Value::Null) => {
                     let docs: Vec<Value> = EMBEDDED_SPEC_DOCS
                         .iter()
-                        .map(|(key, content)| {
+                        .map(|(key, title, bytes, _)| {
                             json!({
                                 "doc": key,
-                                "title": spec_doc_title(key, content),
-                                "bytes": content.len(),
+                                "title": title,
+                                "bytes": bytes,
                             })
                         })
                         .collect();
@@ -939,15 +861,17 @@ impl McpGateway {
                     })
                 }
                 Some(Value::String(key)) => {
-                    let Some((_, content)) = EMBEDDED_SPEC_DOCS.iter().find(|(k, _)| k == key)
+                    let Some((_, title, bytes, compressed)) =
+                        EMBEDDED_SPEC_DOCS.iter().find(|(k, _, _, _)| k == key)
                     else {
                         return Err(format!(
                             "unknown spec doc '{key}'; omit 'doc' to list available spec docs"
                         ));
                     };
+                    let content = decompress_spec_doc(compressed, *bytes)?;
                     let payload = json!({
                         "doc": key,
-                        "title": spec_doc_title(key, content),
+                        "title": title,
                         "bytes": content.len(),
                         "content": content,
                     });

@@ -2983,14 +2983,14 @@ Content-Length: 2\r\n\r\n{{}}"
     let state = env.ui_state();
 
     // RULE-036 secret canary in arguments is rejected without echoing canary.
-    let secret_body = serde_json::to_vec(&json!({
+    let canary_body = serde_json::to_vec(&json!({
         "command": "macros.run",
         "arguments": { "note": canary }
     }))?;
-    let secret_reply = state.dispatch_api(ApiEndpoint::ConsoleInvoke, &secret_body);
-    assert_eq!(secret_reply.status, 400, "{}", secret_reply.body);
-    assert_eq!(secret_reply.body["code"], json!("SECRET_REJECTED"));
-    assert!(!secret_reply.body.to_string().contains(&canary));
+    let rejected_reply = state.dispatch_api(ApiEndpoint::ConsoleInvoke, &canary_body);
+    assert_eq!(rejected_reply.status, 400);
+    assert_eq!(rejected_reply.body["code"], json!("SECRET_REJECTED"));
+    assert!(!rejected_reply.body.to_string().contains(&canary));
 
     // Invalid / shell-like command name is rejected fail-closed.
     let shell_reply = state.dispatch_api(
