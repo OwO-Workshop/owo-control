@@ -165,6 +165,7 @@ name = "owo-ipc"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "owo-ctl",
  "serde",
  "serde_json",
  "thiserror",

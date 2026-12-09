@@ -348,36 +348,56 @@ pub fn write_plist_atomic(plist_path: &Path, contents: &str) -> Result<(), Strin
     })
 }
 
-/// Returns ordered default search directories for `libexec/` helpers (`owod`, `owo-fetch`,
-/// `owo-hw-broker`), preferring sibling `../libexec` and sibling directory of the `owo` binary.
+/// Returns ordered trusted search directories for `libexec/` helpers (`owod`, `owo-fetch`,
+/// `owo-hw-broker`), preferring `../libexec` relative to `current_exe`, Homebrew `opt/owo/libexec`,
+/// `~/.local/libexec`, and dev `target/` sibling — never untrusted `$PATH`.
 #[must_use]
-pub fn default_libexec_search_dirs() -> Vec<PathBuf> {
+pub fn libexec_search_dirs_with(
+    current_exe: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(exe_dir) = exe.parent()
-    {
-        if let Some(prefix) = exe_dir.parent() {
-            dirs.push(prefix.join("libexec"));
+    let mut push_unique = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
         }
-        dirs.push(exe_dir.to_path_buf());
+    };
+    if let Some(exe) = current_exe
+        && let Some(exe_dir) = exe.parent()
+        && let Some(prefix) = exe_dir.parent()
+    {
+        push_unique(prefix.join("libexec"));
     }
     for fixed in [
-        "/opt/homebrew/libexec",
         "/opt/homebrew/opt/owo/libexec",
-        "/opt/homebrew/bin",
+        "/opt/homebrew/libexec",
+        "/usr/local/opt/owo/libexec",
         "/usr/local/libexec",
-        "/usr/local/bin",
     ] {
-        dirs.push(PathBuf::from(fixed));
+        push_unique(PathBuf::from(fixed));
     }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
-                dirs.push(dir);
-            }
-        }
+    if let Some(home) = home_dir
+        && !home.as_os_str().is_empty()
+    {
+        push_unique(home.join(".local").join("libexec"));
+    }
+    if let Some(exe) = current_exe
+        && let Some(exe_dir) = exe.parent()
+    {
+        push_unique(exe_dir.to_path_buf());
     }
     dirs
+}
+
+/// Returns ordered default trusted search directories for `libexec/` helpers (`owod`, `owo-fetch`,
+/// `owo-hw-broker`) from the current process environment. Never consults `$PATH`.
+#[must_use]
+pub fn default_libexec_search_dirs() -> Vec<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    libexec_search_dirs_with(exe.as_deref(), home.as_deref())
 }
 
 /// Resolves a helper binary (`owod`, `owo-fetch`, `owo-hw-broker`) across `search_dirs`.
@@ -817,8 +837,9 @@ pub fn run_daemon_command_with(
         "install" => {
             let bin = match bin_override {
                 Some(p) => p,
-                None => resolve_libexec_binary("owod", libexec_dirs)
-                    .ok_or("cannot locate `owod` in libexec/ or PATH; pass --bin <abs-path>")?,
+                None => resolve_libexec_binary("owod", libexec_dirs).ok_or(
+                    "cannot locate `owod` in trusted libexec/ directories; pass --bin <abs-path>",
+                )?,
             };
             daemon_install(paths, &bin, uid, dry_run, runner)?
         }
@@ -964,6 +985,54 @@ mod tests {
         assert!(err.is_err());
         assert!(decoy.exists(), "symlink target must not be deleted");
         let _ = fs::remove_dir_all(&home);
+        Ok(())
+    }
+
+    #[test]
+    fn libexec_resolution_prefers_relative_libexec_and_never_uses_path() -> Result<(), String> {
+        let base = temp_home("libexec");
+        let prefix = base.join("pkg");
+        let bin_dir = prefix.join("bin");
+        let libexec_dir = prefix.join("libexec");
+        let untrusted_path_dir = base.join("untrusted-path");
+        let home_libexec = base.join("home").join(".local").join("libexec");
+
+        for dir in [&bin_dir, &libexec_dir, &untrusted_path_dir, &home_libexec] {
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let fake_exe = bin_dir.join("owo");
+        for helper in ["owod", "owo-fetch", "owo-hw-broker"] {
+            fs::write(libexec_dir.join(helper), "#!/bin/sh\n").map_err(|e| e.to_string())?;
+            fs::write(untrusted_path_dir.join(helper), "#!/bin/sh\n").map_err(|e| e.to_string())?;
+        }
+
+        let dirs = libexec_search_dirs_with(Some(&fake_exe), Some(&base.join("home")));
+        assert_eq!(dirs.first(), Some(&libexec_dir));
+        assert!(dirs.contains(&PathBuf::from("/opt/homebrew/opt/owo/libexec")));
+        assert!(dirs.contains(&home_libexec));
+        assert!(!dirs.contains(&untrusted_path_dir));
+
+        for helper in ["owod", "owo-fetch", "owo-hw-broker"] {
+            assert_eq!(
+                resolve_libexec_binary(helper, &dirs),
+                Some(libexec_dir.join(helper))
+            );
+        }
+
+        // Removing ../libexec falls back to ~/.local/libexec, never untrusted_path_dir.
+        fs::remove_dir_all(&libexec_dir).map_err(|e| e.to_string())?;
+        fs::write(home_libexec.join("owod"), "#!/bin/sh\n").map_err(|e| e.to_string())?;
+        let filtered_dirs: Vec<PathBuf> = dirs
+            .into_iter()
+            .filter(|d| !d.starts_with("/opt/homebrew") && !d.starts_with("/usr/local"))
+            .collect();
+        assert_eq!(
+            resolve_libexec_binary("owod", &filtered_dirs),
+            Some(home_libexec.join("owod"))
+        );
+        assert_eq!(resolve_libexec_binary("owo-fetch", &filtered_dirs), None);
+
+        let _ = fs::remove_dir_all(&base);
         Ok(())
     }
 }
