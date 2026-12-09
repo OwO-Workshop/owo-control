@@ -8,14 +8,13 @@ use std::time::{Duration, Instant};
 use owo_config::{ConfigFile as OwoConfigFile, LkgConfigStore, PolicyTier, set_config_key};
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, CallerOrigin, CommandInvokeParams, CommandSpec,
-    ConfigFile, ErrorCode, ErrorObject, EventEmitParams, EventSubscribeParams,
-    EventSubscribeResult, HealthGetParams, HealthGetResult, HealthReportParams, HelloParams,
-    HelloResult, HelloSnapshot, HubDrainingReason, MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES,
-    MAX_JSON_DEPTH, PeerRole, ProductAbilitiesRecord, RegisterParams, RegisterResult, RiskTier,
-    ServerConfig, ServiceHealthStatus, ThemeSetParams, ThemeSetResult, UpdateApplyParams,
-    UpdateCheckParams, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams,
-    UpdatePrepareResult, UpdateReadinessParams, UpdateStatusParams, VerifiedPeer, check_json_depth,
-    negotiate_hello,
+    ErrorCode, ErrorObject, EventEmitParams, EventSubscribeParams, EventSubscribeResult,
+    HealthGetParams, HealthGetResult, HealthReportParams, HelloParams, HelloResult, HelloSnapshot,
+    HubDrainingReason, MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, MAX_JSON_DEPTH, PeerRole,
+    ProductAbilitiesRecord, RegisterParams, RegisterResult, RiskTier, ServerConfig,
+    ServiceHealthStatus, ThemeSetParams, ThemeSetResult, UpdateApplyParams, UpdateCheckParams,
+    UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
+    UpdateReadinessParams, UpdateStatusParams, VerifiedPeer, check_json_depth, negotiate_hello,
 };
 use serde_json::{Map, Value, json};
 
@@ -157,7 +156,7 @@ impl HubRouter {
         let mut actions = Vec::new();
         for (file, generation, blake3_hex) in changes {
             let params = json!({
-                "file": config_file_wire_name(file),
+                "file": file.filename(),
                 "generation": generation,
                 "blake3": blake3_hex,
                 "changed_keys": [],
@@ -1678,21 +1677,6 @@ fn json_matches_type(value: &Value, expected: &str) -> bool {
         "number" => value.is_number(),
         "null" => value.is_null(),
         _ => false,
-    }
-}
-
-fn config_file_wire_name(file: ConfigFile) -> &'static str {
-    match file {
-        ConfigFile::OwoToml => "owo.toml",
-        ConfigFile::MuxToml => "mux.toml",
-        ConfigFile::SpeakToml => "speak.toml",
-        ConfigFile::HardwareToml => "hardware.toml",
-        ConfigFile::MacrosToml => "macros.toml",
-        ConfigFile::PrintToml => "print.toml",
-        ConfigFile::MakerToml => "maker.toml",
-        ConfigFile::HarnessToml => "harness.toml",
-        ConfigFile::McpPolicyToml => "mcp-policy.toml",
-        _ => "owo.toml",
     }
 }
 

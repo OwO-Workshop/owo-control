@@ -1,11 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/theme-config.schema.json",
-  "title": "owo-ctl/v1 theme.set & config.changed Payloads",
-  "description": "Schemas for live theme synchronization and ~/.config/owo/*.toml change fan-out.",
+  "title": "owo-ctl/v1 theme.set, config.get & config.changed Payloads",
+  "description": "Schemas for live theme synchronization, policy-gated config.get reads, and ~/.config/owo/*.toml change fan-out.",
   "oneOf": [
     { "$ref": "#/$defs/themeSetParams" },
     { "$ref": "#/$defs/themeSetResult" },
+    { "$ref": "#/$defs/configGetParams" },
+    { "$ref": "#/$defs/configGetResult" },
     { "$ref": "#/$defs/configChangedParams" }
   ],
   "$defs": {
@@ -26,17 +28,8 @@
     },
     "configFile": {
       "type": "string",
-      "enum": [
-        "owo.toml",
-        "mux.toml",
-        "speak.toml",
-        "hardware.toml",
-        "macros.toml",
-        "print.toml",
-        "maker.toml",
-        "harness.toml",
-        "mcp-policy.toml"
-      ]
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}\\.toml$",
+      "description": "Open-world ~/.config/owo/<name>.toml filename (owo.toml, mcp-policy.toml, or any drop-in <service_id>.toml overlay)."
     },
     "blake3Hex": {
       "type": "string",
@@ -69,6 +62,28 @@
           "type": "array",
           "maxItems": 64,
           "items": { "$ref": "abilities.schema.json#/$defs/serviceId" }
+        }
+      }
+    },
+    "configGetParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file"],
+      "properties": {
+        "file": { "$ref": "#/$defs/configFile" }
+      }
+    },
+    "configGetResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "generation", "blake3", "config"],
+      "properties": {
+        "file": { "$ref": "#/$defs/configFile" },
+        "generation": { "type": "integer", "minimum": 0 },
+        "blake3": { "$ref": "#/$defs/blake3Hex" },
+        "config": {
+          "type": "object",
+          "description": "Non-secret parsed TOML configuration as a JSON object (RULE-036-scanned)."
         }
       }
     },

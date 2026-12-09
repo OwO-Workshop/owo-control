@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{CtlError, ErrorObject, is_valid_approval_id};
-use crate::{MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES, PROTOCOL_NAME};
+use crate::{
+    MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, MAX_SUN_PATH_BYTES,
+    PROTOCOL_NAME,
+};
 
 /// Minimum allowed `max_frame_bytes` during `hello` negotiation.
 pub const MIN_NEGOTIATED_FRAME_BYTES: u32 = 4_096;
@@ -102,19 +105,107 @@ pub fn is_valid_topic_pattern(s: &str) -> bool {
     if s.is_empty() || s.len() > 64 {
         return false;
     }
-    let is_ident = |seg: &str| {
+    if let Some(prefix) = s.strip_suffix(".*") {
+        return is_lower_ident(prefix);
+    }
+    is_valid_event_topic(s)
+}
+
+/// Validates an open-world event topic `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){1,3}$` (`maxLength: 64`).
+#[must_use]
+pub fn is_valid_event_topic(s: &str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    let mut count = 0usize;
+    for part in s.split('.') {
+        if !is_lower_ident(part) {
+            return false;
+        }
+        count += 1;
+    }
+    (2..=4).contains(&count)
+}
+
+/// Validates an open-world `~/.config/owo/<name>.toml` filename (`^[a-z0-9][a-z0-9_-]{0,31}\.toml$`).
+#[must_use]
+pub fn is_valid_config_file(s: &str) -> bool {
+    s.strip_suffix(".toml").is_some_and(is_valid_service_id)
+}
+
+/// Validates an open-world UI surface identifier (`^[a-z0-9][a-z0-9_-]{0,31}$`).
+#[must_use]
+pub fn is_valid_surface_id(s: &str) -> bool {
+    is_valid_service_id(s)
+}
+
+/// Validates a retained `StateTable` key (`^[a-z0-9][a-z0-9_.-]{0,63}$`).
+#[must_use]
+pub fn is_valid_state_key(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..].iter().all(|&b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.' || b == b'-'
+    })
+}
+
+/// Returns `true` if `service_id` owns `topic` under `SPEC.md` §6.7 namespace rules:
+/// `<service_id>.*`, plus reserved hub prefixes `ctl.*`, `registry.*`, `config.*`
+/// when emitted by `owod` or `control`.
+#[must_use]
+pub fn event_topic_matches_service(topic: &str, service_id: &str) -> bool {
+    if !is_valid_event_topic(topic) || !is_valid_service_id(service_id) {
+        return false;
+    }
+    let Some(prefix) = topic.split('.').next() else {
+        return false;
+    };
+    if prefix == service_id {
+        return true;
+    }
+    (service_id == "owod" || service_id == "control")
+        && matches!(prefix, "ctl" | "registry" | "config")
+}
+
+fn is_lower_ident(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    !bytes.is_empty()
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn is_valid_surface_path(s: &str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    s.split('/').all(|seg| {
         let bytes = seg.as_bytes();
         !bytes.is_empty()
-            && bytes[0].is_ascii_lowercase()
+            && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
             && bytes[1..]
                 .iter()
-                .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    };
-    if let Some(prefix) = s.strip_suffix(".*") {
-        return is_ident(prefix);
+                .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    })
+}
+
+fn validate_payload_size(payload: &Map<String, Value>, max: usize) -> Result<(), CtlError> {
+    let encoded = serde_json::to_vec(payload)
+        .map_err(|err| CtlError::InvalidFrame(format!("failed to serialize payload: {err}")))?;
+    if encoded.len() > max {
+        return Err(CtlError::FrameTooLarge {
+            len: encoded.len(),
+            max,
+        });
     }
-    let parts: Vec<&str> = s.split('.').collect();
-    (2..=4).contains(&parts.len()) && parts.iter().all(|p| is_ident(p))
+    Ok(())
 }
 
 /// Top-level multiplexed bidirectional `owo-ctl/v1` wire envelope.
@@ -584,28 +675,11 @@ pub struct EventSpec {
     pub payload_schema: Option<Map<String, Value>>,
 }
 
-/// Canonical `owo ui <surface>` identifiers (`abilities.schema.json#/$defs/surfaceAbility`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum SurfaceKind {
-    Config,
-    Mux,
-    Speak,
-    Hardware,
-    Macros,
-    Maker,
-    Harness,
-    Install,
-    Approve,
-    Print,
-}
-
 /// Specification of a UI surface in a product's `AbilityManifest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SurfaceSpec {
-    pub surface: SurfaceKind,
+    pub surface: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     pub title: String,
@@ -622,7 +696,7 @@ pub struct AbilityManifest {
 }
 
 impl AbilityManifest {
-    /// Validates manifest size limits and command names.
+    /// Validates manifest size limits, command names, event topics, and surface IDs.
     pub fn validate(&self) -> Result<(), CtlError> {
         if self.commands.len() > 256 {
             return Err(CtlError::InvalidParams(
@@ -651,6 +725,50 @@ impl AbilityManifest {
                 return Err(CtlError::InvalidParams(format!(
                     "command '{}' description length {desc_len} outside 1..=512",
                     cmd.name
+                )));
+            }
+        }
+        for ev in &self.events {
+            if !is_valid_event_topic(&ev.topic) {
+                return Err(CtlError::InvalidParams(format!(
+                    "invalid event topic '{}'",
+                    ev.topic
+                )));
+            }
+            let desc_len = ev.description.chars().count();
+            if desc_len == 0 || desc_len > 256 {
+                return Err(CtlError::InvalidParams(format!(
+                    "event '{}' description length {desc_len} outside 1..=256",
+                    ev.topic
+                )));
+            }
+        }
+        for surf in &self.surfaces {
+            if !is_valid_surface_id(&surf.surface) {
+                return Err(CtlError::InvalidParams(format!(
+                    "invalid surface id '{}'",
+                    surf.surface
+                )));
+            }
+            if let Some(ref path) = surf.path
+                && !is_valid_surface_path(path)
+            {
+                return Err(CtlError::InvalidParams(format!(
+                    "invalid surface path '{path}'"
+                )));
+            }
+            let title_len = surf.title.chars().count();
+            if title_len == 0 || title_len > 64 {
+                return Err(CtlError::InvalidParams(format!(
+                    "surface '{}' title length {title_len} outside 1..=64",
+                    surf.surface
+                )));
+            }
+            let desc_len = surf.description.chars().count();
+            if desc_len == 0 || desc_len > 256 {
+                return Err(CtlError::InvalidParams(format!(
+                    "surface '{}' description length {desc_len} outside 1..=256",
+                    surf.surface
                 )));
             }
         }
@@ -1020,30 +1138,6 @@ pub enum ThemePreset {
     MonochromeLight,
 }
 
-/// Canonical `~/.config/owo/*.toml` file identifiers (`theme-config.schema.json#/$defs/configFile`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum ConfigFile {
-    #[serde(rename = "owo.toml")]
-    OwoToml,
-    #[serde(rename = "mux.toml")]
-    MuxToml,
-    #[serde(rename = "speak.toml")]
-    SpeakToml,
-    #[serde(rename = "hardware.toml")]
-    HardwareToml,
-    #[serde(rename = "macros.toml")]
-    MacrosToml,
-    #[serde(rename = "print.toml")]
-    PrintToml,
-    #[serde(rename = "maker.toml")]
-    MakerToml,
-    #[serde(rename = "harness.toml")]
-    HarnessToml,
-    #[serde(rename = "mcp-policy.toml")]
-    McpPolicyToml,
-}
-
 /// `theme.set` request/notify params (`theme-config.schema.json#/$defs/themeSetParams`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1094,11 +1188,63 @@ pub struct ThemeSetResult {
     pub notified_services: Vec<String>,
 }
 
+/// `config.get` request params (`theme-config.schema.json#/$defs/configGetParams`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigGetParams {
+    pub file: String,
+}
+
+/// Alias matching the issue/spec short name `ConfigGet`.
+pub type ConfigGet = ConfigGetParams;
+
+impl ConfigGetParams {
+    /// Validates `config.get` params against `theme-config.schema.json`.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_config_file(&self.file) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid config file '{}'",
+                self.file
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `config.get` response result (`theme-config.schema.json#/$defs/configGetResult`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigGetResult {
+    pub file: String,
+    pub generation: u64,
+    pub blake3: String,
+    pub config: Map<String, Value>,
+}
+
+impl ConfigGetResult {
+    /// Validates `config.get` result against `theme-config.schema.json`.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_config_file(&self.file) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid config file '{}'",
+                self.file
+            )));
+        }
+        if !is_valid_blake3_hex(&self.blake3) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid blake3 hex '{}'",
+                self.blake3
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// `config.changed` notification params (`theme-config.schema.json#/$defs/configChangedParams`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigChangedParams {
-    pub file: ConfigFile,
+    pub file: String,
     pub generation: u64,
     pub blake3: String,
     pub changed_keys: Vec<String>,
@@ -1110,6 +1256,12 @@ pub type ConfigChanged = ConfigChangedParams;
 impl ConfigChangedParams {
     /// Validates `config.changed` params.
     pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_config_file(&self.file) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid config file '{}'",
+                self.file
+            )));
+        }
         if self.generation < 1 {
             return Err(CtlError::InvalidParams("generation must be >= 1".into()));
         }
@@ -1726,37 +1878,11 @@ impl HubDrainingParams {
     }
 }
 
-/// Allowlisted metadata-only pub/sub event topics (`event.schema.json#/$defs/eventTopic`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum EventTopic {
-    #[serde(rename = "speak.state.changed")]
-    SpeakStateChanged,
-    #[serde(rename = "speak.dictation.committed")]
-    SpeakDictationCommitted,
-    #[serde(rename = "speak.meeting.state")]
-    SpeakMeetingState,
-    #[serde(rename = "speak.meeting.detected")]
-    SpeakMeetingDetected,
-    #[serde(rename = "mux.session.attention")]
-    MuxSessionAttention,
-    #[serde(rename = "print.job.state")]
-    PrintJobState,
-    #[serde(rename = "macros.trigger")]
-    MacrosTrigger,
-    #[serde(rename = "hardware.device.hotplug")]
-    HardwareDeviceHotplug,
-    #[serde(rename = "control.approval.staged")]
-    ControlApprovalStaged,
-    #[serde(rename = "ctl.evicted")]
-    CtlEvicted,
-}
-
 /// `event.emit` notification params (`event.schema.json#/$defs/eventEmitParams`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventEmitParams {
-    pub topic: EventTopic,
+    pub topic: String,
     pub source_service: String,
     pub payload: Map<String, Value>,
 }
@@ -1765,23 +1891,21 @@ pub struct EventEmitParams {
 pub type EventEmit = EventEmitParams;
 
 impl EventEmitParams {
-    /// Validates `event.emit` params including the normative `<= 4_096` B event payload cap.
+    /// Validates `event.emit` params including open-world topic syntax and the `<= 4_096` B payload cap.
     pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_event_topic(&self.topic) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid event topic '{}'",
+                self.topic
+            )));
+        }
         if !is_valid_service_id(&self.source_service) {
             return Err(CtlError::InvalidParams(format!(
                 "invalid source_service '{}'",
                 self.source_service
             )));
         }
-        let encoded = serde_json::to_vec(&self.payload)
-            .map_err(|err| CtlError::InvalidFrame(format!("failed to serialize payload: {err}")))?;
-        if encoded.len() > MAX_EVENT_PAYLOAD_BYTES {
-            return Err(CtlError::FrameTooLarge {
-                len: encoded.len(),
-                max: MAX_EVENT_PAYLOAD_BYTES,
-            });
-        }
-        Ok(())
+        validate_payload_size(&self.payload, MAX_EVENT_PAYLOAD_BYTES)
     }
 }
 
@@ -1832,4 +1956,233 @@ pub struct EventSubscribeResult {
 pub struct EventLaggedParams {
     pub dropped_count: u64,
     pub next_seq: u64,
+}
+
+/// Standardized 6-state product summary badge (`state.schema.json#/$defs/summaryState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SummaryState {
+    Idle,
+    Thinking,
+    Working,
+    Happy,
+    Alert,
+    Sleeping,
+}
+
+/// Retained live `StateTable` entry (`state.schema.json#/$defs/stateEntry`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateEntry {
+    pub service_id: String,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_state: Option<SummaryState>,
+    pub payload: Map<String, Value>,
+    pub updated_at_unix_ms: u64,
+}
+
+impl StateEntry {
+    /// Validates `StateEntry` fields and enforces the `<= 4_096` B payload cap.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_service_id(&self.service_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid service_id '{}'",
+                self.service_id
+            )));
+        }
+        if !is_valid_state_key(&self.key) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid state key '{}'",
+                self.key
+            )));
+        }
+        validate_payload_size(&self.payload, MAX_STATE_PAYLOAD_BYTES)
+    }
+}
+
+/// `state.publish` request/notify params (`state.schema.json#/$defs/statePublishParams`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatePublishParams {
+    pub service_id: String,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_state: Option<SummaryState>,
+    pub payload: Map<String, Value>,
+}
+
+/// Alias matching the issue/spec short name `StatePublish`.
+pub type StatePublish = StatePublishParams;
+
+impl StatePublishParams {
+    /// Validates `state.publish` params including the `<= 4_096` B payload cap.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_service_id(&self.service_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid service_id '{}'",
+                self.service_id
+            )));
+        }
+        if !is_valid_state_key(&self.key) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid state key '{}'",
+                self.key
+            )));
+        }
+        validate_payload_size(&self.payload, MAX_STATE_PAYLOAD_BYTES)
+    }
+}
+
+/// `state.get` request params (`state.schema.json#/$defs/stateGetParams`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateGetParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+/// Alias matching the issue/spec short name `StateGet`.
+pub type StateGet = StateGetParams;
+
+impl StateGetParams {
+    /// Validates optional `state.get` filter fields.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if let Some(ref svc) = self.service_id
+            && !is_valid_service_id(svc)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid service_id '{svc}'"
+            )));
+        }
+        if let Some(ref key) = self.key
+            && !is_valid_state_key(key)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid state key '{key}'"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `state.get` response result (`state.schema.json#/$defs/stateGetResult`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateGetResult {
+    pub entries: Vec<StateEntry>,
+}
+
+impl StateGetResult {
+    /// Validates `state.get` result size and each retained `StateEntry`.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if self.entries.len() > 256 {
+            return Err(CtlError::InvalidParams(
+                "state.get entries exceeds maxItems 256".into(),
+            ));
+        }
+        for entry in &self.entries {
+            entry.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// `state.watch` request params (`state.schema.json#/$defs/stateWatchParams`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateWatchParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+/// Alias matching the issue/spec short name `StateWatch`.
+pub type StateWatch = StateWatchParams;
+
+impl StateWatchParams {
+    /// Validates optional `state.watch` filter fields.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if let Some(ref svc) = self.service_id
+            && !is_valid_service_id(svc)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid service_id '{svc}'"
+            )));
+        }
+        if let Some(ref key) = self.key
+            && !is_valid_state_key(key)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid state key '{key}'"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `state.watch` response result (`state.schema.json#/$defs/stateWatchResult`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateWatchResult {
+    pub subscribed: bool,
+    pub snapshot: Vec<StateEntry>,
+}
+
+impl StateWatchResult {
+    /// Validates `state.watch` result snapshot size and each retained `StateEntry`.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if self.snapshot.len() > 256 {
+            return Err(CtlError::InvalidParams(
+                "state.watch snapshot exceeds maxItems 256".into(),
+            ));
+        }
+        for entry in &self.snapshot {
+            entry.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// `state.delta` notification params (`state.schema.json#/$defs/stateDeltaParams`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateDeltaParams {
+    pub service_id: String,
+    pub key: String,
+    pub removed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_state: Option<SummaryState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Map<String, Value>>,
+    pub updated_at_unix_ms: u64,
+}
+
+/// Alias matching the issue/spec short name `StateDelta`.
+pub type StateDelta = StateDeltaParams;
+
+impl StateDeltaParams {
+    /// Validates `state.delta` params including the `<= 4_096` B payload cap when present.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_service_id(&self.service_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid service_id '{}'",
+                self.service_id
+            )));
+        }
+        if !is_valid_state_key(&self.key) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid state key '{}'",
+                self.key
+            )));
+        }
+        if let Some(ref payload) = self.payload {
+            validate_payload_size(payload, MAX_STATE_PAYLOAD_BYTES)?;
+        }
+        Ok(())
+    }
 }

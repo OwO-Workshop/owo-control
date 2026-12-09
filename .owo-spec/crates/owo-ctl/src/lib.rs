@@ -28,6 +28,9 @@ pub const MAX_FRAME_BYTES: usize = 262_144;
 /// Maximum `event.emit` payload size in bytes (`4 KiB`, `SPEC.md` §6.7).
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 4_096;
 
+/// Maximum `state.publish` / `state.delta` payload size in bytes (`4 KiB`, `SPEC.md` §6.8).
+pub const MAX_STATE_PAYLOAD_BYTES: usize = 4_096;
+
 /// Maximum JSON nesting depth enforced before invoking `serde_json` (`SPEC.md` §3.1).
 pub const MAX_JSON_DEPTH: usize = 64;
 
@@ -62,20 +65,24 @@ pub use io_poll::{DirWatcher, PollInterest, PollReady, SplitStream, wait_ready};
 pub use model::{
     AbilitiesGet, AbilitiesGetParams, AbilitiesGetResult, AbilityManifest, ClientIdentity,
     CommandInvoke, CommandInvokeParams, CommandInvokeResult, CommandSpec, ComponentUpdateRecord,
-    ConfigChanged, ConfigChangedParams, ConfigFile, Envelope, EventEmit, EventEmitParams,
-    EventLaggedParams, EventSpec, EventSubscribe, EventSubscribeParams, EventSubscribeResult,
-    EventTopic, FleetHealthEntry, FleetHealthStatus, HealthGetParams, HealthGetResult,
+    ConfigChanged, ConfigChangedParams, ConfigGet, ConfigGetParams, ConfigGetResult, Envelope,
+    EventEmit, EventEmitParams, EventLaggedParams, EventSpec, EventSubscribe, EventSubscribeParams,
+    EventSubscribeResult, FleetHealthEntry, FleetHealthStatus, HealthGetParams, HealthGetResult,
     HealthReport, HealthReportParams, Hello, HelloParams, HelloResult, HelloSnapshot, HubDraining,
     HubDrainingParams, HubDrainingReason, HubHandoffMode, LastError, MIN_NEGOTIATED_FRAME_BYTES,
     PeerRole, ProductAbilitiesRecord, ReadinessState, Register, RegisterParams, RegisterResult,
-    RiskTier, ServiceHealthStatus, SubsystemHealth, SurfaceKind, SurfaceSpec, ThemePreset,
-    ThemeSet, ThemeSetParams, ThemeSetResult, UpdateApply, UpdateApplyOutcome, UpdateApplyParams,
+    RiskTier, ServiceHealthStatus, StateDelta, StateDeltaParams, StateEntry, StateGet,
+    StateGetParams, StateGetResult, StatePublish, StatePublishParams, StateWatch, StateWatchParams,
+    StateWatchResult, SubsystemHealth, SummaryState, SurfaceSpec, ThemePreset, ThemeSet,
+    ThemeSetParams, ThemeSetResult, UpdateApply, UpdateApplyOutcome, UpdateApplyParams,
     UpdateApplyResult, UpdateApplyServiceResult, UpdateChannel, UpdateCheck, UpdateCheckMode,
     UpdateCheckParams, UpdateCheckResult, UpdateDrain, UpdateDrainParams, UpdateDrainResult,
     UpdatePrepare, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,
     UpdateServiceDiff, UpdateSource, UpdateStatus, UpdateStatusParams, UpdateStatusResult,
-    is_valid_accent_hex, is_valid_blake3_hex, is_valid_command_name, is_valid_method_name,
-    is_valid_service_id, is_valid_sha256_hex, is_valid_topic_pattern, is_valid_update_plan_id,
+    event_topic_matches_service, is_valid_accent_hex, is_valid_blake3_hex, is_valid_command_name,
+    is_valid_config_file, is_valid_event_topic, is_valid_method_name, is_valid_service_id,
+    is_valid_sha256_hex, is_valid_state_key, is_valid_surface_id, is_valid_topic_pattern,
+    is_valid_update_plan_id,
 };
 pub use peer::{
     AuditToken, CallerOrigin, INVALID_AUDIT_TOKEN, MAX_PID_ANCESTRY_HOPS, PeerAuthPolicy,

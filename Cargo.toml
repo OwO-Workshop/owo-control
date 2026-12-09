@@ -42,7 +42,7 @@ owo-cli = { version = "0.1.0", path = "crates/owo-cli" }
 owo-ctl = { version = "0.1.0", path = ".owo-spec/crates/owo-ctl" }
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"

@@ -128,8 +128,8 @@ All payloads are normatively defined by Draft 2020-12 JSON Schemas under [`schem
 2. **`register` (`req`/`res`, Product -> `owod`):**
    - Registers (or updates) a connected product's `service_id` (`^[a-z0-9][a-z0-9_-]{0,31}$`), `version`, `pid`, `capabilities[]`, optional `direct_socket_path` (Pillar 1 standalone fallback), and full **Ability Manifest**:
      - `commands[]`: `{ name, description, input_schema, output_schema, risk_tier, requires_approval }` (Draft 2020-12 schemas; `risk_tier` in `read_only | write | privileged | physical`).
-     - `events[]`: `{ topic, description, payload_schema? }`.
-     - `surfaces[]`: `{ surface, path?, title, description }` (`owo ui <surface>[/<path>]`).
+     - `events[]`: `{ topic, description, payload_schema? }` — open-world `eventTopic` matching `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){1,3}$` with strict namespace ownership (product `X` may only declare and emit `X.*` topics; hub reserves `ctl.*`, `registry.*`, `config.*`).
+     - `surfaces[]`: `{ surface, path?, title, description }` (`owo ui <surface>[/<path>]`) — open-world `surface` matching `^[a-z0-9][a-z0-9_-]{0,31}$`, validated against `{built-ins: config, install, approve} ∪ {verified registered component surfaces}` (from verified drop-in component manifests or live `register`).
 
 ### 6.2 Live Ability Discovery ([`abilities.schema.json`](schemas/abilities.schema.json))
 
@@ -152,10 +152,12 @@ All payloads are normatively defined by Draft 2020-12 JSON Schemas under [`schem
 - **`health.report` (`notify`, Product -> `owod`):** Pushed on state transitions and on the `15 s` heartbeat: `service_id`, `status` (`starting | healthy | degraded | error | stopping`), `version`, `uptime_secs`, `subsystems[]`, optional `heartbeat_age_ms`, `ui_hang_count`, `last_error`.
 - **`health.get` (`req`/`res`, Caller -> `owod`):** Optional `service_id` filter and `probe_live` boolean (`250 ms` live probe). Returns `owod` health plus per-service status (including synthesized `offline` for installed-but-disconnected products).
 
-### 6.5 Live Theme & Config Fan-Out ([`theme-config.schema.json`](schemas/theme-config.schema.json))
+### 6.5 Live Theme, Policy-Gated `config.get` & Config Fan-Out ([`theme-config.schema.json`](schemas/theme-config.schema.json))
 
+- **Open-world `configFile` namespace:** `configFile` matches `^[a-z0-9][a-z0-9_-]{0,31}\.toml$`. `owo.toml` and `mcp-policy.toml` are hub built-ins; any `<service_id>.toml` overlay is validated dynamically against the owning component's signed `config_schema_path` (zero hardcoded central file enum).
 - **`theme.set` (`req`/`res` Caller -> `owod`, `notify` `owod` -> All Products):** Validates `preset` against the 9 canonical presets in `themes/themes.json`, atomically writes `~/.config/owo/owo.toml`, increments `generation`, and fans out `{ preset, follow_system?, accent_hex?, generation, blake3? }` to all connected products.
-- **`config.changed` (`notify`, `owod` -> Subscribed Products):** Emitted by `owod`'s `kqueue` watcher (`2 ms` debounce) with `{ file, generation, blake3, changed_keys[] }`. Products compare `(file, blake3)` against their local Last-Known-Good hash to avoid redundant reloads.
+- **`config.get` (`req`/`res`, Caller -> `owod`):** Policy-gated read of a non-secret `~/.config/owo/<configFile>` (`{ file, key? }`) returning `{ file, generation, blake3, value }` (`RULE-036`-scanned; `mcp-policy.toml` + `CallerOrigin` enforced before returning data). Under Pillar 1 standalone fallback when `owod` is absent, callers read via `owo-config-core` + direct `control.sock`.
+- **`config.changed` / `config.<service_id>.changed` (`notify`, `owod` -> Subscribed Products/Callers):** Emitted by `owod`'s `kqueue` watcher (`2 ms` debounce) with `{ file, generation, blake3, changed_keys[] }`. Per-service `config.<service_id>.changed` notifications allow products and callers to subscribe strictly to a single component's overlay without receiving unrelated config churn (with Pillar 1 fallback to local `owo-config-core` `kqueue` watching + direct `control.sock` when `owod` is absent). Products compare `(file, blake3)` against their local Last-Known-Good hash to avoid redundant reloads.
 
 ### 6.6 Centralized Updates & Graceful Drain ([`update.schema.json`](schemas/update.schema.json))
 
@@ -171,11 +173,21 @@ All payloads are normatively defined by Draft 2020-12 JSON Schemas under [`schem
   4. **Deterministic ordering:** Updates leaf products first (`speak`, `macros`, `print`, `maker`, `harness`), then `mux`, and updates `owod` itself **last** via `hub.draining` + `launchd` bound-FD handoff.
 - **`hub.draining` (`notify`, `owod` -> All Connected Products):** Broadcast by `owod` before self-update or daemon drain (`{ target_version, reason, deadline_ms, reconnect_after_ms, handoff_mode }`) so connected products pause new RPCs and reconnect after `reconnect_after_ms` jitter across the `launchd` bound-FD handoff (`OWOD.md` §2.6 & §3.4).
 
-### 6.7 Lightweight Event Pub/Sub ([`event.schema.json`](schemas/event.schema.json))
+### 6.7 Lightweight Event Pub/Sub & Open-World Namespace Ownership ([`event.schema.json`](schemas/event.schema.json))
 
-- **`event.subscribe` / `event.unsubscribe` (`req`/`res`):** Subscribe/unsubscribe to allowlisted dot-delimited topic patterns (`speak.*`, `mux.session.attention`, `print.job.state`, `macros.trigger`, `hardware.device.hotplug`, `control.approval.staged`, `ctl.evicted`). Both methods share `eventSubscribeParams` and return `eventSubscribeResult` (`{ subscribed: [...] }` with the caller's remaining active topics).
-- **`event.emit` (`notify`, Product -> `owod` -> Subscribers):** Metadata-only event payload **`<= 4_096` bytes** (`4 KiB`). Zero raw transcripts, zero PTY text, zero secrets.
+- **Open-world `eventTopic` & strict namespace ownership:** Every topic matches `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){1,3}$` (or prefix wildcard `<prefix>.*` on subscribe). Product `X` may ONLY emit `X.*` topics declared in its `register.abilities.events[]` (cross-namespace emits fail closed with `UNAUTHORIZED`). The hub reserves `ctl.*`, `registry.*` (e.g. `registry.changed` on drop-in manifest or live registration changes), and `config.*` (e.g. `config.<service_id>.changed`).
+- **`event.subscribe` / `event.unsubscribe` (`req`/`res`):** Subscribe/unsubscribe to open-world dot-delimited topic patterns (e.g. `speak.*`, `mux.session.attention`, `print.job.state`, `registry.changed`, `config.<service_id>.changed`, `ctl.evicted`). **`event.subscribe` is explicitly policy-gated** through `~/.config/owo/mcp-policy.toml` + `CallerOrigin` (unpoliced subscriptions are forbidden; disallowed topics fail closed with `POLICY_DENIED`). Both methods share `eventSubscribeParams` and return `eventSubscribeResult` (`{ subscribed: [...] }` with the caller's remaining active topics).
+- **`event.emit` (`notify`, Product -> `owod` -> Subscribers):** Metadata-only event payload **`<= 4_096` bytes** (`4 KiB`), `RULE-036`-scanned (`SECRET_REJECTED`). Zero raw transcripts, zero PTY text, zero secrets.
 - **`event.lagged` (`notify`, `owod` -> Subscriber):** Emitted when a subscriber's bounded queue drops coalesced/oldest events (`{ dropped_count, next_seq }`).
+
+### 6.8 Retained Live `StateTable` (`state.publish`, `state.get`, `state.watch`, `state.delta`)
+
+`owod` maintains an authoritative in-memory **`StateTable`** (`OWOD.md` §3.1) providing a brokered logical state view across physically isolated per-product runtimes — zero shared disk database:
+
+- **`state.publish` (`req`/`res` or `notify`, Product -> `owod`):** Publishes `{ service_id, key, summary_state?, payload }` where `service_id` MUST match the caller's kernel-authenticated registered `service_id` (strict namespace ownership), `payload` is metadata-only **`<= 4_096` bytes** (`4 KiB`), and `RULE-036`-scanned (`SECRET_REJECTED` on any secret match). Latest-wins per `(service_id, key)`. All entries for a `service_id` are **auto-cleared** on disconnect or `EVFILT_PROC` `NOTE_EXIT`.
+- **Standardized 6-state `summary_state`:** Optional enum `idle | thinking | working | happy | alert | sleeping`, powering live status badges in the One Master UI Shell sidebar (`owo ui`) and `OwO Mux` / `OwO Hardware` indicators.
+- **`state.get` (`req`/`res`, Caller -> `owod`):** Policy-gated (`~/.config/owo/mcp-policy.toml` + `CallerOrigin`) read with optional `{ service_id?, key? }` filter, returning the current retained `StateTable` entries visible to the caller.
+- **`state.watch` (`req`/`res`, Caller -> `owod`) & `state.delta` (`notify`, `owod` -> Watcher):** Policy-gated (`~/.config/owo/mcp-policy.toml` + `CallerOrigin`) subscription with optional `{ service_id?, key? }` filter. `owod` returns an **immediate snapshot** of matching retained entries on subscribe, followed by live **`state.delta`** notifications on every update or eviction (including `{ service_id, key, removed: true }` when cleared on disconnect or `EVFILT_PROC` `NOTE_EXIT`).
 
 ---
 
@@ -185,7 +197,7 @@ All payloads are normatively defined by Draft 2020-12 JSON Schemas under [`schem
 
 | Data Class | Allowed on `owod.sock`? | Authoritative Data Plane | Control-Plane Reference |
 |---|---|---|---|
-| Registration, Ability Manifests, health, theme, config hash, update inventory, lightweight events | **YES** (`<= 256 KiB` cap; events `<= 4 KiB`) | `owod.sock` | Inline JSON |
+| Registration, Ability Manifests, health, theme, config hash / `config.get`, update inventory, retained `StateTable` (`state.*`), lightweight events | **YES** (`<= 256 KiB` cap; events & `state.publish` payloads `<= 4 KiB`) | `owod.sock` | Inline JSON |
 | `command.invoke` arguments & bounded JSON results | **YES** (`<= 256 KiB`) | `owod.sock` (or direct `control.sock` fallback) | Inline JSON |
 | `OwO Mux` PTY byte streams, scrollback, screenshots | **NO** | `owo-mux` PTYs / `0600` cache files | `session_id`, status, or validated path |
 | `OwO Speak` raw audio PCM (`16 kHz f32`) | **NO** | `xpc_shmem` dual-channel SPSC ring | Never referenced |
@@ -204,7 +216,7 @@ All payloads are normatively defined by Draft 2020-12 JSON Schemas under [`schem
 |---|---|---|
 | `MAX_SUN_PATH_BYTES` | `103` B | Fall back to `_CS_DARWIN_USER_TEMP_DIR`, else fail closed |
 | `MAX_FRAME_BYTES` | `262_144` B (`256 KiB`) | Reject before allocation (`FRAME_TOO_LARGE`) + close |
-| `MAX_EVENT_PAYLOAD_BYTES` | `4_096` B (`4 KiB`) | Reject (`FRAME_TOO_LARGE`) |
+| `MAX_EVENT_PAYLOAD_BYTES` / `MAX_STATE_PAYLOAD_BYTES` | `4_096` B (`4 KiB`) | Reject (`FRAME_TOO_LARGE`) |
 | `MAX_JSON_DEPTH` | `64` | Reject before JSON parse (`JSON_DEPTH_EXCEEDED`) + close |
 | `HANDSHAKE_TIMEOUT` | `2 s` | Close socket if `hello` not received |
 | `WRITE_TIMEOUT` | `2 s` | Evict slow consumer |
@@ -212,7 +224,7 @@ All payloads are normatively defined by Draft 2020-12 JSON Schemas under [`schem
 | `MAX_INFLIGHT_REQUESTS` | `32` per direction | Return `TOO_MANY_INFLIGHT` |
 | `MAX_CONNECTIONS` | `64` (+`4` reserved health slots) | Reject excess with `UNAVAILABLE` |
 | Outbound queue: control lane | `32` frames (`req`/`res`/`ping`/`pong`) | Evict peer on overflow |
-| Outbound queue: event lane | `64` frames (`notify`) | Latest-wins coalescing for `theme.set` & `config.changed`; on non-coalescable overflow, best-effort `ctl.evicted` (`reason: "slow_consumer"`) + `shutdown(SHUT_RDWR)` + close |
+| Outbound queue: event lane | `64` frames (`notify`) | Latest-wins coalescing for `theme.set`, `config.changed`, and `state.delta` (per `(service_id, key)`); on non-coalescable overflow, best-effort `ctl.evicted` (`reason: "slow_consumer"`) + `shutdown(SHUT_RDWR)` + close |
 | Rate limits (per peer) | `60 req/s` (burst `120`), `5 approval cards/min` (`64` global pending max) | Return `RATE_LIMITED` |
 
 ---

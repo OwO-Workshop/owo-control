@@ -11,8 +11,8 @@ use owo_config::{
     ConfigFile as OwoConfigFile, ensure_secure_dir, read_secure_string, write_atomic_secure,
 };
 use owo_ctl::{
-    AbilityManifest, AuditToken, ComponentUpdateRecord, ConfigFile, FleetHealthEntry,
-    FleetHealthStatus, HealthReportParams, ProductAbilitiesRecord, ReadinessState, RegisterParams,
+    AbilityManifest, AuditToken, ComponentUpdateRecord, FleetHealthEntry, FleetHealthStatus,
+    HealthReportParams, ProductAbilitiesRecord, ReadinessState, RegisterParams,
     ServiceHealthStatus, ThemePreset, UpdateSource, VerifiedPeer, is_valid_service_id,
     is_valid_topic_pattern,
 };
@@ -236,7 +236,7 @@ pub struct ConfigGeneration {
     pub theme_preset: ThemePreset,
     pub accent_hex: Option<String>,
     pub follow_system: bool,
-    fingerprints: HashMap<ConfigFile, FileEchoFingerprint>,
+    fingerprints: HashMap<OwoConfigFile, FileEchoFingerprint>,
 }
 
 impl Default for ConfigGeneration {
@@ -274,20 +274,20 @@ impl ConfigGeneration {
     ///
     /// Returns `(ConfigFile, generation, blake3_hex)` for every file whose `(ino, mtime, blake3)`
     /// changed since the last scan.
-    pub fn scan_dir_changes(&mut self, config_dir: &Path) -> Vec<(ConfigFile, u64, String)> {
-        let mappings: [(ConfigFile, OwoConfigFile); 8] = [
-            (ConfigFile::OwoToml, OwoConfigFile::Owo),
-            (ConfigFile::MuxToml, OwoConfigFile::Mux),
-            (ConfigFile::SpeakToml, OwoConfigFile::Speak),
-            (ConfigFile::HardwareToml, OwoConfigFile::Hardware),
-            (ConfigFile::MacrosToml, OwoConfigFile::Macros),
-            (ConfigFile::PrintToml, OwoConfigFile::Print),
-            (ConfigFile::MakerToml, OwoConfigFile::Maker),
-            (ConfigFile::McpPolicyToml, OwoConfigFile::McpPolicy),
+    pub fn scan_dir_changes(&mut self, config_dir: &Path) -> Vec<(OwoConfigFile, u64, String)> {
+        let files: [OwoConfigFile; 8] = [
+            OwoConfigFile::Owo,
+            OwoConfigFile::Mux,
+            OwoConfigFile::Speak,
+            OwoConfigFile::Hardware,
+            OwoConfigFile::Macros,
+            OwoConfigFile::Print,
+            OwoConfigFile::Maker,
+            OwoConfigFile::McpPolicy,
         ];
 
         let mut changed = Vec::new();
-        for (ctl_file, cfg_file) in mappings {
+        for cfg_file in files {
             let path = config_dir.join(cfg_file.filename());
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
@@ -305,12 +305,12 @@ impl ConfigGeneration {
                 mtime_nsec: meta.mtime_nsec(),
                 blake3_hex: blake3_hex.clone(),
             };
-            if self.fingerprints.get(&ctl_file) != Some(&fp) {
-                let is_initial = !self.fingerprints.contains_key(&ctl_file);
-                self.fingerprints.insert(ctl_file, fp);
+            if self.fingerprints.get(&cfg_file) != Some(&fp) {
+                let is_initial = !self.fingerprints.contains_key(&cfg_file);
+                self.fingerprints.insert(cfg_file, fp);
                 if !is_initial {
                     self.config_rev = self.config_rev.saturating_add(1);
-                    changed.push((ctl_file, self.config_rev, blake3_hex));
+                    changed.push((cfg_file, self.config_rev, blake3_hex));
                 }
             }
         }

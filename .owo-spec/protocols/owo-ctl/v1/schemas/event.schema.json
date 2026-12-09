@@ -12,18 +12,9 @@
   "$defs": {
     "eventTopic": {
       "type": "string",
-      "enum": [
-        "speak.state.changed",
-        "speak.dictation.committed",
-        "speak.meeting.state",
-        "speak.meeting.detected",
-        "mux.session.attention",
-        "print.job.state",
-        "macros.trigger",
-        "hardware.device.hotplug",
-        "control.approval.staged",
-        "ctl.evicted"
-      ]
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*){1,3}$",
+      "description": "Open-world dot-delimited event topic (2 to 4 segments). Product X may only declare and emit X.* topics listed in register.abilities.events[]; reserved hub prefixes are ctl.*, registry.*, and config.*."
     },
     "topicPattern": {
       "type": "string",

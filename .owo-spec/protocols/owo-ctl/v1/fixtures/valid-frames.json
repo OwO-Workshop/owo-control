@@ -780,6 +780,277 @@
         }
       },
       "frame_hex": "000000b27b2274797065223a22726573222c226964223a32332c226f6b223a747275652c22726573756c74223a7b22636f6d6d616e64223a227072696e742e736c6963655f6d6f64656c222c22736572766963655f6964223a227072696e74222c226475726174696f6e5f6d73223a3432302c226f7574707574223a7b2267636f64655f70617468223a22627261636b65742e67636f64652e336d66222c22657374696d617465645f73656373223a333138307d7d7d"
+    },
+    {
+      "id": "register_open_world_synth_req",
+      "description": "Open-world drop-in product register for custom service_id 'synth' with command, event, and surface",
+      "payload_schema": "hello.schema.json#/$defs/registerParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 23,
+        "method": "register",
+        "params": {
+          "service_id": "synth",
+          "version": "0.1.0",
+          "pid": 51234,
+          "capabilities": [
+            "commands",
+            "events",
+            "state",
+            "ui_surface"
+          ],
+          "abilities": {
+            "commands": [
+              {
+                "name": "synth.ping",
+                "description": "Return synthesizer health and active voice count.",
+                "input_schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {}
+                },
+                "output_schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "voices"
+                  ],
+                  "properties": {
+                    "voices": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                },
+                "risk_tier": "read_only",
+                "requires_approval": false
+              }
+            ],
+            "events": [
+              {
+                "topic": "synth.state.changed",
+                "description": "Emitted when synthesizer engine state changes."
+              }
+            ],
+            "surfaces": [
+              {
+                "surface": "synth",
+                "path": "patch-bay",
+                "title": "OwO Synth",
+                "description": "Open-world drop-in synthesizer UI surface."
+              }
+            ]
+          }
+        }
+      },
+      "frame_hex": "0000030e7b2274797065223a22726571222c226964223a32332c226d6574686f64223a227265676973746572222c22706172616d73223a7b22736572766963655f6964223a2273796e7468222c2276657273696f6e223a22302e312e30222c22706964223a35313233342c226361706162696c6974696573223a5b22636f6d6d616e6473222c226576656e7473222c227374617465222c2275695f73757266616365225d2c226162696c6974696573223a7b22636f6d6d616e6473223a5b7b226e616d65223a2273796e74682e70696e67222c226465736372697074696f6e223a2252657475726e2073796e74686573697a6572206865616c746820616e642061637469766520766f69636520636f756e742e222c22696e7075745f736368656d61223a7b2274797065223a226f626a656374222c226164646974696f6e616c50726f70657274696573223a66616c73652c2270726f70657274696573223a7b7d7d2c226f75747075745f736368656d61223a7b2274797065223a226f626a656374222c226164646974696f6e616c50726f70657274696573223a66616c73652c227265717569726564223a5b22766f69636573225d2c2270726f70657274696573223a7b22766f69636573223a7b2274797065223a22696e7465676572222c226d696e696d756d223a307d7d7d2c227269736b5f74696572223a22726561645f6f6e6c79222c2272657175697265735f617070726f76616c223a66616c73657d5d2c226576656e7473223a5b7b22746f706963223a2273796e74682e73746174652e6368616e676564222c226465736372697074696f6e223a22456d6974746564207768656e2073796e74686573697a657220656e67696e65207374617465206368616e6765732e227d5d2c227375726661636573223a5b7b2273757266616365223a2273796e7468222c2270617468223a2270617463682d626179222c227469746c65223a224f774f2053796e7468222c226465736372697074696f6e223a224f70656e2d776f726c642064726f702d696e2073796e74686573697a657220554920737572666163652e227d5d7d7d7d"
+    },
+    {
+      "id": "config_get_req",
+      "description": "Policy-gated config.get request for dynamic drop-in synth.toml",
+      "payload_schema": "theme-config.schema.json#/$defs/configGetParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 25,
+        "method": "config.get",
+        "params": {
+          "file": "synth.toml"
+        }
+      },
+      "frame_hex": "0000004b7b2274797065223a22726571222c226964223a32352c226d6574686f64223a22636f6e6669672e676574222c22706172616d73223a7b2266696c65223a2273796e74682e746f6d6c227d7d"
+    },
+    {
+      "id": "config_get_res",
+      "description": "Policy-gated config.get response for dynamic drop-in synth.toml",
+      "payload_schema": "theme-config.schema.json#/$defs/configGetResult",
+      "payload_field": "result",
+      "envelope": {
+        "type": "res",
+        "id": 25,
+        "ok": true,
+        "result": {
+          "file": "synth.toml",
+          "generation": 4,
+          "blake3": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "config": {
+            "schema_version": 1,
+            "sample_rate_hz": 48000,
+            "polyphony": 8
+          }
+        }
+      },
+      "frame_hex": "000000dd7b2274797065223a22726573222c226964223a32352c226f6b223a747275652c22726573756c74223a7b2266696c65223a2273796e74682e746f6d6c222c2267656e65726174696f6e223a342c22626c616b6533223a2262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262222c22636f6e666967223a7b22736368656d615f76657273696f6e223a312c2273616d706c655f726174655f687a223a34383030302c22706f6c7970686f6e79223a387d7d7d"
+    },
+    {
+      "id": "config_changed_dynamic_notify",
+      "description": "config.changed notification for dynamic drop-in synth.toml",
+      "payload_schema": "theme-config.schema.json#/$defs/configChangedParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "notify",
+        "method": "config.changed",
+        "seq": 17,
+        "ts_ms": 1765225240000,
+        "params": {
+          "file": "synth.toml",
+          "generation": 5,
+          "blake3": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "changed_keys": [
+            "polyphony"
+          ]
+        }
+      },
+      "frame_hex": "000000e17b2274797065223a226e6f74696679222c226d6574686f64223a22636f6e6669672e6368616e676564222c22736571223a31372c2274735f6d73223a313736353232353234303030302c22706172616d73223a7b2266696c65223a2273796e74682e746f6d6c222c2267656e65726174696f6e223a352c22626c616b6533223a2263636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363222c226368616e6765645f6b657973223a5b22706f6c7970686f6e79225d7d7d"
+    },
+    {
+      "id": "state_publish_req",
+      "description": "Product state.publish request with standardized 6-state summary_state 'working'",
+      "payload_schema": "state.schema.json#/$defs/statePublishParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 27,
+        "method": "state.publish",
+        "params": {
+          "service_id": "synth",
+          "key": "engine.status",
+          "summary_state": "working",
+          "payload": {
+            "active_voices": 4,
+            "preset": "brass_lead"
+          }
+        }
+      },
+      "frame_hex": "000000b37b2274797065223a22726571222c226964223a32372c226d6574686f64223a2273746174652e7075626c697368222c22706172616d73223a7b22736572766963655f6964223a2273796e7468222c226b6579223a22656e67696e652e737461747573222c2273756d6d6172795f7374617465223a22776f726b696e67222c227061796c6f6164223a7b226163746976655f766f69636573223a342c22707265736574223a2262726173735f6c656164227d7d7d"
+    },
+    {
+      "id": "state_get_req",
+      "description": "Policy-gated state.get request filtered by service_id",
+      "payload_schema": "state.schema.json#/$defs/stateGetParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 29,
+        "method": "state.get",
+        "params": {
+          "service_id": "synth"
+        }
+      },
+      "frame_hex": "0000004b7b2274797065223a22726571222c226964223a32392c226d6574686f64223a2273746174652e676574222c22706172616d73223a7b22736572766963655f6964223a2273796e7468227d7d"
+    },
+    {
+      "id": "state_get_res",
+      "description": "Policy-gated state.get response returning retained StateTable entries",
+      "payload_schema": "state.schema.json#/$defs/stateGetResult",
+      "payload_field": "result",
+      "envelope": {
+        "type": "res",
+        "id": 29,
+        "ok": true,
+        "result": {
+          "entries": [
+            {
+              "service_id": "synth",
+              "key": "engine.status",
+              "summary_state": "working",
+              "payload": {
+                "active_voices": 4,
+                "preset": "brass_lead"
+              },
+              "updated_at_unix_ms": 1765225245000
+            }
+          ]
+        }
+      },
+      "frame_hex": "000000d57b2274797065223a22726573222c226964223a32392c226f6b223a747275652c22726573756c74223a7b22656e7472696573223a5b7b22736572766963655f6964223a2273796e7468222c226b6579223a22656e67696e652e737461747573222c2273756d6d6172795f7374617465223a22776f726b696e67222c227061796c6f6164223a7b226163746976655f766f69636573223a342c22707265736574223a2262726173735f6c656164227d2c22757064617465645f61745f756e69785f6d73223a313736353232353234353030307d5d7d7d"
+    },
+    {
+      "id": "state_watch_req",
+      "description": "Policy-gated state.watch subscription request",
+      "payload_schema": "state.schema.json#/$defs/stateWatchParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 31,
+        "method": "state.watch",
+        "params": {
+          "service_id": "synth",
+          "key": "engine.status"
+        }
+      },
+      "frame_hex": "000000637b2274797065223a22726571222c226964223a33312c226d6574686f64223a2273746174652e7761746368222c22706172616d73223a7b22736572766963655f6964223a2273796e7468222c226b6579223a22656e67696e652e737461747573227d7d"
+    },
+    {
+      "id": "state_watch_res",
+      "description": "Policy-gated state.watch response with immediate snapshot",
+      "payload_schema": "state.schema.json#/$defs/stateWatchResult",
+      "payload_field": "result",
+      "envelope": {
+        "type": "res",
+        "id": 31,
+        "ok": true,
+        "result": {
+          "subscribed": true,
+          "snapshot": [
+            {
+              "service_id": "synth",
+              "key": "engine.status",
+              "summary_state": "working",
+              "payload": {
+                "active_voices": 4,
+                "preset": "brass_lead"
+              },
+              "updated_at_unix_ms": 1765225245000
+            }
+          ]
+        }
+      },
+      "frame_hex": "000000e87b2274797065223a22726573222c226964223a33312c226f6b223a747275652c22726573756c74223a7b2273756273637269626564223a747275652c22736e617073686f74223a5b7b22736572766963655f6964223a2273796e7468222c226b6579223a22656e67696e652e737461747573222c2273756d6d6172795f7374617465223a22776f726b696e67222c227061796c6f6164223a7b226163746976655f766f69636573223a342c22707265736574223a2262726173735f6c656164227d2c22757064617465645f61745f756e69785f6d73223a313736353232353234353030307d5d7d7d"
+    },
+    {
+      "id": "state_delta_notify",
+      "description": "Live state.delta update notification from owod StateTable",
+      "payload_schema": "state.schema.json#/$defs/stateDeltaParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "notify",
+        "method": "state.delta",
+        "seq": 18,
+        "ts_ms": 1765225250000,
+        "params": {
+          "service_id": "synth",
+          "key": "engine.status",
+          "removed": false,
+          "summary_state": "happy",
+          "payload": {
+            "active_voices": 0,
+            "preset": "brass_lead"
+          },
+          "updated_at_unix_ms": 1765225250000
+        }
+      },
+      "frame_hex": "000000fc7b2274797065223a226e6f74696679222c226d6574686f64223a2273746174652e64656c7461222c22736571223a31382c2274735f6d73223a313736353232353235303030302c22706172616d73223a7b22736572766963655f6964223a2273796e7468222c226b6579223a22656e67696e652e737461747573222c2272656d6f766564223a66616c73652c2273756d6d6172795f7374617465223a226861707079222c227061796c6f6164223a7b226163746976655f766f69636573223a302c22707265736574223a2262726173735f6c656164227d2c22757064617465645f61745f756e69785f6d73223a313736353232353235303030307d7d"
+    },
+    {
+      "id": "state_delta_removed_notify",
+      "description": "Live state.delta removal notification emitted on disconnect or NOTE_EXIT",
+      "payload_schema": "state.schema.json#/$defs/stateDeltaParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "notify",
+        "method": "state.delta",
+        "seq": 19,
+        "ts_ms": 1765225255000,
+        "params": {
+          "service_id": "synth",
+          "key": "engine.status",
+          "removed": true,
+          "updated_at_unix_ms": 1765225255000
+        }
+      },
+      "frame_hex": "000000af7b2274797065223a226e6f74696679222c226d6574686f64223a2273746174652e64656c7461222c22736571223a31392c2274735f6d73223a313736353232353235353030302c22706172616d73223a7b22736572766963655f6964223a2273796e7468222c226b6579223a22656e67696e652e737461747573222c2272656d6f766564223a747275652c22757064617465645f61745f756e69785f6d73223a313736353232353235353030307d7d"
     }
   ]
 }

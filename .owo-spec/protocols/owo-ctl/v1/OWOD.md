@@ -117,9 +117,10 @@ When `dev.constdecimalserrno.owod` is not bootstrapped in `launchd`:
 | `EVFILT_READ` | `owod.sock` FD, `ui.sock` FD, optional ephemeral `127.0.0.1:0` TCP FD | Instant `< 5 ms` non-blocking `accept()` (`QOS_CLASS_USER_INITIATED`) |
 | `EVFILT_READ` | Connected peer & UI stream FDs | Incremental `u32 BE` frame decode (`FrameDecoder`) / HTTP-over-UDS parse |
 | `EVFILT_WRITE` | Connected stream FDs (armed only when outbound queue non-empty) | Non-blocking flush; `EV_DISABLE` immediately when drained; evict on `WRITE_TIMEOUT` (`2 s`) |
-| `EVFILT_VNODE` | `~/.config/owo/` dir FD (`O_EVTONLY \| O_DIRECTORY \| O_NOFOLLOW \| O_CLOEXEC`) | `< 5 ms` hot reload with `2 ms` trailing debounce + `(ino, mtime, blake3)` echo suppression (`QOS_CLASS_UTILITY`) |
+| `EVFILT_VNODE` | `~/.config/owo/` dir FD (`O_EVTONLY \| O_DIRECTORY \| O_NOFOLLOW \| O_CLOEXEC`) | `< 5 ms` hot reload with `2 ms` trailing debounce + `(ino, mtime, blake3)` echo suppression (`QOS_CLASS_UTILITY`), emitting `config.changed` and per-service `config.<service_id>.changed` |
+| `EVFILT_VNODE` | `$(brew --prefix)/share/owo/components/` dir FD + LaunchServices / `.app` bundle `Contents/Resources/owo-component.json` manifests (`O_EVTONLY \| O_NOFOLLOW \| O_CLOEXEC`) | Live drop-in component discovery emitting `registry.changed` so `owo mcp` refreshes `tools/list` and the Master UI shell updates its sidebar live (`QOS_CLASS_UTILITY`) |
 | `EVFILT_SIGNAL` | `SIGTERM`, `SIGINT`, `SIGHUP` (masked via `pthread_sigmask`) | Deterministic graceful drain / config reload inside the reactor |
-| `EVFILT_PROC` | Registered peer PIDs (`NOTE_EXIT`) | Instant dead-peer reaping without waiting for `45 s` `LIVENESS_TIMEOUT` |
+| `EVFILT_PROC` | Registered peer PIDs (`NOTE_EXIT`) | Instant dead-peer reaping and automatic `StateTable` cleanup (emitting `state.delta` with `removed: true`) without waiting for `45 s` `LIVENESS_TIMEOUT` |
 | `EVFILT_USER` | `WAKE_IDENT` | Completion wakeups from bounded `QOS_CLASS_USER_INITIATED` worker pool (4 threads) running blocking helpers (`owo-fetch`, `codesign`, `tccutil`) so the reactor never blocks |
 | `EVFILT_TIMER` | `IDLE_IDENT` (`EV_ONESHOT`, default `120_000 ms`) | Armed **only** when `active_peers == 0 && active_ui_sessions == 0 && active_loopback_tcp == false`; deleted (`EV_DELETE`) on any `accept()` |
 
@@ -179,20 +180,21 @@ Every OwO product MUST treat `owod` as strictly optional:
 
 ### 3.1 Authoritative In-Memory State (Zero Crash-Corruptible `running.json`)
 
-`owod` keeps all live fleet state strictly in memory across five authoritative tables (100% reconstructed via `hello` + `register` on restart):
+`owod` keeps all live fleet state strictly in memory across six authoritative tables (100% reconstructed via `hello` + `register` + drop-in component manifests on restart):
 
 | Table | Key | Contents & Source of Truth |
 |---|---|---|
-| **`Registry`** | `service_id` | Live connection handle, kernel-attested `VerifiedPeer` (`euid`, `egid`, `pid`, `pidversion`, `audit_token`, `code_signing` [`signing_identifier`, `team_identifier`], `origin`), `version`, `instance_id`, `direct_socket_path`, `capabilities[]`, and live `AbilityManifest` (`commands[]`, `events[]`, `surfaces[]`). |
-| **`HealthTable`** | `service_id` | Latest `health.report` (`status`: `starting \| healthy \| degraded \| error \| stopping`, `uptime_secs`, `subsystems[]`, `heartbeat_age_ms`, `ui_hang_count`, `last_error`), merged with LaunchServices `OwOComponent` discovery to synthesize `offline` for installed-but-stopped products. |
-| **`ConfigGeneration`** | `file` (`ConfigFile`) | Monotonic `config_rev: u64`, per-file `blake3` digest, and active `theme_preset` (`themes/themes.json` 9-preset enum) maintained by `owod`'s `EVFILT_VNODE` watcher on `~/.config/owo/`. |
+| **`Registry`** | `service_id` | Live connection handle, kernel-attested `VerifiedPeer` (`euid`, `egid`, `pid`, `pidversion`, `audit_token`, `code_signing` [`signing_identifier`, `team_identifier`], `origin`), `version`, `instance_id`, `direct_socket_path`, `capabilities[]`, live `AbilityManifest` (`commands[]`, `events[]`, `surfaces[]`), and verified drop-in component manifest metadata (`Contents/Resources/owo-component.json` / `share/owo/components/<service_id>.json`, watched via `EVFILT_VNODE` -> `registry.changed`). |
+| **`HealthTable`** | `service_id` | Latest `health.report` (`status`: `starting \| healthy \| degraded \| error \| stopping`, `uptime_secs`, `subsystems[]`, `heartbeat_age_ms`, `ui_hang_count`, `last_error`), merged with verified drop-in component manifest discovery to synthesize `offline` for installed-but-stopped products. |
+| **`ConfigGeneration`** | `file` (`^[a-z0-9][a-z0-9_-]{0,31}\.toml$`) | Monotonic `config_rev: u64`, per-file `blake3` digest, and active `theme_preset` (`themes/themes.json` 9-preset enum) maintained by `owod`'s `EVFILT_VNODE` watcher on `~/.config/owo/`. Backs policy-gated `config.get` and per-service `config.<service_id>.changed` fan-out (with dynamic validation against each component's signed `config_schema_path`). |
 | **`UpdateInventory`** | `service_id` | Zone B1 zero-network inventory: `installed_version`, last explicit check metadata (`available_version?`, `checked_at_unix_ms?`, `source: "owo-fetch" \| "homebrew" \| "none"`), and live `readiness` (`ready \| busy \| draining`, `busy_reason?`). |
-| **`EventBus`** | `topic` / `conn_id` | Allowlisted topic subscriptions (`event.subscribe`), bounded 64-frame per-subscriber event lane, latest-wins coalescing for `theme.set` and `config.changed`, and `event.lagged` drop counters. |
+| **`EventBus`** | `topic` / `conn_id` | Open-world pattern-validated topic subscriptions (`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){1,3}$`, strict namespace ownership: product `X` emits only declared `X.*`, hub reserves `ctl.*`, `registry.*`, `config.*`), policy-gated on `event.subscribe` via `mcp-policy.toml` + `CallerOrigin`, bounded 64-frame per-subscriber event lane, latest-wins coalescing for `theme.set`, `config.changed`, and `state.delta`, and `event.lagged` drop counters. |
+| **`StateTable`** | `(service_id, key)` | Retained live metadata-only state entries (`summary_state?` in `idle \| thinking \| working \| happy \| alert \| sleeping`, `payload <= 4_096` B `RULE-036`-scanned, latest-wins per `(service_id, key)`), populated via `state.publish`, auto-cleared on disconnect or `EVFILT_PROC` `NOTE_EXIT` (emitting `state.delta` with `removed: true`), and exposed via policy-gated `state.get` and `state.watch` (`mcp-policy.toml` + `CallerOrigin`). |
 
 ### 3.2 `abilities.get` Aggregation & Optional Offline Schema Cache
 
 - **Live products (`online: true`):** `owod` returns the exact `AbilityManifest` last registered by each connected product via `register` (`hello.schema.json#/$defs/registerParams`), including `version`, kernel-verified `pid`, `capabilities[]`, `commands[]`, `events[]`, and `surfaces[]`.
-- **Installed-but-stopped products (`include_offline: true`):** `owod` MAY merge cached manifests for installed LaunchServices `OwOComponent` products whose daemon is not currently connected, read from `0600` non-symlink files at `~/Library/Application Support/owo/cache/abilities/<service_id>.json` (written atomically by `owod` on each valid `register`, validated against `abilities.schema.json`). Offline entries MUST set `"online": false` and omit `pid`. These cached manifests also power offline **`owo <service> --help`** and **`owo <service> <action> --help`** when the owning service (or `owod` itself) is stopped.
+- **Installed-but-stopped products (`include_offline: true`):** `owod` MAY merge cached manifests for installed drop-in component products (`Contents/Resources/owo-component.json` / `share/owo/components/<service_id>.json`) whose daemon is not currently connected, read from `0600` non-symlink files at `~/Library/Application Support/owo/cache/abilities/<service_id>.json` (written atomically by `owod` on each valid `register`, validated against `abilities.schema.json`). Offline entries MUST set `"online": false` and omit `pid`. These cached manifests also power offline **`owo <service> --help`** and **`owo <service> <action> --help`** when the owning service (or `owod` itself) is stopped.
 - **Single-service filter:** When `params.service_id` is supplied, `owod` returns at most one record matching that `service_id` (or an empty `products: []` array if unknown/offline and `include_offline: false`).
 
 ### 3.3 `command.invoke` Routing, `mcp-policy.toml` & Pillar 5 Micro-Approvals
@@ -210,6 +212,7 @@ Every `command.invoke` request (`command.schema.json`) executes this exact fail-
    - **`allow` / `read-only` (matching `risk_tier == read_only`):** Proceed to forward.
 5. **Forward & bound response:** Forward `command.invoke` over the target product's persistent `owod.sock` connection using an even daemon-initiated `req.id` (`2, 4, 6, ...`), bounded by `timeout_ms` (default `2_500 ms`, cap `30_000 ms`; long jobs such as 3D slicing return a `job_id` immediately and report progress via `event.emit`). Scan response for secrets (`RULE-036`), enforce `<= 262_144` B, and return `CommandInvokeResult` (`{ command, service_id, duration_ms, output }`).
 6. **Redacted audit & live console publish:** Append a redacted JSONL entry (`ts_ms`, `pid`, `pidversion`, `signing_id`, `origin`, `command`, `decision`, `approval_state`, `duration_ms`, `ok`, `error_code?`, `bytes`) to `~/Library/Application Support/owo/mcp/audit.jsonl` (`0600`) and push a redacted summary frame to the `owo ui` Control Console ring buffer (§4.2).
+7. **Policy-gated brokered reads & unified approval store:** `state.get`, `state.watch`, `config.get`, and `event.subscribe` MUST pass through the exact same `~/.config/owo/mcp-policy.toml` + `CallerOrigin` + `RULE-036` gate before returning state, config, or event streams (closing any unpoliced subscription path). Staged Pillar 5 Micro-Approval Cards are persisted in the single hub-owned `~/Library/Application Support/owo/approvals/` store (`0700`/`0600`, with Pillar 1 per-product fallback when `owod` is absent).
 
 ### 3.4 Centralized Update Orchestration (`update.check`, `update.prepare`, `update.drain`, `update.apply`, `hub.draining`)
 
@@ -253,7 +256,7 @@ All OwO product updates flow through `owo-control` / `owod` via one unified `owo
 
 #### Normative Orchestration Invariants
 1. **Version & Channel Diff (`update.check`):**
-   - Aggregates live registered versions from every connected product (`register`/`health.report`) plus installed-but-stopped binaries discovered on disk via LaunchServices `OwOComponent` metadata.
+   - Aggregates live registered versions from every connected product (`register`/`health.report`) plus installed-but-stopped binaries discovered on disk via verified drop-in component manifests (`Contents/Resources/owo-component.json` and `share/owo/components/<service_id>.json`).
    - Compares against the configured channel (`release` | `homebrew` | optional local `dev` `.play-kit` manifest) and returns per-service `diffs[]` (`current_version`, `target_version`, `channel`, `sha256`, `requires_restart`, `blocked_reason?`).
    - `mode: "cached"` is pure Zone B1 (zero network); `mode: "explicit_user"` delegates strictly to one-shot Zone B2 `owo-fetch` + Zone B3 offline verification on explicit human action (never background-polled).
 2. **Pillar 5 Confirmation Gate (`update.apply`):**
@@ -299,21 +302,24 @@ All OwO product updates flow through `owo-control` / `owod` via one unified `owo
 |---|---|
 | `initialize` | Connects to `owod.sock` (`role: "client"`, `hello`), subscribes to registry/ability updates. |
 | `tools/list` | Calls `abilities.get` (`include_offline: false`), filters by `--service <id>` or `--profile {dev,maker,hardware}` and `mcp-policy.toml` visibility, and maps each `CommandSpec` `<service_id>.<action>` to canonical underscore MCP wire name **`owo_<service_id>_<action>`** (`inputSchema` = `CommandSpec.input_schema`). |
-| `notifications/tools/list_changed` | Emitted automatically on stdout whenever `owod` notifies that a product registered, disconnected, or updated its `AbilityManifest` (including `owo-hw-broker` USB/HID hotplug). |
+| `notifications/tools/list_changed` | Emitted automatically on stdout whenever `owod` emits `registry.changed` (product registered, disconnected, updated its `AbilityManifest`, drop-in component manifest added/removed, or `owo-hw-broker` USB/HID hotplug). |
 | `tools/call` | Translates `owo_<service_id>_<action>` -> `command.invoke` (`{ command: "<service_id>.<action>", arguments, approval_token? }`). `owod` executes single-point `mcp-policy.toml`, PTY-ancestry, and Pillar 5 Micro-Approval gating. On `APPROVAL_REQUIRED`, `owo mcp` returns a structured tool result containing `approval_id` and `owo ui approve` guidance. |
 
-**Standalone fallback (Pillar 1):** If `owod.sock` is absent or unreachable, `owo mcp` falls back seamlessly to direct OS-native LaunchServices discovery + per-service `0600` `control.sock` Service RPC v1 (`service/describe` + `tools/call`) with local `mcp-policy.toml` enforcement.
+**Standalone fallback (Pillar 1):** If `owod.sock` is absent or unreachable, `owo mcp` falls back seamlessly to direct drop-in component manifest discovery (`Contents/Resources/owo-component.json` + `share/owo/components/<service_id>.json`) + per-service `0600` `control.sock` Service RPC v1 (`service/describe` + `tools/call`) with local `mcp-policy.toml` enforcement.
 
-### 4.2 `owo ui` — Warm `ui.sock` Attachment, Instant Fan-Out & Control Console
+### 4.2 `owo ui` — One Master UI Shell, Warm `ui.sock` Attachment & Control Console
 
-#### Warm `ui.sock` Attachment & Zero-Lock-In Loopback
+#### One Master UI Shell, `ui_surface.bundle_dir` Mounting & Warm `ui.sock` Attachment
 1. **Inside `OwO Mux.app` (0 TCP ports):** `OwO Mux`'s `WKURLSchemeHandler` (`owo-ui://`) connects directly to `owod`'s `launchd`-managed `ui.sock` (`0600` `AF_UNIX`). This eliminates cold `owo ui serve-socket` subprocess spawning and `40 ms` readiness polling.
    - **Peer auth upgrade:** Replaces the legacy `peer.pid == parent_id()` orchestrate check (which fails under PID 1 `launchd`) with `peer.pid == registered_mux_pid` verified via `LOCAL_PEERTOKEN` + offline `Security.framework` + `is_pid_descendant_of()` anti-PTY check.
-2. **Launcher routing (`owo ui <surface>[/<path>]`):** `owo ui` connects to `owod.sock`.
-   - If `OwO Mux` is registered (and `--browser` was not passed), `owod` pushes `command.invoke` (`mux.open_ui_surface`, `{ surface, path }`) over Mux's live `owod.sock` stream — eliminating `owo-mux ctl ui open` subprocess spawns and `15 ms` wait loops.
+2. **One Master UI Shell routing (`owo ui` & `owo ui <surface>[/<path>]`):** `owo ui` connects to `owod.sock`.
+   - **`owo ui` (no args)** opens the single unified **OwO Master UI Shell** whose sidebar/navigation is dynamically populated from verified drop-in component manifests (`Contents/Resources/owo-component.json` and `share/owo/components/<service_id>.json`) paired with live `StateTable` 6-state badges (`state.watch` / `state.delta`: `idle | thinking | working | happy | alert | sleeping`) and updated live on `registry.changed`.
+   - **`owo ui <surface>[/<path>]`** validates `<surface>` against open-world `{built-ins: config, install, approve} ∪ {verified registered component surfaces matching ^[a-z0-9][a-z0-9_-]{0,31}$}` (failing closed on unknown/unregistered surfaces) and deep-links directly into that mounted panel/route inside the Master UI Shell.
+   - **Dynamic component panel mounting (`ui_surface.bundle_dir`):** `owod` / `owo-control` is the sole UI host, mounting each installed component's verified `ui_surface.bundle_dir` (non-symlink, inside the signed `.app` bundle or verified Homebrew prefix) as a panel/route inside the Master UI Shell under strict CSP — zero product-private web servers.
+   - If `OwO Mux` is registered (and `--browser` was not passed), `owod` pushes `command.invoke` (`mux.open_ui_surface`, `{ surface?, path? }`) over Mux's live `owod.sock` stream — eliminating subprocess spawns and `15 ms` wait loops.
    - Otherwise (outside `OwO Mux` or with `--browser`), `owod` lazily binds an ephemeral `127.0.0.1:0` loopback socket inside its `kqueue` reactor guarded by `ui_guard.rs` (`Origin`/`Host` loopback allowlist, per-session 32-hex `X-OwO-Token`, `64 KiB` body / `64` JSON depth caps), returns the URL in `< 2 ms`, and closes the TCP listener on `/api/bye` or idle timeout (returning to **0 TCP ports**).
    - If `owod` is absent/unreachable, `owo ui` falls back to its in-process `UiLoopbackServer` (Pillar 1).
-3. **Instant Theme & Config Fan-Out:** Changing `[theme].preset` or any `~/.config/owo/*.toml` file via `owo ui` invokes `theme.set` or atomic `owo-config-core` write inside `owod`, which fans out `theme.set` / `config.changed` to all connected products and open WebViews in `< 5 ms` without probing 6 per-product sockets.
+3. **Instant Theme & Config Fan-Out:** Changing `[theme].preset` or any `~/.config/owo/<configFile>` via `owo ui` invokes `theme.set` or atomic `owo-config-core` write inside `owod`, which fans out `theme.set` / `config.changed` / `config.<service_id>.changed` to all connected products and open WebViews in `< 5 ms` without probing per-product sockets.
 
 #### Built-in Control Console / Mini-Terminal Panel (`owo ui config`)
 
@@ -322,7 +328,7 @@ The OwO Control view (`owo ui config`) MUST include a built-in **Control Console
 1. **Default Mode — Live Command I/O Stream:**
    - Streams a live, redacted control-plane feed of `owo-ctl/v1` commands and responses flowing through `owod`, backed by a bounded in-memory ring buffer in `owod` (default `256` entries; zero plaintext argument persistence on disk) delivered to `owo ui` over `ui.sock` (or the authenticated loopback session).
    - Every stream row displays:
-     - `ts_ms` (wall/monotonic timestamp), `req_id`, and `method` (`command.invoke`, `abilities.get`, `health.get`, `theme.set`, `config.changed`, `update.status`, `update.check`, `update.prepare`, `update.drain`, `update.apply`, `hub.draining`, `register`).
+     - `ts_ms` (wall/monotonic timestamp), `req_id`, and `method` (`command.invoke`, `abilities.get`, `health.get`, `state.publish`, `state.get`, `state.watch`, `config.get`, `theme.set`, `config.changed`, `update.status`, `update.check`, `update.prepare`, `update.drain`, `update.apply`, `hub.draining`, `register`).
      - Target `service_id` and namespaced `command` (e.g. `mux.open_session`, `speak.health`, `print.status`).
      - `caller_origin` badge (`HumanUi`, `LocalCli`, `AgentMcp`, `Product`, `PtyDescendant`).
      - Latency (`duration_ms`), outcome (`ok` or stable error `code`), and `approval_state` (`direct` | `staged` | `approved` | `denied`).
@@ -345,7 +351,10 @@ The OwO Control view (`owo ui config`) MUST include a built-in **Control Console
 |---|---|---|
 | `owo <service> <action> [--flag val] [--args '<json>'] [--approval-token <apr_...>] [--timeout-ms <n>] [--no-start] [--json]` | `abilities.get` (coerce flags from `CommandSpec.input_schema`) -> `command.invoke` | Direct `0600` `control.sock` `service/describe` + `tools/call` with local fail-closed `mcp-policy.toml` + on-disk `approvals/apr_*.json`; optional cold-start activation if installed-but-stopped unless `--no-start` ([`products/owo-control.md` §3b](../../../products/owo-control.md#3b-one-cli-dynamic-dispatch-cold-start-fallback--libexec-layout-normative)) |
 | `owo <service> --help` / `owo <service> <action> --help` | `abilities.get` (`include_offline: true`) -> generated flag/action help | Direct `0600` `control.sock` `service/describe`, else `0600` non-symlink offline cache `~/Library/Application Support/owo/cache/abilities/<service_id>.json` |
-| `owo abilities [--service <id>] [--offline] [--json]` | `abilities.get` | LaunchServices `OwOComponent` discovery + direct `0600` `control.sock` Service RPC v1 `service/describe` (+ offline cache with `--offline`) |
+| `owo abilities [--service <id>] [--offline] [--json]` | `abilities.get` | Drop-in component manifest discovery (`owo-component.json` / `share/owo/components/`) + direct `0600` `control.sock` Service RPC v1 `service/describe` (+ offline cache with `--offline`) |
+| `owo state get [--service <id>] [--key <k>] [--json]` | `state.get` (policy-gated `StateTable` read) | Direct `0600` `control.sock` status probe per discovered component when `owod` is absent |
+| `owo state watch [--service <id>] [--key <k>] [--json]` | `state.watch` (immediate snapshot + live `state.delta` stream, incl. `removed: true` on `NOTE_EXIT`) | Plain-English diagnostic noting `owod` is required for cross-product live watch |
+| `owo state query "<SQL>" [--json]` | `state.get` -> read-only SQL over an ephemeral `:memory:` SQLite projection materialized on demand (zero persistent DB / zero WAL `-shm` locking) | Materializes `:memory:` projection from direct `control.sock` status probes when `owod` is absent |
 | `owo health [--service <id>] [--probe-live] [--json]` | `health.get` | Direct `0600` `control.sock` `ping` + `health` (`250 ms` probe timeout) |
 | `owo run <service>.<command> [--args '<json>'] [--approval-token <apr_...>] [--timeout-ms <n>] [--json]` | `command.invoke` (explicit/scriptable alias for `owo <service> <action>`) | Direct `0600` `control.sock` `tools/call` with local fail-closed `mcp-policy.toml` + on-disk `approvals/apr_*.json` check |
 | `owo update [--check] [<service>...] [--channel release\|homebrew\|dev] [--dry-run] [--yes] [--force] [--json]` | `update.check` / `update.apply` (orchestrates `update.prepare`, `update.drain`, `hub.draining`) | Direct Zone B2 `owo-fetch` + Zone B3 offline verifier + per-service `control.sock` drain fallback when `owod` is absent |

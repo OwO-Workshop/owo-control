@@ -28,6 +28,11 @@
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
     },
+    "surfaceId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "Open-world UI surface identifier (built-ins config/install/approve or any verified component surface)."
+    },
     "riskTier": {
       "type": "string",
       "enum": ["read_only", "write", "privileged", "physical"]
@@ -67,10 +72,7 @@
       "additionalProperties": false,
       "required": ["topic", "description"],
       "properties": {
-        "topic": {
-          "type": "string",
-          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*){1,3}$"
-        },
+        "topic": { "$ref": "event.schema.json#/$defs/eventTopic" },
         "description": {
           "type": "string",
           "minLength": 1,
@@ -87,21 +89,7 @@
       "additionalProperties": false,
       "required": ["surface", "title", "description"],
       "properties": {
-        "surface": {
-          "type": "string",
-          "enum": [
-            "config",
-            "mux",
-            "speak",
-            "hardware",
-            "macros",
-            "maker",
-            "harness",
-            "install",
-            "approve",
-            "print"
-          ]
-        },
+        "surface": { "$ref": "#/$defs/surfaceId" },
         "path": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*$",
