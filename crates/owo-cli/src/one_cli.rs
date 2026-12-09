@@ -15,9 +15,9 @@ use owo_ctl::{
 use serde_json::{Map, Value};
 
 use crate::ctl_client::{
-    OWOD_CONNECT_TIMEOUT, OwodClientConfig, OwodOutcome, fallback_abilities, fallback_health,
-    fallback_invoke, format_ctl_error, owod_abilities_get, owod_command_invoke, owod_health_get,
-    read_cached_ability,
+    OWOD_CONNECT_TIMEOUT, OwodClientConfig, OwodOutcome, abilities_result_to_value,
+    fallback_abilities, fallback_health, fallback_invoke, format_ctl_error, owod_abilities_get,
+    owod_command_invoke, owod_health_get, read_cached_ability,
 };
 use crate::discovery::{DiscoveredApp, discover_app_bundles};
 use crate::schema_cli::{
@@ -123,7 +123,8 @@ pub fn run_abilities_command(ctx: &OneCliContext, args: &[String]) -> Result<Str
     };
 
     if as_json {
-        let text = serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?;
+        let val = abilities_result_to_value(&result);
+        let text = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
         Ok(format!("{text}\n"))
     } else {
         Ok(render_abilities_text(&result))

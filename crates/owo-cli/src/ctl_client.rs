@@ -218,11 +218,11 @@ pub fn owod_abilities_get(
         map.insert("include_offline".into(), Value::Bool(true));
     }
     match client.call("abilities.get", map) {
-        Ok(res_map) => match serde_json::from_value::<AbilitiesGetResult>(Value::Object(res_map)) {
-            Ok(parsed) => OwodOutcome::Ok(parsed),
-            Err(e) => OwodOutcome::FailClosed(CtlError::InvalidFrame(format!(
-                "invalid abilities.get result: {e}"
-            ))),
+        Ok(res_map) => match parse_abilities_result(&Value::Object(res_map)) {
+            Some(parsed) => OwodOutcome::Ok(parsed),
+            None => OwodOutcome::FailClosed(CtlError::InvalidFrame(
+                "invalid abilities.get result".into(),
+            )),
         },
         Err(err) => classify_ctl_error(err),
     }
@@ -314,7 +314,7 @@ pub fn read_cached_ability(runtime_dir: &Path, service_id: &str) -> Option<Produ
         .join(format!("{service_id}.json"));
     let (raw, _fp) = read_secure_string(&path).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
-    let mut record: ProductAbilitiesRecord = serde_json::from_value(val).ok()?;
+    let mut record = parse_product_record(&val)?;
     if record.service_id != service_id {
         return None;
     }
@@ -343,7 +343,7 @@ pub fn read_all_cached_abilities(runtime_dir: &Path) -> Vec<ProductAbilitiesReco
         let Ok(val) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        let Ok(mut record) = serde_json::from_value::<ProductAbilitiesRecord>(val) else {
+        let Some(mut record) = parse_product_record(&val) else {
             continue;
         };
         record.online = false;
@@ -354,6 +354,141 @@ pub fn read_all_cached_abilities(runtime_dir: &Path) -> Vec<ProductAbilitiesReco
     }
     out.sort_by(|a, b| a.service_id.cmp(&b.service_id));
     out
+}
+
+/// Converts [`AbilitiesGetResult`] into a `serde_json::Value` without monomorphizing full
+/// `owo-ctl` serde serializers inside the `< 2 MiB` `owo` CLI binary.
+#[must_use]
+pub fn abilities_result_to_value(res: &AbilitiesGetResult) -> Value {
+    let products: Vec<Value> = res
+        .products
+        .iter()
+        .map(|p| {
+            let commands: Vec<Value> = p
+                .abilities
+                .commands
+                .iter()
+                .map(|c| {
+                    let tier = match c.risk_tier {
+                        RiskTier::ReadOnly => "read_only",
+                        RiskTier::Write => "write",
+                        RiskTier::Privileged => "privileged",
+                        RiskTier::Physical => "physical",
+                        _ => "write",
+                    };
+                    json!({
+                        "name": c.name,
+                        "description": c.description,
+                        "input_schema": c.input_schema,
+                        "output_schema": c.output_schema,
+                        "risk_tier": tier,
+                        "requires_approval": c.requires_approval,
+                    })
+                })
+                .collect();
+            let mut obj = json!({
+                "service_id": p.service_id,
+                "version": p.version,
+                "online": p.online,
+                "capabilities": p.capabilities,
+                "abilities": {
+                    "commands": commands,
+                    "events": [],
+                    "surfaces": [],
+                }
+            });
+            if let Some(pid) = p.pid
+                && let Some(m) = obj.as_object_mut()
+            {
+                m.insert("pid".into(), Value::from(pid));
+            }
+            obj
+        })
+        .collect();
+    json!({ "products": products })
+}
+
+fn parse_abilities_result(val: &Value) -> Option<AbilitiesGetResult> {
+    let arr = val.get("products")?.as_array()?;
+    let mut products = Vec::with_capacity(arr.len());
+    for item in arr {
+        products.push(parse_product_record(item)?);
+    }
+    Some(AbilitiesGetResult { products })
+}
+
+fn parse_product_record(val: &Value) -> Option<ProductAbilitiesRecord> {
+    let obj = val.as_object()?;
+    let service_id = obj.get("service_id")?.as_str()?.to_string();
+    let version = obj.get("version")?.as_str()?.to_string();
+    let online = obj.get("online")?.as_bool()?;
+    let pid = obj
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let capabilities = obj
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let abilities_obj = obj.get("abilities")?.as_object()?;
+    let commands = abilities_obj
+        .get("commands")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(parse_command_spec)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Some(ProductAbilitiesRecord {
+        service_id,
+        version,
+        online,
+        pid,
+        capabilities,
+        abilities: AbilityManifest {
+            commands,
+            events: Vec::new(),
+            surfaces: Vec::new(),
+        },
+    })
+}
+
+fn parse_command_spec(val: &Value) -> Option<CommandSpec> {
+    let obj = val.as_object()?;
+    let name = obj.get("name")?.as_str()?.to_string();
+    let description = obj.get("description")?.as_str()?.to_string();
+    let input_schema = obj.get("input_schema")?.as_object()?.clone();
+    let output_schema = obj
+        .get("output_schema")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let risk_tier = match obj.get("risk_tier").and_then(Value::as_str) {
+        Some("read_only") => RiskTier::ReadOnly,
+        Some("write") => RiskTier::Write,
+        Some("privileged") => RiskTier::Privileged,
+        Some("physical") => RiskTier::Physical,
+        _ => return None,
+    };
+    let requires_approval = obj
+        .get("requires_approval")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(CommandSpec {
+        name,
+        description,
+        input_schema,
+        output_schema,
+        risk_tier,
+        requires_approval,
+    })
 }
 
 /// Converts a legacy Service RPC v1 `ServiceDescribeResult` into a [`ProductAbilitiesRecord`].
