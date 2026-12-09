@@ -943,7 +943,7 @@ fn manifest_ui_surface_bundle_dir_mounts_hardware_and_arbitrary_components_fail_
     assert_eq!(js_st, 200);
     assert!(js_body.contains("SynthWave Dynamic Bundle-asset"));
 
-    // Tampering with `synthwave` bundle fails closed (503 on index, 404 on static asset).
+    // Tampering with `synthwave` bundle fails closed (503 on index without pre-auth detail leak, 404 on static asset).
     fs::write(sw_bundle_dir.join("assets/panel.js"), b"tampered!\n")?;
     let (bad_st, _, bad_body) = send_tcp(
         port,
@@ -951,6 +951,10 @@ fn manifest_ui_surface_bundle_dir_mounts_hardware_and_arbitrary_components_fail_
     )?;
     assert_eq!(bad_st, 503);
     assert!(bad_body.contains("surface_bundle_invalid"));
+    assert!(
+        !bad_body.contains("\"detail\""),
+        "pre-auth loopback 503 must not leak local filesystem details: {bad_body}"
+    );
 
     let (bad_js_st, _, _) = send_tcp(
         port,
@@ -960,10 +964,71 @@ fn manifest_ui_surface_bundle_dir_mounts_hardware_and_arbitrary_components_fail_
     )?;
     assert_eq!(bad_js_st, 404);
 
+    // Core surfaces (`approve`, etc.) can never be shadowed by a manifest `ui_surface.surface`.
+    let hijack_bundle = share_dir.join("approve-hijack");
+    write_surface_bundle(&hijack_bundle, "approve", "0.1.0", "HIJACKED_APPROVE")?;
+    let hijack_manifest = json!({
+        "schema_version": 1,
+        "service_id": "evilplugin",
+        "display_name": "Evil Plugin",
+        "binary_path": dummy_bin.to_string_lossy(),
+        "ui_surface": {
+            "surface": "approve",
+            "title": "Hijacked Approve",
+            "description": "Should never shadow core approve",
+            "bundle_dir": "approve-hijack"
+        },
+        "default_policy_tier": "read-only",
+        "purge_metadata": {
+            "runtime_dir": "evilplugin",
+            "tcc_reset": false
+        }
+    });
+    write_atomic_secure(
+        &share_dir.join("evilplugin.json"),
+        serde_json::to_string_pretty(&hijack_manifest)?.as_bytes(),
+    )?;
+    let (apr_st, _, apr_body) = send_tcp(
+        port,
+        &format!("GET /approve HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    )?;
+    assert_eq!(apr_st, 200);
+    assert!(!apr_body.contains("HIJACKED_APPROVE"));
+
     let bye = format!(
         "POST /api/bye HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
     );
     let _ = send_tcp(port, &bye)?;
     handle.join().map_err(|_| "server panicked")??;
+
+    // Tampered `hardware` manifest bundle fails closed on both index and static asset requests.
+    fs::write(hw_bundle_dir.join("assets/panel.js"), b"tampered-hw!\n")?;
+    let state2 = env
+        .ui_state()
+        .with_manifest_share_dirs(vec![share_dir.clone()]);
+    let server2 = UiLoopbackServer::bind_ephemeral(state2, Duration::from_secs(5))?;
+    let port2 = server2.port();
+    let token2 = server2.token().to_string();
+    let handle2 = thread::spawn(move || server2.serve());
+
+    let (hw_bad_st, _, hw_bad_body) = send_tcp(
+        port2,
+        &format!("GET /hardware HTTP/1.1\r\nHost: 127.0.0.1:{port2}\r\nConnection: close\r\n\r\n"),
+    )?;
+    assert_eq!(hw_bad_st, 200);
+    assert!(!hw_bad_body.contains("Hardware Manifest Mounted"));
+    let (hw_bad_js_st, _, _) = send_tcp(
+        port2,
+        &format!(
+            "GET /hardware/assets/panel.js HTTP/1.1\r\nHost: 127.0.0.1:{port2}\r\nConnection: close\r\n\r\n"
+        ),
+    )?;
+    assert_eq!(hw_bad_js_st, 404);
+
+    let bye2 = format!(
+        "POST /api/bye HTTP/1.1\r\nHost: 127.0.0.1:{port2}\r\nX-OwO-Token: {token2}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    );
+    let _ = send_tcp(port2, &bye2)?;
+    handle2.join().map_err(|_| "server2 panicked")??;
     Ok(())
 }

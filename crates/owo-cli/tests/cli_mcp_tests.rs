@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use owo_cli::config_cmd::run_config_command;
 use owo_cli::discovery::collect_service_sockets;
-use owo_cli::mcp::{McpGateway, McpOptions, is_hard_denied};
+use owo_cli::discovery::is_hard_denied;
+use owo_cli::mcp::{McpGateway, McpOptions};
 use owo_cli::mcp_doctor::{render_doctor_text, run_doctor};
 use owo_cli::mcp_print::{ALL_AGENTS, render_mcp_print};
 use owo_cli::status::{build_status_report, render_status_text};

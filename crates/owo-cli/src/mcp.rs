@@ -24,13 +24,11 @@ use owo_ipc::{RpcClient, ToolCallResult, ToolContent, read_frame_bytes, write_fr
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::ctl_client::{connect_owod_client, is_clean_owod_fallback, owod_call_typed};
+use crate::ctl_client::{connect_owod_client, is_fallback_eligible, owod_call_typed};
 use crate::discovery::{
     SOCKET_PROBE_TIMEOUT, collect_service_sockets, default_app_search_dirs,
-    ensure_manifest_schemas_registered,
-};
-pub use crate::discovery::{
-    is_hard_denied, is_privileged_hardware_action, normalize_wire_tool_name,
+    ensure_manifest_schemas_registered, is_hard_denied, is_privileged_hardware_action,
+    normalize_wire_tool_name,
 };
 use crate::install::{InstallPaths, RealSystemOps, known_component_specs};
 use crate::setup::{UpdateOptions, build_setup_status, lookup_persona_suite, run_update};
@@ -592,7 +590,7 @@ impl McpGateway {
                     }
                 }
             }
-            Err(err) if is_clean_owod_fallback(&err) => {
+            Err(err) if is_fallback_eligible(&err) => {
                 // Pillar 1 standalone fallback: `owod` absent/draining -> probe legacy sockets.
             }
             Err(_) => {
@@ -784,7 +782,7 @@ impl McpGateway {
 
                 let (owod_running, raw_entries) = match owod_res {
                     Ok(res) => (true, res.entries),
-                    Err(err) if is_clean_owod_fallback(&err) => (false, Vec::new()),
+                    Err(err) if is_fallback_eligible(&err) => (false, Vec::new()),
                     Err(err) => return Err(format!("owod state.get failed: {err}")),
                 };
 
@@ -1359,7 +1357,7 @@ impl McpGateway {
                     is_error: false,
                 })
             }
-            Err(err) if is_clean_owod_fallback(&err) => {
+            Err(err) if is_fallback_eligible(&err) => {
                 if stage_approval {
                     *audit_decision = "prompt_user";
                     let args_val = Value::Object(arguments);

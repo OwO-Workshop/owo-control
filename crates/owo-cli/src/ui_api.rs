@@ -27,7 +27,7 @@ use owo_ipc::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::ctl_client::{connect_owod_client, is_clean_owod_fallback, owod_call_typed};
+use crate::ctl_client::{connect_owod_client, is_fallback_eligible, owod_call_typed};
 use crate::discovery::{
     SOCKET_PROBE_TIMEOUT, SocketProbe, collect_service_sockets, discover_app_bundles,
     discover_validated_manifests, is_hard_denied, is_privileged_hardware_action,
@@ -1043,7 +1043,7 @@ impl UiAppState {
                         .map_err(|err| ApiReply::err(400, err.to_string()))?;
                     return Ok(());
                 }
-                Err(err) if is_clean_owod_fallback(&err) => {
+                Err(err) if is_fallback_eligible(&err) => {
                     // Pillar 1 standalone fallback when `owod` is absent/draining.
                 }
                 Err(err) => {
@@ -1201,7 +1201,7 @@ impl UiAppState {
                 }),
                 should_shutdown: false,
             },
-            Err(err) if is_clean_owod_fallback(&err) => {
+            Err(err) if is_fallback_eligible(&err) => {
                 self.console_invoke_standalone(command, &args_val)
             }
             Err(CtlError::Remote(err)) => {

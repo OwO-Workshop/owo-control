@@ -13,11 +13,13 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 
 pub use owo_config::sha256_hex;
-use owo_config::{DiscoveredManifest, constant_time_eq, validate_no_traversal};
+use owo_config::{
+    DiscoveredManifest, ManifestSourceKind, constant_time_eq, current_euid, validate_no_traversal,
+};
 use owo_ctl::is_valid_sha256_hex;
 use serde::Deserialize;
 
@@ -80,12 +82,6 @@ struct BundleFileEntry {
 }
 
 impl HardwareBundle {
-    /// Verified surface identifier from `bundle-manifest.json`.
-    #[must_use]
-    pub fn surface(&self) -> &str {
-        &self.surface
-    }
-
     /// Verified bundle version string from `bundle-manifest.json`.
     #[must_use]
     pub fn version(&self) -> &str {
@@ -140,24 +136,89 @@ impl HardwareBundle {
     }
 }
 
+fn is_trusted_owner(meta: &fs::Metadata) -> bool {
+    let uid = meta.uid();
+    uid == 0 || uid == current_euid()
+}
+
+fn verify_bundle_dir_chain(root: &Path, rel: &Path) -> Result<PathBuf, String> {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return Err("bundle_dir must contain only normal relative path segments".to_string());
+        };
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur).map_err(|e| {
+            format!(
+                "failed to stat bundle directory component '{}': {e}",
+                cur.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(
+                "bundle_dir component must be a regular directory (symlinks refused)".into(),
+            );
+        }
+        if !is_trusted_owner(&meta) {
+            return Err("bundle_dir component must be owned by root or current user".into());
+        }
+        if (meta.permissions().mode() & 0o002) != 0 {
+            return Err("bundle_dir component must not be world-writable".into());
+        }
+    }
+    Ok(cur)
+}
+
 /// Resolves a manifest's `ui_surface.bundle_dir` relative to `discovered.root_dir`
-/// (or as an absolute path), refusing any path traversal.
-#[must_use]
-pub fn resolve_manifest_bundle_dir(discovered: &DiscoveredManifest) -> Option<PathBuf> {
-    let ui = discovered.manifest.ui_surface.as_ref()?;
+/// (or under a verified Homebrew prefix for `ShareDir` manifests), refusing symlinks,
+/// path traversal, and untrusted paths.
+fn resolve_manifest_bundle_dir(discovered: &DiscoveredManifest) -> Result<Option<PathBuf>, String> {
+    let Some(ref ui) = discovered.manifest.ui_surface else {
+        return Ok(None);
+    };
     let raw = ui.bundle_dir.trim();
     if raw.is_empty() {
-        return None;
+        return Err("empty ui_surface.bundle_dir".to_string());
     }
     let path = Path::new(raw);
     if validate_no_traversal(path).is_err() {
-        return None;
+        return Err("path traversal refused in ui_surface.bundle_dir".to_string());
     }
     if path.is_absolute() {
-        Some(path.to_path_buf())
-    } else {
-        Some(discovered.root_dir.join(path))
+        if discovered.source_kind == ManifestSourceKind::AppBundle {
+            return Err(
+                "AppBundle ui_surface.bundle_dir must be relative inside Contents/Resources"
+                    .to_string(),
+            );
+        }
+        let trusted_prefix = ["/opt/homebrew/", "/usr/local/"]
+            .iter()
+            .map(Path::new)
+            .find(|prefix| path.starts_with(prefix));
+        let Some(prefix) = trusted_prefix else {
+            return Err(
+                "absolute ui_surface.bundle_dir must live under a verified Homebrew prefix"
+                    .to_string(),
+            );
+        };
+        let Ok(rel) = path.strip_prefix(prefix) else {
+            return Err("failed to strip verified Homebrew prefix".to_string());
+        };
+        if !path.exists() {
+            return Ok(None);
+        }
+        let verified = verify_bundle_dir_chain(prefix, rel)?;
+        return Ok(Some(verified));
     }
+
+    let joined = discovered.root_dir.join(path);
+    match fs::symlink_metadata(&joined) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("failed to stat bundle_dir: {err}")),
+        Ok(_) => {}
+    }
+    let verified = verify_bundle_dir_chain(&discovered.root_dir, path)?;
+    Ok(Some(verified))
 }
 
 /// Resolves and verifies the static UI bundle declared by a drop-in component manifest
@@ -175,10 +236,10 @@ pub fn resolve_surface_bundle_from_manifests(
         if ui.surface != surface {
             continue;
         }
-        let Some(dir) = resolve_manifest_bundle_dir(discovered) else {
-            return HardwareBundleLoad::Invalid(format!(
-                "invalid ui_surface.bundle_dir for surface '{surface}'"
-            ));
+        let dir = match resolve_manifest_bundle_dir(discovered) {
+            Ok(Some(d)) => d,
+            Ok(None) => continue,
+            Err(reason) => return HardwareBundleLoad::Invalid(reason),
         };
         match load_surface_bundle_from_dir(&dir, surface, pinned_version) {
             HardwareBundleLoad::Missing => continue,
@@ -223,13 +284,6 @@ pub fn resolve_hardware_bundle_with_manifests(
     HardwareBundleLoad::Missing
 }
 
-/// Resolves and verifies the Hardware Studio bundle from `OWO_HARDWARE_BUNDLE_DIR`
-/// or standard install directories.
-#[must_use]
-pub fn resolve_hardware_bundle(config_dir: &Path, runtime_dir: &Path) -> HardwareBundleLoad {
-    resolve_hardware_bundle_with_manifests(config_dir, runtime_dir, &[])
-}
-
 /// Loads and verifies a Hardware Studio bundle from `dir` fail-closed.
 #[must_use]
 pub fn load_hardware_bundle_from_dir(dir: &Path) -> HardwareBundleLoad {
@@ -250,20 +304,25 @@ pub fn load_surface_bundle_from_dir(
         }
         Err(err) => {
             return HardwareBundleLoad::Invalid(format!(
-                "failed to stat hardware bundle directory: {err}"
+                "failed to stat {expected_surface} bundle directory: {err}"
             ));
         }
     };
 
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return HardwareBundleLoad::Invalid(
-            "hardware bundle path must be a regular directory (symlinks refused)".to_string(),
-        );
+        return HardwareBundleLoad::Invalid(format!(
+            "{expected_surface} bundle path must be a regular directory (symlinks refused)"
+        ));
+    }
+    if !is_trusted_owner(&dir_meta) {
+        return HardwareBundleLoad::Invalid(format!(
+            "{expected_surface} bundle directory must be owned by root or current user"
+        ));
     }
     if (dir_meta.permissions().mode() & 0o002) != 0 {
-        return HardwareBundleLoad::Invalid(
-            "hardware bundle directory must not be world-writable".to_string(),
-        );
+        return HardwareBundleLoad::Invalid(format!(
+            "{expected_surface} bundle directory must not be world-writable"
+        ));
     }
 
     let manifest_bytes =
@@ -412,6 +471,11 @@ fn verify_no_symlink_ancestors(root: &Path, rel_path: &str) -> Result<(), String
                 "bundle subdirectory '{seg}' must be a regular directory (symlinks refused)"
             ));
         }
+        if !is_trusted_owner(&meta) {
+            return Err(format!(
+                "bundle subdirectory '{seg}' must be owned by root or current user"
+            ));
+        }
         if (meta.permissions().mode() & 0o002) != 0 {
             return Err(format!(
                 "bundle subdirectory '{seg}' must not be world-writable"
@@ -430,6 +494,9 @@ fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, 
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.file_type().is_file() {
         return Err("expected a regular file".to_string());
+    }
+    if !is_trusted_owner(&meta) {
+        return Err("file must be owned by root or current user".to_string());
     }
     if (meta.permissions().mode() & 0o002) != 0 {
         return Err("file must not be world-writable".to_string());

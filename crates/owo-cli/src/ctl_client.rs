@@ -112,12 +112,6 @@ pub(crate) fn resolve_owod_socket_path(runtime_dir: &Path) -> Result<PathBuf, Ct
     )
 }
 
-/// Alias for [`is_fallback_eligible`] used by `mcp` and `ui_api` dual-stack callers.
-#[must_use]
-pub(crate) fn is_clean_owod_fallback(err: &CtlError) -> bool {
-    is_fallback_eligible(err)
-}
-
 /// Connects to `owod.sock` and completes the mandatory `hello` handshake with `origin_cap`.
 pub(crate) fn connect_owod_client(
     runtime_dir: &Path,
