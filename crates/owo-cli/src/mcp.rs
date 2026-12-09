@@ -1,8 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, ErrorKind, Write};
+use std::io::{BufRead, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,27 +10,25 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_config::{
     ConfigFile, ConfigStore, ConfigWatcher, EffectiveConfig, HELPER_ACTIONS_FILENAME,
-    HELPER_HOTKEYS_FILENAME, HelperActionsWriteOutcome, LkgConfigStore, MuxAppPreset, PolicyTier,
+    HELPER_HOTKEYS_FILENAME, LkgConfigStore, MuxAppPreset, PolicyTier,
     discover_config_files_in_dir, ensure_secure_dir, expand_config_path, get_effective_key,
-    parse_and_validate_helper_actions, parse_and_validate_helper_hotkeys, read_helper_actions,
-    read_helper_hotkeys, resolve_owo_home_env, scan_json_for_secrets, set_config_key,
-    try_write_helper_actions_if_ungated, validate_no_traversal, write_helper_hotkeys,
+    read_helper_actions, read_helper_hotkeys, resolve_owo_home_env, scan_json_for_secrets,
+    set_config_key, validate_no_traversal,
 };
 use owo_ctl::{
-    AbilitiesGetParams, AbilitiesGetResult, ClientIdentity, CommandInvokeParams,
-    CommandInvokeResult, CtlClient, CtlError, Envelope, ErrorCode, EventSubscribeParams,
-    HelloParams, MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, PollInterest,
-    RiskTier, StateGetParams, StateGetResult, darwin_user_temp_dir, is_valid_service_id,
-    is_valid_state_key, resolve_socket_path_with, wait_ready,
+    AbilitiesGetParams, AbilitiesGetResult, CommandInvokeParams, CommandInvokeResult, CtlError,
+    Envelope, ErrorCode, EventSubscribeParams, PollInterest, RiskTier, StateGetParams,
+    StateGetResult, is_valid_service_id, is_valid_state_key, wait_ready,
 };
 use owo_ipc::{RpcClient, ToolCallResult, ToolContent, read_frame_bytes, write_frame};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::ctl_client::{connect_owod_client, is_fallback_eligible, owod_call_typed};
 use crate::discovery::{
     SOCKET_PROBE_TIMEOUT, collect_service_sockets, default_app_search_dirs,
-    ensure_manifest_schemas_registered,
+    ensure_manifest_schemas_registered, is_hard_denied, is_privileged_hardware_action,
+    normalize_wire_tool_name,
 };
 use crate::install::{InstallPaths, RealSystemOps, known_component_specs};
 use crate::setup::{UpdateOptions, build_setup_status, lookup_persona_suite, run_update};
@@ -57,85 +54,6 @@ include!(concat!(env!("OUT_DIR"), "/embedded_spec_docs.rs"));
 fn decompress_spec_doc(compressed: &[u8], expected_len: usize) -> Result<String, String> {
     let out = crate::ui_assets::decompress_zlib(compressed, expected_len)?;
     String::from_utf8(out).map_err(|e| format!("embedded spec doc utf-8 error: {e}"))
-}
-
-/// Resolves the `owod.sock` path for `runtime_dir` per `SPEC.md` §2.1 (`SUN_LEN <= 103`).
-fn resolve_owod_socket_path(runtime_dir: &Path) -> Result<PathBuf, CtlError> {
-    let env_sock = std::env::var_os("OWO_CTL_SOCK").map(PathBuf::from);
-    let darwin_tmp = darwin_user_temp_dir();
-    resolve_socket_path_with(
-        env_sock.as_deref(),
-        Some(runtime_dir),
-        None,
-        darwin_tmp.as_deref(),
-    )
-}
-
-/// Returns `true` ONLY for clean dual-stack fallback triggers (`ENOENT`, `ECONNREFUSED`,
-/// `ErrorCode::Unavailable`). Security denials (`POLICY_DENIED`, `APPROVAL_REQUIRED`,
-/// `SECRET_REJECTED`, `UNAUTHORIZED`, `PTY_ANCESTRY_DENIED`, peer/permission failures)
-/// ALWAYS return `false` so callers fail closed without downgrading to legacy sockets.
-#[must_use]
-pub(crate) fn is_clean_owod_fallback(err: &CtlError) -> bool {
-    match err {
-        CtlError::Io { source, .. } => {
-            matches!(
-                source.kind(),
-                ErrorKind::NotFound | ErrorKind::ConnectionRefused
-            )
-        }
-        CtlError::Remote(remote) => remote.code == ErrorCode::Unavailable,
-        _ => false,
-    }
-}
-
-/// Connects to `owod.sock` and completes the mandatory `hello` handshake with `origin_cap`.
-pub(crate) fn connect_owod_client(
-    runtime_dir: &Path,
-    client_name: &str,
-    origin_cap: &str,
-    timeout: Duration,
-) -> Result<CtlClient<UnixStream>, CtlError> {
-    let sock_path = resolve_owod_socket_path(runtime_dir)?;
-    let mut client = CtlClient::connect(&sock_path, timeout)?;
-    let hello = HelloParams {
-        protocol: PROTOCOL_NAME.to_owned(),
-        protocol_version: PROTOCOL_VERSION,
-        min_version: PROTOCOL_VERSION,
-        max_frame_bytes: MAX_FRAME_BYTES as u32,
-        role: PeerRole::Client,
-        client: ClientIdentity {
-            service_id: None,
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            pid: std::process::id(),
-            instance_id: format!("{client_name}-{}", std::process::id()),
-        },
-        capabilities: if origin_cap.is_empty() {
-            Vec::new()
-        } else {
-            vec![origin_cap.to_owned()]
-        },
-    };
-    let _ = client.handshake(&hello)?;
-    Ok(client)
-}
-
-/// Performs a typed `owo-ctl/v1` RPC call over an already-handshaken [`CtlClient`].
-pub(crate) fn owod_call_typed<P: Serialize, R: DeserializeOwned>(
-    client: &mut CtlClient<UnixStream>,
-    method: &str,
-    params: &P,
-) -> Result<R, CtlError> {
-    let params_val = serde_json::to_value(params)
-        .map_err(|e| CtlError::InvalidFrame(format!("serialize {method}: {e}")))?;
-    let Value::Object(params_map) = params_val else {
-        return Err(CtlError::InvalidFrame(format!(
-            "{method} params did not serialize to JSON object"
-        )));
-    };
-    let res_map = client.call(method, params_map)?;
-    serde_json::from_value(Value::Object(res_map))
-        .map_err(|e| CtlError::InvalidFrame(format!("decode {method} result: {e}")))
 }
 
 /// Options configuring an `owo mcp` gateway instance.
@@ -218,8 +136,6 @@ struct RemoveMuxAppArgs {
 
 #[derive(Debug, Deserialize)]
 struct IncomingJsonRpc {
-    #[allow(dead_code)]
-    jsonrpc: Option<String>,
     id: Option<Value>,
     method: String,
     #[serde(default)]
@@ -674,7 +590,7 @@ impl McpGateway {
                     }
                 }
             }
-            Err(err) if is_clean_owod_fallback(&err) => {
+            Err(err) if is_fallback_eligible(&err) => {
                 // Pillar 1 standalone fallback: `owod` absent/draining -> probe legacy sockets.
             }
             Err(_) => {
@@ -866,7 +782,7 @@ impl McpGateway {
 
                 let (owod_running, raw_entries) = match owod_res {
                     Ok(res) => (true, res.entries),
-                    Err(err) if is_clean_owod_fallback(&err) => (false, Vec::new()),
+                    Err(err) if is_fallback_eligible(&err) => (false, Vec::new()),
                     Err(err) => return Err(format!("owod state.get failed: {err}")),
                 };
 
@@ -1176,66 +1092,6 @@ impl McpGateway {
                     is_error: false,
                 })
             }
-            "set_helper_hotkeys" => {
-                let raw = serde_json::to_string(args).map_err(|e| e.to_string())?;
-                let normalized =
-                    parse_and_validate_helper_hotkeys(&raw).map_err(|e| e.to_string())?;
-                if matches!(tier, PolicyTier::Allow) {
-                    write_helper_hotkeys(&self.opts.config_dir, &normalized)
-                        .map_err(|e| e.to_string())?;
-                    let payload = json!({
-                        "status": "applied",
-                        "file": HELPER_HOTKEYS_FILENAME,
-                        "hotkeys": normalized,
-                    });
-                    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-                    Ok(ToolCallResult {
-                        content: vec![ToolContent::text(text)],
-                        is_error: false,
-                    })
-                } else {
-                    let card = approvals.stage(ApprovalKind::HelperHotkeysSet {
-                        hotkeys: normalized,
-                    })?;
-                    staged_approval_reply(&card)
-                }
-            }
-            "set_helper_actions" => {
-                let Some(actions_val) = args.get("actions") else {
-                    return Err("missing required array argument 'actions'".to_string());
-                };
-                let raw = serde_json::to_string(actions_val).map_err(|e| e.to_string())?;
-                let proposed =
-                    parse_and_validate_helper_actions(&raw).map_err(|e| e.to_string())?;
-                // NEVER silently write new/changed `run` or `script` entries via MCP, even under Allow!
-                if !matches!(tier, PolicyTier::Allow) {
-                    let card =
-                        approvals.stage(ApprovalKind::HelperActionsSet { actions: proposed })?;
-                    return staged_approval_reply(&card);
-                }
-                match try_write_helper_actions_if_ungated(&self.opts.config_dir, &proposed)
-                    .map_err(|e| e.to_string())?
-                {
-                    HelperActionsWriteOutcome::Applied(_) => {
-                        let payload = json!({
-                            "status": "applied",
-                            "file": HELPER_ACTIONS_FILENAME,
-                            "actions": proposed,
-                        });
-                        let text =
-                            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-                        Ok(ToolCallResult {
-                            content: vec![ToolContent::text(text)],
-                            is_error: false,
-                        })
-                    }
-                    HelperActionsWriteOutcome::ApprovalRequired(_) => {
-                        let card = approvals
-                            .stage(ApprovalKind::HelperActionsSet { actions: proposed })?;
-                        staged_approval_reply(&card)
-                    }
-                }
-            }
             "list_mux_apps" => {
                 let apps = effective
                     .mux()
@@ -1501,7 +1357,7 @@ impl McpGateway {
                     is_error: false,
                 })
             }
-            Err(err) if is_clean_owod_fallback(&err) => {
+            Err(err) if is_fallback_eligible(&err) => {
                 if stage_approval {
                     *audit_decision = "prompt_user";
                     let args_val = Value::Object(arguments);
@@ -1743,98 +1599,6 @@ fn passes_profile_lists(wire_name: &str, profile: Option<&owo_config::McpProfile
         return allow.iter().any(|a| a == wire_name);
     }
     true
-}
-
-/// Normalizes a service action into strict underscore wire naming `owo_<service>_<action>`.
-/// Rejects dots, uppercase, spaces, or any character outside `[a-z0-9_]`.
-#[must_use]
-pub fn normalize_wire_tool_name(service: &str, raw_name: &str) -> Option<(String, String)> {
-    let prefix = format!("owo_{service}_");
-    let action = raw_name.strip_prefix(&prefix).unwrap_or(raw_name);
-    if action.is_empty()
-        || !action
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    {
-        return None;
-    }
-    let wire = format!("{prefix}{action}");
-    if wire.len() > 64 {
-        return None;
-    }
-    Some((wire, action.to_string()))
-}
-
-/// Returns `true` for Pillar 5 privileged hardware actions (`system_factory_wipe`, `espflash`,
-/// `firmware_flash`, `bootloader`, Vial EEPROM/keymap/macro writes, or any destructive hardware
-/// tool) that must ALWAYS resolve to `prompt-user` high-risk Concept C Micro-Approval Cards
-/// even when `[services.hardware].mode = "allow"`.
-#[must_use]
-pub fn is_privileged_hardware_action(action: &str, destructive: bool) -> bool {
-    let lower = action.to_ascii_lowercase();
-    destructive
-        || lower.contains("factory_wipe")
-        || lower.contains("espflash")
-        || lower.contains("firmware_flash")
-        || lower.contains("bootloader")
-        || lower.contains("vial_eeprom")
-        || lower.starts_with("vial_set_")
-        || lower == "vial_reset_eeprom"
-}
-
-/// Non-overridable per-service hard denials matching `mcp-policy.schema.json`.
-#[must_use]
-pub fn is_hard_denied(
-    service: &str,
-    action: &str,
-    read_only: bool,
-    destructive: bool,
-    tier: PolicyTier,
-    mux_allow_orchestrate: bool,
-) -> bool {
-    if !tier.is_enabled() {
-        return true;
-    }
-    if matches!(tier, PolicyTier::ReadOnly) && !read_only {
-        return true;
-    }
-
-    match service {
-        "hardware" => action.contains("config_set") || action.contains("asset_delete"),
-        "speak" => {
-            destructive
-                || action.contains("raw_audio")
-                || action.contains("vault_key")
-                || action.contains("export_vault")
-                || action.contains("decrypt_key")
-        }
-        "mux" => {
-            let is_orch = matches!(
-                action,
-                "create_session"
-                    | "send_keys"
-                    | "read_terminal"
-                    | "dispatch_ticket"
-                    | "quit"
-                    | "orchestrate"
-            );
-            is_orch && !mux_allow_orchestrate
-        }
-        "maker" => {
-            destructive
-                || action.contains("upload")
-                || action.starts_with("cloud_")
-                || action.contains("cloud_cad")
-                || action.contains("cloud_ecad")
-                || action.contains("cloud_export")
-                || action.contains("cloud_render")
-                || action.contains("cloud_dfm")
-                || action.contains("cloud_quote")
-                || action.contains("remote_fab")
-        }
-        "config" | "harness" => !read_only || destructive,
-        _ => destructive,
-    }
 }
 
 fn staged_approval_reply(card: &ApprovalCard) -> Result<ToolCallResult, String> {
@@ -2237,57 +2001,6 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
             },
             backend: ToolBackend::BuiltinControl {
                 action: "update_mcp_policy",
-                tier,
-            },
-        });
-        tools.push(ResolvedTool {
-            wire_name: "owo_control_set_helper_hotkeys".into(),
-            service: "control".into(),
-            descriptor: McpToolDescriptor {
-                name: "owo_control_set_helper_hotkeys".into(),
-                description: "Update OwO Helper hotkeys in ~/.config/owo/hotkeys.json (applies directly under 'allow', stages a Micro-Approval Card under 'prompt-user').".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "hop": { "type": "string", "description": "Function key F1..F20 for hop." },
-                        "macros": {
-                            "type": "array",
-                            "items": { "type": "string" },
-                            "minItems": 3,
-                            "maxItems": 3,
-                            "description": "Three unique function keys F1..F20 for macros."
-                        }
-                    },
-                    "required": ["hop", "macros"],
-                    "additionalProperties": false
-                }),
-            },
-            backend: ToolBackend::BuiltinControl {
-                action: "set_helper_hotkeys",
-                tier,
-            },
-        });
-        tools.push(ResolvedTool {
-            wire_name: "owo_control_set_helper_actions".into(),
-            service: "control".into(),
-            descriptor: McpToolDescriptor {
-                name: "owo_control_set_helper_actions".into(),
-                description: "Update OwO Helper actions in ~/.config/owo/actions.json (new/changed 'run' or 'script' entries ALWAYS stage a Concept C Micro-Approval Card, even under 'allow').".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "actions": {
-                            "type": "array",
-                            "items": { "type": "object" },
-                            "description": "Ordered array of single-key action objects ({type}, {run}, {script}, or {action})."
-                        }
-                    },
-                    "required": ["actions"],
-                    "additionalProperties": false
-                }),
-            },
-            backend: ToolBackend::BuiltinControl {
-                action: "set_helper_actions",
                 tier,
             },
         });

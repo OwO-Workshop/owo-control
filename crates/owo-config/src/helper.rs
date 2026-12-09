@@ -6,8 +6,7 @@ use serde_json::Value;
 
 use crate::error::ConfigError;
 use crate::fs_sec::{
-    DirFlock, FileFingerprint, MAX_CONFIG_FILE_BYTES, ensure_secure_dir, read_secure_string,
-    verify_dir_permissions, write_atomic_secure, write_atomic_secure_locked,
+    FileFingerprint, MAX_CONFIG_FILE_BYTES, read_secure_string, verify_dir_permissions,
 };
 use crate::paths::validate_no_traversal;
 use crate::secrets::{detect_secret_in_str, scan_json_for_secrets, scan_raw_text_for_secrets};
@@ -55,33 +54,6 @@ pub enum HelperActionEntry {
     Run(String),
     Script(String),
     Action(String),
-}
-
-/// Result of attempting an atomic, lock-serialized write of `actions.json` without approval.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HelperActionsWriteOutcome {
-    /// No new or changed `run`/`script` entries were present; `actions.json` was atomically written.
-    Applied(FileFingerprint),
-    /// One or more new or changed `run`/`script` entries require human approval; disk was untouched.
-    ApprovalRequired(Vec<(usize, HelperActionEntry)>),
-}
-
-impl HelperActionEntry {
-    /// Returns `true` for entries that execute local shell commands or scripts (`run` / `script`).
-    #[must_use]
-    pub fn requires_approval(&self) -> bool {
-        matches!(self, Self::Run(_) | Self::Script(_))
-    }
-
-    /// Returns `Some((kind, command_or_path))` for approval-gated entries (`run` / `script`).
-    #[must_use]
-    pub fn gated_command(&self) -> Option<(&'static str, &str)> {
-        match self {
-            Self::Run(cmd) => Some(("run", cmd.as_str())),
-            Self::Script(path) => Some(("script", path.as_str())),
-            Self::Type(_) | Self::Action(_) => None,
-        }
-    }
 }
 
 fn normalize_function_key(raw: &str, json_path: &str) -> Result<String, ConfigError> {
@@ -264,23 +236,6 @@ pub fn read_helper_hotkeys(
     }
     let cfg = parse_and_validate_helper_hotkeys(&text)?;
     Ok(Some((cfg, fp)))
-}
-
-/// Validates and atomically writes `<dir>/hotkeys.json` at mode `0600`.
-pub fn write_helper_hotkeys(
-    dir: &Path,
-    cfg: &HelperHotkeysConfig,
-) -> Result<FileFingerprint, ConfigError> {
-    let normalized = validate_helper_hotkeys(cfg)?;
-    let mut rendered =
-        serde_json::to_string_pretty(&normalized).map_err(|e| ConfigError::Decode {
-            file: HELPER_HOTKEYS_FILENAME.into(),
-            message: e.to_string(),
-        })?;
-    rendered.push('\n');
-    let path = dir.join(HELPER_HOTKEYS_FILENAME);
-    ensure_secure_dir(dir)?;
-    write_atomic_secure(&path, rendered.as_bytes())
 }
 
 /// Validates an in-memory slice of [`HelperActionEntry`] items (including secret scanning).
@@ -484,60 +439,4 @@ pub fn read_helper_actions(
     let (text, fp) = read_secure_string(&path)?;
     let entries = parse_and_validate_helper_actions(&text)?;
     Ok(Some((entries, fp)))
-}
-
-/// Validates and atomically writes `<dir>/actions.json` at mode `0600`.
-pub fn write_helper_actions(
-    dir: &Path,
-    entries: &[HelperActionEntry],
-) -> Result<FileFingerprint, ConfigError> {
-    validate_helper_actions(entries)?;
-    let mut rendered = serde_json::to_string_pretty(entries).map_err(|e| ConfigError::Decode {
-        file: HELPER_ACTIONS_FILENAME.into(),
-        message: e.to_string(),
-    })?;
-    rendered.push('\n');
-    ensure_secure_dir(dir)?;
-    write_atomic_secure(&dir.join(HELPER_ACTIONS_FILENAME), rendered.as_bytes())
-}
-
-/// Acquires [`DirFlock`] once, checks existing `actions.json` (fail-closed `None` if absent or
-/// corrupt), and either returns [`HelperActionsWriteOutcome::ApprovalRequired`] without touching
-/// disk or atomically writes `actions.json` at `0600` while holding the lock.
-pub fn try_write_helper_actions_if_ungated(
-    dir: &Path,
-    entries: &[HelperActionEntry],
-) -> Result<HelperActionsWriteOutcome, ConfigError> {
-    validate_helper_actions(entries)?;
-    let _lock = DirFlock::acquire(dir)?;
-    let existing = read_helper_actions(dir).ok().flatten().map(|(v, _)| v);
-    let gated = actions_requiring_approval(existing.as_deref(), entries);
-    if !gated.is_empty() {
-        let owned: Vec<(usize, HelperActionEntry)> =
-            gated.into_iter().map(|(idx, e)| (idx, e.clone())).collect();
-        return Ok(HelperActionsWriteOutcome::ApprovalRequired(owned));
-    }
-    let mut rendered = serde_json::to_string_pretty(entries).map_err(|e| ConfigError::Decode {
-        file: HELPER_ACTIONS_FILENAME.into(),
-        message: e.to_string(),
-    })?;
-    rendered.push('\n');
-    let fp = write_atomic_secure_locked(&dir.join(HELPER_ACTIONS_FILENAME), rendered.as_bytes())?;
-    Ok(HelperActionsWriteOutcome::Applied(fp))
-}
-
-/// Returns every `(index, entry)` in `proposed` that executes a command or script (`run` / `script`)
-/// and is new or changed relative to `existing` (fail-closed when `existing` is `None`).
-#[must_use]
-pub fn actions_requiring_approval<'a>(
-    existing: Option<&[HelperActionEntry]>,
-    proposed: &'a [HelperActionEntry],
-) -> Vec<(usize, &'a HelperActionEntry)> {
-    proposed
-        .iter()
-        .enumerate()
-        .filter(|(idx, entry)| {
-            entry.requires_approval() && existing.and_then(|e| e.get(*idx)) != Some(*entry)
-        })
-        .collect()
 }

@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use owo_cli::config_cmd::run_config_command;
 use owo_cli::discovery::collect_service_sockets;
-use owo_cli::mcp::{McpGateway, McpOptions, is_hard_denied};
+use owo_cli::discovery::is_hard_denied;
+use owo_cli::mcp::{McpGateway, McpOptions};
 use owo_cli::mcp_doctor::{render_doctor_text, run_doctor};
 use owo_cli::mcp_print::{ALL_AGENTS, render_mcp_print};
 use owo_cli::status::{build_status_report, render_status_text};
@@ -1059,13 +1060,29 @@ enabled = false
         watch_kqueue: false,
     });
 
-    // 1. owo_control_set_helper_hotkeys applies directly under Allow.
+    // Legacy hotkeys.json and actions.json remain readable with deprecation diagnostics,
+    // while owo_control_set_helper_hotkeys and owo_control_set_helper_actions are retired.
+    write_atomic_secure(
+        &env.config_dir.join("hotkeys.json"),
+        br#"{"hop": "F15", "macros": ["F16", "F19", "F20"]}"#,
+    )?;
+    write_atomic_secure(
+        &env.config_dir.join("actions.json"),
+        br#"[{"type": "yes"}, {"action": "mux.focus_next_attention"}]"#,
+    )?;
+
     let res = run_mcp_session(
         &gw,
         &[
             json!({
                 "jsonrpc": "2.0",
                 "id": 1,
+                "method": "tools/list",
+                "params": {}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
                 "method": "tools/call",
                 "params": {
                     "name": "owo_control_set_helper_hotkeys",
@@ -1074,25 +1091,13 @@ enabled = false
             }),
             json!({
                 "jsonrpc": "2.0",
-                "id": 2,
+                "id": 3,
                 "method": "tools/call",
                 "params": {
                     "name": "owo_control_set_helper_actions",
                     "arguments": {
-                        "actions": [
-                            { "type": "yes" },
-                            { "action": "mux.focus_next_attention" }
-                        ]
+                        "actions": [{ "type": "yes" }]
                     }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "owo_control_get_config",
-                    "arguments": {}
                 }
             }),
             json!({
@@ -1100,13 +1105,8 @@ enabled = false
                 "id": 4,
                 "method": "tools/call",
                 "params": {
-                    "name": "owo_control_set_helper_actions",
-                    "arguments": {
-                        "actions": [
-                            { "run": "echo secret-check-cmd" },
-                            { "script": "examples/new-agent-session.sh" }
-                        ]
-                    }
+                    "name": "owo_control_get_config",
+                    "arguments": {}
                 }
             }),
             json!({
@@ -1121,51 +1121,34 @@ enabled = false
         ],
     )?;
 
-    assert_eq!(res[0]["result"]["isError"], json!(false));
-    let hk_txt = res[0]["result"]["content"][0]["text"]
-        .as_str()
-        .ok_or("missing hotkeys text")?;
-    let hk_json: Value = serde_json::from_str(hk_txt)?;
-    assert_eq!(hk_json["status"], json!("applied"));
+    // 1. Retired helper mutation tools are no longer advertised.
+    let listed = res[0]["result"]["tools"]
+        .as_array()
+        .ok_or("missing tools array")?;
+    assert!(
+        !listed
+            .iter()
+            .any(|t| t["name"] == "owo_control_set_helper_hotkeys")
+    );
+    assert!(
+        !listed
+            .iter()
+            .any(|t| t["name"] == "owo_control_set_helper_actions")
+    );
 
-    // 2. type/action actions apply directly under Allow.
-    assert_eq!(res[1]["result"]["isError"], json!(false));
-    let safe_txt = res[1]["result"]["content"][0]["text"]
-        .as_str()
-        .ok_or("missing safe actions text")?;
-    let safe_json: Value = serde_json::from_str(safe_txt)?;
-    assert_eq!(safe_json["status"], json!("applied"));
+    // 2. Direct calls to retired helper mutation tools fail closed.
+    assert!(res[1]["error"].is_object() || res[1]["result"]["isError"] == json!(true));
+    assert!(res[2]["error"].is_object() || res[2]["result"]["isError"] == json!(true));
 
-    // 3. owo_control_get_config returns helper_hotkeys and helper_actions.
-    let cfg_txt = res[2]["result"]["content"][0]["text"]
+    // 3. owo_control_get_config still returns read-only legacy helper_hotkeys and helper_actions.
+    let cfg_txt = res[3]["result"]["content"][0]["text"]
         .as_str()
         .ok_or("missing get_config text")?;
     let cfg_json: Value = serde_json::from_str(cfg_txt)?;
     assert_eq!(cfg_json["helper_hotkeys"]["hop"], json!("F15"));
     assert_eq!(cfg_json["helper_actions"][0]["type"], json!("yes"));
 
-    // 4. run/script ALWAYS stages a Micro-Approval Card even under Allow!
-    assert_eq!(res[3]["result"]["isError"], json!(false));
-    let gated_txt = res[3]["result"]["content"][0]["text"]
-        .as_str()
-        .ok_or("missing gated actions text")?;
-    let gated_json: Value = serde_json::from_str(gated_txt)?;
-    assert_eq!(gated_json["status"], json!("prompt_user_required"));
-    let diff = gated_json["card"]["diff_lines"]
-        .as_array()
-        .ok_or("missing card diff_lines")?
-        .iter()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(diff.contains("echo secret-check-cmd"));
-    assert!(diff.contains("examples/new-agent-session.sh"));
-
-    // actions.json on disk must NOT contain the unapproved command.
-    let actions_disk = fs::read_to_string(env.config_dir.join("actions.json"))?;
-    assert!(!actions_disk.contains("echo secret-check-cmd"));
-
-    // 5. owo_config_validate includes hotkeys.json and actions.json.
+    // 4. owo_config_validate still validates existing read-only hotkeys.json and actions.json.
     let val_txt = res[4]["result"]["content"][0]["text"]
         .as_str()
         .ok_or("missing validate text")?;

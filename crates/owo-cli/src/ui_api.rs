@@ -9,13 +9,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_config::{
-    ConfigError, ConfigFile, ConfigStore, DiscoveredManifest, EffectiveConfig,
-    HELPER_ACTIONS_FILENAME, HELPER_HOTKEYS_FILENAME, HelperActionsWriteOutcome, LkgConfigStore,
+    ConfigError, ConfigFile, ConfigStore, DiscoveredManifest, EffectiveConfig, LkgConfigStore,
     MuxAppPreset, PolicyTier, current_euid, detect_secret_in_str, ensure_secure_dir,
-    expand_config_path, open_secure_read, parse_and_validate_helper_actions,
-    parse_and_validate_helper_hotkeys, read_secure_string, remove_mux_app, scan_json_for_secrets,
-    set_config_key, try_write_helper_actions_if_ungated, upsert_mux_app, validate_no_traversal,
-    verify_dir_permissions, write_helper_hotkeys,
+    expand_config_path, open_secure_read, read_secure_string, remove_mux_app,
+    scan_json_for_secrets, set_config_key, upsert_mux_app, validate_no_traversal,
+    verify_dir_permissions,
 };
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, CommandInvokeParams, CommandInvokeResult, CtlError,
@@ -29,15 +27,13 @@ use owo_ipc::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::ctl_client::{connect_owod_client, is_fallback_eligible, owod_call_typed};
 use crate::discovery::{
     SOCKET_PROBE_TIMEOUT, SocketProbe, collect_service_sockets, discover_app_bundles,
-    discover_validated_manifests, probe_socket,
+    discover_validated_manifests, is_hard_denied, is_privileged_hardware_action,
+    normalize_wire_tool_name, probe_socket,
 };
 use crate::install::InstallPaths;
-use crate::mcp::{
-    connect_owod_client, is_clean_owod_fallback, is_hard_denied, is_privileged_hardware_action,
-    normalize_wire_tool_name, owod_call_typed,
-};
 use crate::mcp_doctor::run_doctor;
 use crate::setup::build_setup_status;
 use crate::status::build_status_report;
@@ -644,10 +640,16 @@ impl UiAppState {
         };
         let file_name = req.file.trim();
         if matches!(file_name, "hotkeys" | "hotkeys.json") {
-            return self.handle_helper_hotkeys_set(req.key.trim(), &req.value);
+            return ApiReply::err(
+                400,
+                "hotkeys.json is deprecated and read-only; migrate bindings to macros.toml / owo.toml",
+            );
         }
         if matches!(file_name, "actions" | "actions.json") {
-            return self.handle_helper_actions_set(req.key.trim(), &req.value);
+            return ApiReply::err(
+                400,
+                "actions.json is deprecated and read-only; migrate actions to macros.toml",
+            );
         }
 
         crate::discovery::ensure_manifest_schemas_registered(&self.config_dir);
@@ -702,41 +704,6 @@ impl UiAppState {
         }
     }
 
-    fn handle_helper_hotkeys_set(&self, key: &str, value: &Value) -> ApiReply {
-        if !key.is_empty() && key != "hotkeys" {
-            return ApiReply::err(
-                400,
-                format!("unsupported hotkeys.json key '{key}' (pass whole hotkeys object)"),
-            );
-        }
-        let raw = match value {
-            Value::Object(_) => match serde_json::to_string(value) {
-                Ok(s) => s,
-                Err(err) => return ApiReply::err(400, err.to_string()),
-            },
-            Value::String(s) => s.clone(),
-            _ => {
-                return ApiReply::err(
-                    400,
-                    "hotkeys.json requires a JSON object or JSON-encoded string",
-                );
-            }
-        };
-        let proposed = match parse_and_validate_helper_hotkeys(&raw) {
-            Ok(cfg) => cfg,
-            Err(err) => return ApiReply::err(400, err.to_string()),
-        };
-
-        match write_helper_hotkeys(&self.config_dir, &proposed) {
-            Ok(_) => ApiReply::ok(json!({
-                "ok": true,
-                "file": HELPER_HOTKEYS_FILENAME,
-                "hotkeys": proposed,
-            })),
-            Err(err) => ApiReply::err(400, err.to_string()),
-        }
-    }
-
     fn handle_mux_apps_list(&self) -> ApiReply {
         let lkg = LkgConfigStore::new(&self.config_dir, None);
         match lkg.current() {
@@ -768,53 +735,6 @@ impl UiAppState {
                 "id": req.id,
                 "preset": preset,
             })),
-            Err(err) => ApiReply::err(400, err.to_string()),
-        }
-    }
-
-    fn handle_helper_actions_set(&self, key: &str, value: &Value) -> ApiReply {
-        if !key.is_empty() && key != "actions" {
-            return ApiReply::err(
-                400,
-                format!("unsupported actions.json key '{key}' (pass whole actions array)"),
-            );
-        }
-        let raw = match value {
-            Value::Array(_) => match serde_json::to_string(value) {
-                Ok(s) => s,
-                Err(err) => return ApiReply::err(400, err.to_string()),
-            },
-            Value::String(s) => s.clone(),
-            _ => {
-                return ApiReply::err(
-                    400,
-                    "actions.json requires a JSON array or JSON-encoded string",
-                );
-            }
-        };
-        let proposed = match parse_and_validate_helper_actions(&raw) {
-            Ok(entries) => entries,
-            Err(err) => return ApiReply::err(400, err.to_string()),
-        };
-
-        match try_write_helper_actions_if_ungated(&self.config_dir, &proposed) {
-            Ok(HelperActionsWriteOutcome::Applied(_)) => ApiReply::ok(json!({
-                "ok": true,
-                "file": HELPER_ACTIONS_FILENAME,
-                "actions": proposed,
-            })),
-            Ok(HelperActionsWriteOutcome::ApprovalRequired(_)) => match self
-                .approvals
-                .stage(ApprovalKind::HelperActionsSet { actions: proposed })
-            {
-                Ok(card) => ApiReply::ok(json!({
-                    "ok": false,
-                    "status": "prompt_user_required",
-                    "approval_required": true,
-                    "approval": card,
-                })),
-                Err(err) => ApiReply::err(400, err),
-            },
             Err(err) => ApiReply::err(400, err.to_string()),
         }
     }
@@ -1123,7 +1043,7 @@ impl UiAppState {
                         .map_err(|err| ApiReply::err(400, err.to_string()))?;
                     return Ok(());
                 }
-                Err(err) if is_clean_owod_fallback(&err) => {
+                Err(err) if is_fallback_eligible(&err) => {
                     // Pillar 1 standalone fallback when `owod` is absent/draining.
                 }
                 Err(err) => {
@@ -1281,7 +1201,7 @@ impl UiAppState {
                 }),
                 should_shutdown: false,
             },
-            Err(err) if is_clean_owod_fallback(&err) => {
+            Err(err) if is_fallback_eligible(&err) => {
                 self.console_invoke_standalone(command, &args_val)
             }
             Err(CtlError::Remote(err)) => {
