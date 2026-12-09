@@ -15,7 +15,7 @@ use owo_cli::setup::{
 use owo_cli::ui_api::UiAppState;
 use owo_cli::ui_approvals::{ApprovalDecision, ApprovalStatus, ApprovalStore};
 use owo_cli::ui_assets::render_index_html;
-use owo_cli::ui_guard::{ApiEndpoint, Method, Request, Route, TransportMode, UiSurface, route};
+use owo_cli::ui_guard::{ApiEndpoint, Method, Request, Route, TransportMode, route};
 use owo_config::write_atomic_secure;
 use serde_json::{Value, json};
 
@@ -411,7 +411,7 @@ fn ui_setup_surface_and_api_setup_status_work_under_strict_csp() -> Result<(), B
     assert_eq!(
         page_route,
         Ok(Route::Index {
-            surface: UiSurface::Setup
+            surface: "setup".to_string()
         })
     );
 
@@ -435,7 +435,7 @@ fn ui_setup_surface_and_api_setup_status_work_under_strict_csp() -> Result<(), B
         })
     );
 
-    let html = render_index_html(UiSurface::Setup, "owo_brass");
+    let html = render_index_html("setup", "owo_brass");
     assert!(html.contains("data-owo-surface=\"setup\""));
     assert!(html.contains("Setup Wizard"));
     assert!(!html.contains("style="));

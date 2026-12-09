@@ -45,91 +45,79 @@ pub const MUX_SETTINGS_TOOLS: [&str; 12] = [
     "manage_addon",
 ];
 
-/// Strict compile-time enum of supported `owo ui` surfaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UiSurface {
-    Config,
-    Mux,
-    Speak,
-    Hardware,
-    Macros,
-    Maker,
-    Harness,
-    Install,
-    Setup,
-    Approve,
-    Print,
+/// Default landing surface for the Single Master UI Shell (`owo ui` with no args).
+pub const DEFAULT_SURFACE: &str = "overview";
+
+/// Core built-in views always available in the Single Master UI Shell.
+pub const CORE_SURFACES: [&str; 5] = ["overview", "config", "approve", "install", "setup"];
+
+/// Bundled product surfaces shipped in `owo-cli` (also extensible via drop-in manifests).
+pub const BUNDLED_PRODUCT_SURFACES: [&str; 7] = [
+    "mux", "speak", "hardware", "macros", "maker", "harness", "print",
+];
+
+/// Validates a strict lowercase surface identifier (`^[a-z0-9][a-z0-9_-]{0,31}$`).
+///
+/// Rejects empty strings, names > 32 bytes, uppercase letters, path separators, dots, and traversal.
+#[must_use]
+pub fn is_valid_surface_name(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let first_ok = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
+    let rest_ok = bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-');
+    first_ok && rest_ok
 }
 
-impl UiSurface {
-    /// All canonical surface names in display order.
-    pub const ALL: [Self; 11] = [
-        Self::Config,
-        Self::Mux,
-        Self::Speak,
-        Self::Hardware,
-        Self::Macros,
-        Self::Maker,
-        Self::Harness,
-        Self::Install,
-        Self::Setup,
-        Self::Approve,
-        Self::Print,
-    ];
+/// Returns `true` if `name` is a valid, registered surface (core view, bundled product, or
+/// manifest-registered dynamic surface). Rejects unregistered and traversal names fail-closed.
+#[must_use]
+pub fn is_allowed_surface(name: &str, dynamic_surfaces: &[String]) -> bool {
+    is_valid_surface_name(name)
+        && (CORE_SURFACES.contains(&name)
+            || BUNDLED_PRODUCT_SURFACES.contains(&name)
+            || dynamic_surfaces.iter().any(|s| s == name))
+}
 
-    /// Parses a strict lowercase surface identifier. Rejects unknown names and traversal.
-    #[must_use]
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "config" => Some(Self::Config),
-            "mux" => Some(Self::Mux),
-            "speak" => Some(Self::Speak),
-            "hardware" => Some(Self::Hardware),
-            "macros" => Some(Self::Macros),
-            "maker" => Some(Self::Maker),
-            "harness" => Some(Self::Harness),
-            "install" => Some(Self::Install),
-            "setup" => Some(Self::Setup),
-            "approve" => Some(Self::Approve),
-            "print" => Some(Self::Print),
-            _ => None,
+/// Formats a consistent fail-closed error message for an unknown UI surface.
+#[must_use]
+pub fn unknown_surface_error(raw: &str, dynamic_surfaces: &[String]) -> String {
+    let mut expected: Vec<&str> = CORE_SURFACES
+        .iter()
+        .chain(BUNDLED_PRODUCT_SURFACES.iter())
+        .copied()
+        .collect();
+    for dyn_s in dynamic_surfaces {
+        if !expected.contains(&dyn_s.as_str()) {
+            expected.push(dyn_s.as_str());
         }
     }
+    format!(
+        "unknown ui surface '{raw}' (expected one of: {})",
+        expected.join(", ")
+    )
+}
 
-    /// Canonical lowercase identifier.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Config => "config",
-            Self::Mux => "mux",
-            Self::Speak => "speak",
-            Self::Hardware => "hardware",
-            Self::Macros => "macros",
-            Self::Maker => "maker",
-            Self::Harness => "harness",
-            Self::Install => "install",
-            Self::Setup => "setup",
-            Self::Approve => "approve",
-            Self::Print => "print",
-        }
-    }
-
-    /// Human-readable title for the surface.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Config => "Config",
-            Self::Mux => "OwO Mux",
-            Self::Speak => "OwO Speak",
-            Self::Hardware => "OwO Hardware",
-            Self::Macros => "OwO Macros",
-            Self::Maker => "OwO Maker",
-            Self::Harness => "OwO Harness",
-            Self::Install => "Modular Installer",
-            Self::Setup => "Setup Wizard",
-            Self::Approve => "Approvals",
-            Self::Print => "OwO Print",
-        }
+/// Returns a human-readable default title for a core or bundled surface, falling back to `surface`.
+#[must_use]
+pub fn surface_label(surface: &str) -> &str {
+    match surface {
+        "overview" => "Overview",
+        "config" => "Config",
+        "approve" => "Approvals",
+        "install" => "Install & Updates",
+        "setup" => "Setup Wizard",
+        "mux" => "OwO Mux",
+        "speak" => "OwO Speak",
+        "hardware" => "OwO Hardware",
+        "macros" => "OwO Macros",
+        "maker" => "OwO Maker",
+        "harness" => "OwO Harness",
+        "print" => "OwO Print",
+        other => other,
     }
 }
 
@@ -164,36 +152,51 @@ fn is_valid_subpath_segment(seg: &str) -> bool {
 /// Parsed `owo ui` launch target (`<surface>` or `<surface>/<path>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiTarget {
-    pub surface: UiSurface,
+    pub surface: String,
     pub path: Option<String>,
 }
 
 impl UiTarget {
-    /// Parses `<surface>[/<path>]`, rejecting unknown surfaces and invalid subpaths fail-closed.
+    /// Default target launching the Single Master UI Shell at `overview`.
+    #[must_use]
+    pub fn default_overview() -> Self {
+        Self {
+            surface: DEFAULT_SURFACE.to_string(),
+            path: None,
+        }
+    }
+
+    /// Parses `<surface>[/<path>]` against built-in core and bundled product surfaces.
     pub fn parse(raw: &str) -> Result<Self, String> {
+        Self::parse_with_surfaces(raw, &[])
+    }
+
+    /// Parses `<surface>[/<path>]` against core views, bundled products, and manifest-registered
+    /// dynamic surfaces, rejecting unknown surfaces and invalid subpaths fail-closed.
+    pub fn parse_with_surfaces(raw: &str, dynamic_surfaces: &[String]) -> Result<Self, String> {
         let (surface_raw, subpath_raw) = match raw.split_once('/') {
             Some((s, p)) => (s, Some(p)),
             None => (raw, None),
         };
-        let surface = UiSurface::parse(surface_raw).ok_or_else(|| {
-            format!(
-                "unknown ui surface '{surface_raw}' (expected one of: {})",
-                UiSurface::ALL.map(UiSurface::as_str).join(", ")
-            )
-        })?;
+        if !is_allowed_surface(surface_raw, dynamic_surfaces) {
+            return Err(unknown_surface_error(surface_raw, dynamic_surfaces));
+        }
         let path = match subpath_raw {
             Some(p) => Some(validate_subpath(p)?.to_string()),
             None => None,
         };
-        Ok(Self { surface, path })
+        Ok(Self {
+            surface: surface_raw.to_string(),
+            path,
+        })
     }
 
     /// Formats the canonical `<surface>` or `<surface>/<path>` CLI argument.
     #[must_use]
     pub fn to_arg(&self) -> String {
         match &self.path {
-            Some(p) => format!("{}/{p}", self.surface.as_str()),
-            None => self.surface.as_str().to_string(),
+            Some(p) => format!("{}/{p}", self.surface),
+            None => self.surface.clone(),
         }
     }
 }
@@ -258,6 +261,7 @@ pub enum ApiEndpoint {
     ApproveList,
     ApproveStage,
     ApproveConfirm,
+    ShellNav,
     ConsoleStream,
     ConsoleInvoke,
     Bye,
@@ -270,11 +274,11 @@ pub enum ApiEndpoint {
     },
 }
 
-/// Validated route returned by [`route`].
+/// Validated route returned by [`route`] / [`route_with_surfaces`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
     Index {
-        surface: UiSurface,
+        surface: String,
     },
     Static(String),
     Api {
@@ -361,8 +365,19 @@ pub fn is_valid_header_name(name: &str) -> bool {
         })
 }
 
-/// Single entry point validating Host, Origin, Token, Content-Length, and route path.
+/// Single entry point validating Host, Origin, Token, Content-Length, and route path
+/// against built-in core and bundled product surfaces.
 pub fn route(req: &Request<'_>, mode: TransportMode<'_>) -> Result<Route, Denial> {
+    route_with_surfaces(req, mode, &[])
+}
+
+/// Validates Host, Origin, Token, Content-Length, and route path against core views,
+/// bundled product surfaces, and manifest-registered `dynamic_surfaces`.
+pub fn route_with_surfaces(
+    req: &Request<'_>,
+    mode: TransportMode<'_>,
+    dynamic_surfaces: &[String],
+) -> Result<Route, Denial> {
     check_host_and_origin(req.host_header, req.origin_header, mode)?;
 
     let (path, _query) = split_target(req.target);
@@ -391,6 +406,7 @@ pub fn route(req: &Request<'_>, mode: TransportMode<'_>) -> Result<Route, Denial
             (Method::Get, "/api/approve/list") => (ApiEndpoint::ApproveList, false),
             (Method::Post, "/api/approve/stage") => (ApiEndpoint::ApproveStage, true),
             (Method::Post, "/api/approve/confirm") => (ApiEndpoint::ApproveConfirm, true),
+            (Method::Get, "/api/shell/nav") => (ApiEndpoint::ShellNav, false),
             (Method::Get, "/api/console/stream") => (ApiEndpoint::ConsoleStream, false),
             (Method::Post, "/api/console/invoke") => (ApiEndpoint::ConsoleInvoke, true),
             (Method::Post, "/api/bye") => (ApiEndpoint::Bye, true),
@@ -414,18 +430,28 @@ pub fn route(req: &Request<'_>, mode: TransportMode<'_>) -> Result<Route, Denial
         Method::Get => {
             if path == "/" {
                 return Ok(Route::Index {
-                    surface: UiSurface::Config,
+                    surface: DEFAULT_SURFACE.to_string(),
                 });
             }
-            if let Some(surface) = path.strip_prefix('/').and_then(UiSurface::parse) {
-                return Ok(Route::Index { surface });
-            }
-            if let Some(subpath) = path.strip_prefix("/hardware/")
-                && validate_subpath(subpath).is_ok()
-            {
-                return Ok(Route::Index {
-                    surface: UiSurface::Hardware,
-                });
+            if let Some(rest) = path.strip_prefix('/') {
+                match rest.split_once('/') {
+                    None => {
+                        if is_allowed_surface(rest, dynamic_surfaces) {
+                            return Ok(Route::Index {
+                                surface: rest.to_string(),
+                            });
+                        }
+                    }
+                    Some((surface, subpath)) => {
+                        if is_allowed_surface(surface, dynamic_surfaces)
+                            && validate_subpath(subpath).is_ok()
+                        {
+                            return Ok(Route::Index {
+                                surface: surface.to_string(),
+                            });
+                        }
+                    }
+                }
             }
             static_path(path).map(Route::Static).ok_or(Denial::NotFound)
         }
@@ -634,4 +660,133 @@ pub fn check_json_depth(bytes: &[u8], max_depth: usize) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unix_get(target: &str) -> Request<'_> {
+        Request {
+            method: Method::Get,
+            target,
+            host_header: None,
+            origin_header: None,
+            token_header: None,
+            content_length_header: None,
+            has_transfer_encoding: false,
+        }
+    }
+
+    #[test]
+    fn open_world_surface_routing_accepts_core_and_manifest_surfaces() {
+        for core in CORE_SURFACES {
+            assert!(is_allowed_surface(core, &[]));
+            assert_eq!(
+                route(&unix_get(&format!("/{core}")), TransportMode::UnixSocket),
+                Ok(Route::Index {
+                    surface: core.to_string(),
+                })
+            );
+        }
+
+        // Bare root defaults to the Master UI Shell overview home.
+        assert_eq!(
+            route(&unix_get("/"), TransportMode::UnixSocket),
+            Ok(Route::Index {
+                surface: "overview".to_string(),
+            })
+        );
+
+        // Unregistered dynamic surface is rejected as Index (falls through to Static which 404s in HTTP).
+        assert_eq!(
+            route(&unix_get("/synthwave"), TransportMode::UnixSocket),
+            Ok(Route::Static("synthwave".to_string()))
+        );
+        assert!(UiTarget::parse("synthwave").is_err());
+
+        // Once registered via a validated drop-in manifest, both bare and deep-linked paths route to Index.
+        let dyn_surfaces = vec!["synthwave".to_string()];
+        assert_eq!(
+            route_with_surfaces(
+                &unix_get("/synthwave"),
+                TransportMode::UnixSocket,
+                &dyn_surfaces
+            ),
+            Ok(Route::Index {
+                surface: "synthwave".to_string(),
+            })
+        );
+        assert_eq!(
+            route_with_surfaces(
+                &unix_get("/synthwave/presets/lead"),
+                TransportMode::UnixSocket,
+                &dyn_surfaces
+            ),
+            Ok(Route::Index {
+                surface: "synthwave".to_string(),
+            })
+        );
+        assert_eq!(
+            UiTarget::parse_with_surfaces("synthwave/presets", &dyn_surfaces),
+            Ok(UiTarget {
+                surface: "synthwave".to_string(),
+                path: Some("presets".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn open_world_surface_routing_rejects_traversal_and_invalid_names_fail_closed() {
+        let dyn_surfaces = vec!["../escape".to_string(), "BadCaps".to_string()];
+        for bad in [
+            "",
+            "../etc/passwd",
+            "..%2fconfig",
+            "Config",
+            "terminal",
+            "pad",
+            "unknown",
+            "-leading-dash",
+            "has.dot",
+            "../escape",
+            "BadCaps",
+        ] {
+            assert!(
+                !is_allowed_surface(bad, &dyn_surfaces),
+                "must reject invalid or unregistered surface '{bad}'"
+            );
+            assert!(UiTarget::parse_with_surfaces(bad, &dyn_surfaces).is_err());
+        }
+
+        assert_eq!(
+            route_with_surfaces(
+                &unix_get("/../etc/passwd"),
+                TransportMode::UnixSocket,
+                &dyn_surfaces
+            ),
+            Err(Denial::NotFound)
+        );
+        assert_eq!(
+            route_with_surfaces(
+                &unix_get("/config/../secret"),
+                TransportMode::UnixSocket,
+                &dyn_surfaces
+            ),
+            Err(Denial::NotFound)
+        );
+        // Hardware static bundle asset with `.` falls through to Route::Static, not Index.
+        assert_eq!(
+            route(&unix_get("/hardware/app.js"), TransportMode::UnixSocket),
+            Ok(Route::Static("hardware/app.js".to_string()))
+        );
+        // Shell nav API route is recognized.
+        assert_eq!(
+            route(&unix_get("/api/shell/nav"), TransportMode::UnixSocket),
+            Ok(Route::Api {
+                endpoint: ApiEndpoint::ShellNav,
+                body_length: 0,
+            })
+        );
+    }
 }

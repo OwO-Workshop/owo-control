@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use owo_cli::ui_api::UiAppState;
-use owo_cli::ui_guard::UiSurface;
 use owo_cli::ui_hardware_bundle::{HardwareBundleLoad, resolve_hardware_bundle};
 use owo_cli::ui_http::{UiLoopbackServer, serve_unix_http_stream};
 use owo_ctl::{AuditToken, VerifiedPeer};
@@ -30,8 +29,25 @@ impl OwodUiContext {
     /// Initializes `UiAppState` and resolves the verified Hardware Studio bundle.
     #[must_use]
     pub fn new(config_dir: PathBuf, runtime_dir: PathBuf, app_search_dirs: Vec<PathBuf>) -> Self {
+        Self::with_manifest_share_dirs(
+            config_dir,
+            runtime_dir,
+            app_search_dirs,
+            owo_config::default_component_share_dirs(),
+        )
+    }
+
+    /// Initializes `UiAppState` with explicit drop-in manifest share directories matching `owod`.
+    #[must_use]
+    pub fn with_manifest_share_dirs(
+        config_dir: PathBuf,
+        runtime_dir: PathBuf,
+        app_search_dirs: Vec<PathBuf>,
+        manifest_share_dirs: Vec<PathBuf>,
+    ) -> Self {
         let hardware_bundle = resolve_hardware_bundle(&config_dir, &runtime_dir);
-        let state = UiAppState::new(config_dir, runtime_dir, app_search_dirs);
+        let state = UiAppState::new(config_dir, runtime_dir, app_search_dirs)
+            .with_manifest_share_dirs(manifest_share_dirs);
         Self {
             state: Arc::new(state),
             hardware_bundle: Arc::new(hardware_bundle),
@@ -86,7 +102,7 @@ impl LazyLoopbackSession {
 
     /// Returns the URL-fragment authenticated launch URL for `surface`.
     #[must_use]
-    pub fn url_for_target(&self, surface: UiSurface, path: Option<&str>) -> String {
+    pub fn url_for_target(&self, surface: &str, path: Option<&str>) -> String {
         self.server.url_for_target(surface, path)
     }
 

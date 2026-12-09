@@ -13,8 +13,9 @@ use owo_cli::ui_api::{UiAppState, validate_workspace_slug};
 use owo_cli::ui_approvals::{ApprovalDecision, ApprovalKind, ApprovalStatus, ApprovalStore};
 use owo_cli::ui_assets::{embedded_asset, render_index_html};
 use owo_cli::ui_guard::{
-    ApiEndpoint, Denial, MAX_BODY_BYTES, MUX_SETTINGS_TOOLS, Method, Request, Route, STRICT_CSP,
-    TransportMode, UiSurface, check_json_depth, route, tokens_match, validate_loopback_addr,
+    ApiEndpoint, BUNDLED_PRODUCT_SURFACES, CORE_SURFACES, Denial, MAX_BODY_BYTES,
+    MUX_SETTINGS_TOOLS, Method, Request, Route, STRICT_CSP, TransportMode, check_json_depth,
+    is_allowed_surface, route, tokens_match, validate_loopback_addr,
 };
 use owo_cli::ui_http::{UiLoopbackServer, UiUnixServer};
 use owo_config::{ConfigFile, ensure_secure_dir, write_atomic_secure};
@@ -162,21 +163,16 @@ fn guard_rejects_non_loopback_wrong_origin_dns_rebind_missing_token_and_oversize
     );
     assert!(validate_loopback_addr(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)).is_err());
 
-    // Strict 11-surface canonical enum
-    for s in [
-        "config", "mux", "speak", "hardware", "macros", "maker", "harness", "install", "setup",
-        "approve", "print",
-    ] {
-        assert!(UiSurface::parse(s).is_some(), "expected surface {s}");
+    // Open-world core + bundled product surfaces
+    for s in CORE_SURFACES.iter().chain(BUNDLED_PRODUCT_SURFACES.iter()) {
+        assert!(is_allowed_surface(s, &[]), "expected surface {s}");
     }
-    assert_eq!(UiSurface::ALL.len(), 11);
+    assert_eq!(CORE_SURFACES.len(), 5);
+    assert_eq!(BUNDLED_PRODUCT_SURFACES.len(), 7);
     for bad in [
         "", "evil", "../etc", "settings", "CONFIG", "studio", "helper", "control", "mcp",
     ] {
-        assert!(
-            UiSurface::parse(bad).is_none(),
-            "unexpectedly accepted {bad}"
-        );
+        assert!(!is_allowed_surface(bad, &[]), "unexpectedly accepted {bad}");
     }
 
     // Constant-time token matching
@@ -325,38 +321,40 @@ fn embedded_ui_assets_contain_zero_external_urls_and_all_spec_files() -> Result<
         );
     }
 
-    let html_cfg = render_index_html(UiSurface::Config, "owo_brass");
+    let html_cfg = render_index_html("config", "owo_brass");
     assert!(html_cfg.contains("data-owo-theme=\"owo_brass\""));
     assert!(html_cfg.contains("data-owo-surface=\"config\""));
     assert!(html_cfg.contains("/icons/owo-control.svg"));
     assert!(!html_cfg.contains("meta name=\"owo-token\""));
     assert!(!html_cfg.contains("http://") && !html_cfg.contains("https://"));
 
-    let html_approve = render_index_html(UiSurface::Approve, "nord");
+    let html_approve = render_index_html("approve", "nord");
     assert!(html_approve.contains("data-owo-surface=\"approve\""));
     assert!(html_approve.contains("data-owo-theme=\"nord\""));
 
-    let html_macros = render_index_html(UiSurface::Macros, "owo_brass");
+    let html_macros = render_index_html("macros", "owo_brass");
     assert!(html_macros.contains("data-owo-surface=\"macros\""));
     assert!(html_macros.contains("OwO Macros"));
 
-    let html_maker = render_index_html(UiSurface::Maker, "owo_brass");
+    let html_maker = render_index_html("maker", "owo_brass");
     assert!(html_maker.contains("data-owo-surface=\"maker\""));
     assert!(html_maker.contains("OwO Maker"));
 
-    let html_hw = render_index_html(UiSurface::Hardware, "owo_brass");
+    let html_hw = render_index_html("hardware", "owo_brass");
     assert!(html_hw.contains("data-owo-surface=\"hardware\""));
     assert!(html_hw.contains("OwO Hardware"));
     assert!(!html_hw.contains("Hardware Studio"));
 
     let app_js = std::str::from_utf8(embedded_asset("app.js").ok_or("missing app.js")?.bytes)?;
     for required in [
-        "id: 'macros'",
-        "id: 'maker'",
-        "id: 'print'",
+        "id: 'overview'",
+        "surface: 'macros'",
+        "surface: 'maker'",
+        "surface: 'print'",
         "id: 'owo-macros'",
         "id: 'owo-maker'",
         "id: 'owo-print'",
+        "/api/shell/nav",
         "/icons/owo-macros.svg",
         "/icons/owo-maker.svg",
         "/icons/owo-print.svg",
@@ -1551,7 +1549,7 @@ fn mux_apps_api_crud_round_trip_over_loopback_and_unix_with_strict_csp()
     let env = ShortEnv::new("ma")?;
 
     // 1. Verify embedded UI assets for `owo ui mux` have External App Sessions, zero inline style=, zero external URLs.
-    let mux_html = render_index_html(UiSurface::Mux, "owo_brass");
+    let mux_html = render_index_html("mux", "owo_brass");
     assert!(mux_html.contains("data-owo-surface=\"mux\""));
     assert!(!mux_html.contains("style="));
     assert!(!mux_html.contains("http://"));

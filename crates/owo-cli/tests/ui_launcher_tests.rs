@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use owo_cli::ui_api::UiAppState;
 use owo_cli::ui_guard::{
-    MAX_SUBPATH_BYTES, Method, Request, Route, TransportMode, UiSurface, UiTarget, route,
-    validate_subpath,
+    BUNDLED_PRODUCT_SURFACES, MAX_SUBPATH_BYTES, Method, Request, Route, TransportMode, UiTarget,
+    is_allowed_surface, route, surface_label, validate_subpath,
 };
 use owo_cli::ui_http::UiLoopbackServer;
 use owo_config::ensure_secure_dir;
@@ -135,26 +135,22 @@ fn parse_loopback_url(url: &str) -> Result<ParsedLoopbackUrl, Box<dyn Error>> {
 
 #[test]
 fn macros_maker_and_hardware_surfaces_parsed_and_routed() -> Result<(), Box<dyn Error>> {
-    assert_eq!(UiSurface::parse("macros"), Some(UiSurface::Macros));
-    assert_eq!(UiSurface::Macros.as_str(), "macros");
-    assert_eq!(UiSurface::Macros.label(), "OwO Macros");
-    assert!(UiSurface::ALL.contains(&UiSurface::Macros));
+    assert!(is_allowed_surface("macros", &[]));
+    assert_eq!(surface_label("macros"), "OwO Macros");
+    assert!(BUNDLED_PRODUCT_SURFACES.contains(&"macros"));
 
-    assert_eq!(UiSurface::parse("maker"), Some(UiSurface::Maker));
-    assert_eq!(UiSurface::Maker.as_str(), "maker");
-    assert_eq!(UiSurface::Maker.label(), "OwO Maker");
-    assert!(UiSurface::ALL.contains(&UiSurface::Maker));
+    assert!(is_allowed_surface("maker", &[]));
+    assert_eq!(surface_label("maker"), "OwO Maker");
+    assert!(BUNDLED_PRODUCT_SURFACES.contains(&"maker"));
 
-    assert_eq!(UiSurface::parse("hardware"), Some(UiSurface::Hardware));
-    assert_eq!(UiSurface::Hardware.as_str(), "hardware");
-    assert_eq!(UiSurface::Hardware.label(), "OwO Hardware");
-    assert!(UiSurface::ALL.contains(&UiSurface::Hardware));
+    assert!(is_allowed_surface("hardware", &[]));
+    assert_eq!(surface_label("hardware"), "OwO Hardware");
+    assert!(BUNDLED_PRODUCT_SURFACES.contains(&"hardware"));
 
     // Retired / non-canonical surface names must fail closed.
     for retired in ["studio", "hardware-studio", "helper", "control", "mcp"] {
-        assert_eq!(
-            UiSurface::parse(retired),
-            None,
+        assert!(
+            !is_allowed_surface(retired, &[]),
             "unexpectedly accepted retired or non-canonical surface {retired}"
         );
     }
@@ -164,9 +160,9 @@ fn macros_maker_and_hardware_surfaces_parsed_and_routed() -> Result<(), Box<dyn 
         token: "0123456789abcdef0123456789abcdef",
     };
     for (target, expected) in [
-        ("/macros", UiSurface::Macros),
-        ("/maker", UiSurface::Maker),
-        ("/hardware", UiSurface::Hardware),
+        ("/macros", "macros"),
+        ("/maker", "maker"),
+        ("/hardware", "hardware"),
     ] {
         let req = Request {
             method: Method::Get,
@@ -177,15 +173,20 @@ fn macros_maker_and_hardware_surfaces_parsed_and_routed() -> Result<(), Box<dyn 
             content_length_header: None,
             has_transfer_encoding: false,
         };
-        assert_eq!(route(&req, mode), Ok(Route::Index { surface: expected }));
+        assert_eq!(
+            route(&req, mode),
+            Ok(Route::Index {
+                surface: expected.to_string()
+            })
+        );
     }
 
     let macros_setup = UiTarget::parse("macros/setup")?;
-    assert_eq!(macros_setup.surface, UiSurface::Macros);
+    assert_eq!(macros_setup.surface, "macros");
     assert_eq!(macros_setup.path.as_deref(), Some("setup"));
 
     let maker_dfm = UiTarget::parse("maker/dfm")?;
-    assert_eq!(maker_dfm.surface, UiSurface::Maker);
+    assert_eq!(maker_dfm.surface, "maker");
     assert_eq!(maker_dfm.path.as_deref(), Some("dfm"));
 
     Ok(())
@@ -193,10 +194,9 @@ fn macros_maker_and_hardware_surfaces_parsed_and_routed() -> Result<(), Box<dyn 
 
 #[test]
 fn print_surface_parsed_and_routed() -> Result<(), Box<dyn Error>> {
-    assert_eq!(UiSurface::parse("print"), Some(UiSurface::Print));
-    assert_eq!(UiSurface::Print.as_str(), "print");
-    assert_eq!(UiSurface::Print.label(), "OwO Print");
-    assert!(UiSurface::ALL.contains(&UiSurface::Print));
+    assert!(is_allowed_surface("print", &[]));
+    assert_eq!(surface_label("print"), "OwO Print");
+    assert!(BUNDLED_PRODUCT_SURFACES.contains(&"print"));
 
     let req = Request {
         method: Method::Get,
@@ -214,7 +214,7 @@ fn print_surface_parsed_and_routed() -> Result<(), Box<dyn Error>> {
     assert_eq!(
         route(&req, mode),
         Ok(Route::Index {
-            surface: UiSurface::Print
+            surface: "print".to_string()
         })
     );
     Ok(())
@@ -223,15 +223,15 @@ fn print_surface_parsed_and_routed() -> Result<(), Box<dyn Error>> {
 #[test]
 fn ui_target_and_subpath_validation() -> Result<(), Box<dyn Error>> {
     let bare = UiTarget::parse("print")?;
-    assert_eq!(bare.surface, UiSurface::Print);
+    assert_eq!(bare.surface, "print");
     assert_eq!(bare.path, None);
 
     let nested = UiTarget::parse("hardware/setup")?;
-    assert_eq!(nested.surface, UiSurface::Hardware);
+    assert_eq!(nested.surface, "hardware");
     assert_eq!(nested.path.as_deref(), Some("setup"));
 
     let deep = UiTarget::parse("hardware/setup/step-1_A")?;
-    assert_eq!(deep.surface, UiSurface::Hardware);
+    assert_eq!(deep.surface, "hardware");
     assert_eq!(deep.path.as_deref(), Some("setup/step-1_A"));
 
     let max_len_path = "a".repeat(MAX_SUBPATH_BYTES);
@@ -275,21 +275,21 @@ fn url_for_target_encodes_token_and_optional_subpath() -> Result<(), Box<dyn Err
     let env = LauncherEnv::new("url")?;
     let server = UiLoopbackServer::bind_ephemeral(env.ui_state(), Duration::from_secs(5))?;
 
-    let bare_url = server.url_for_target(UiSurface::Print, None);
+    let bare_url = server.url_for_target("print", None);
     let parsed_bare = parse_loopback_url(&bare_url)?;
     assert_eq!(parsed_bare.port, server.port());
     assert_eq!(parsed_bare.surface, "print");
     assert_eq!(parsed_bare.token, server.token());
     assert_eq!(parsed_bare.subpath, None);
 
-    let deep_url = server.url_for_target(UiSurface::Hardware, Some("setup/step-1"));
+    let deep_url = server.url_for_target("hardware", Some("setup/step-1"));
     let parsed_deep = parse_loopback_url(&deep_url)?;
     assert_eq!(parsed_deep.port, server.port());
     assert_eq!(parsed_deep.surface, "hardware");
     assert_eq!(parsed_deep.token, server.token());
     assert_eq!(parsed_deep.subpath.as_deref(), Some("setup/step-1"));
 
-    let sanitized_url = server.url_for_target(UiSurface::Hardware, Some("../evil"));
+    let sanitized_url = server.url_for_target("hardware", Some("../evil"));
     assert!(!sanitized_url.contains(".."));
     Ok(())
 }
@@ -674,5 +674,109 @@ fn cli_ui_routes_via_owod_mux_open_ui_surface_without_spawning_owo_mux()
     assert_eq!(recorded.1["surface"], json!("hardware"));
     assert_eq!(recorded.1["path"], json!("setup"));
 
+    Ok(())
+}
+
+#[test]
+fn bare_owo_ui_serves_master_shell_at_overview_with_strict_csp_and_deep_links_same_shell()
+-> Result<(), Box<dyn Error>> {
+    let env = LauncherEnv::new("master")?;
+
+    // Bare `owo ui` (no surface arg) launches the unified Master UI Shell at `overview`.
+    let out = env
+        .owo_cmd()
+        .args([
+            "ui",
+            "--detach",
+            "--json",
+            "--browser",
+            "--no-open",
+            "--idle-timeout-secs",
+            "20",
+        ])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "bare `owo ui` failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: Value = serde_json::from_str(String::from_utf8(out.stdout)?.trim())?;
+    let url = payload["url"]
+        .as_str()
+        .ok_or("missing url in bare owo ui json output")?;
+    let parsed = parse_loopback_url(url)?;
+    assert_eq!(parsed.surface, "overview");
+    assert_eq!(parsed.subpath, None);
+
+    // GET / and GET /overview serve Master UI Shell at overview with STRICT_CSP.
+    for path in ["/", "/overview"] {
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            parsed.port
+        );
+        let (status, resp) = send_tcp_request(parsed.port, &req)?;
+        assert_eq!(status, 200, "{path}: {resp}");
+        assert!(
+            resp.contains(&format!(
+                "Content-Security-Policy: {}",
+                owo_cli::ui_guard::STRICT_CSP
+            )),
+            "missing STRICT_CSP on {path}"
+        );
+        assert!(
+            resp.contains("data-owo-surface=\"overview\""),
+            "expected overview surface on {path}"
+        );
+        assert!(
+            resp.contains("id=\"owo-console-toggle-btn\""),
+            "expected Control Console toggle button on {path}"
+        );
+    }
+
+    // Deep-link `/config` and `/print/h2c-desk` on the SAME loopback shell.
+    for (path, expected_surface) in [("/config", "config"), ("/print/h2c-desk", "print")] {
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            parsed.port
+        );
+        let (status, resp) = send_tcp_request(parsed.port, &req)?;
+        assert_eq!(status, 200, "{path}: {resp}");
+        assert!(
+            resp.contains(&format!("data-owo-surface=\"{expected_surface}\"")),
+            "expected {expected_surface} on {path}"
+        );
+    }
+
+    // GET /api/shell/nav returns core views + products in Pillar 1 standalone mode.
+    let nav_req = format!(
+        "GET /api/shell/nav HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-OwO-Token: {}\r\nConnection: close\r\n\r\n",
+        parsed.port, parsed.token
+    );
+    let (nav_status, nav_resp) = send_tcp_request(parsed.port, &nav_req)?;
+    assert_eq!(nav_status, 200, "{nav_resp}");
+    let (_, nav_body) = nav_resp
+        .split_once("\r\n\r\n")
+        .ok_or("missing HTTP body separator")?;
+    let nav_json: Value = serde_json::from_str(nav_body)?;
+    assert_eq!(nav_json["default_surface"], serde_json::json!("overview"));
+    assert_eq!(nav_json["owod_connected"], serde_json::json!(false));
+    let core_ids: Vec<&str> = nav_json["core_views"]
+        .as_array()
+        .ok_or("missing core_views")?
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert_eq!(
+        core_ids,
+        vec!["overview", "config", "approve", "install", "setup"]
+    );
+
+    // Cleanly shut down detached loopback server.
+    let bye_req = format!(
+        "POST /api/bye HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-OwO-Token: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+        parsed.port, parsed.port, parsed.token
+    );
+    let (bye_status, bye_resp) = send_tcp_request(parsed.port, &bye_req)?;
+    assert_eq!(bye_status, 200, "{bye_resp}");
     Ok(())
 }

@@ -41,8 +41,8 @@ if [ -f "crates/owo-cli/src/ui_http.rs" ]; then
     exit 1
   fi
 fi
-if [ -f "crates/owo-cli/src/ui_assets.rs" ]; then
-  if grep -nE 'https?://' crates/owo-cli/src/ui_assets.rs; then
+if [ -f "crates/owo-cli/src/ui_assets.rs" ] || [ -d "crates/owo-cli/assets" ]; then
+  if grep -rnE 'https?://' crates/owo-cli/src/ui_assets.rs crates/owo-cli/assets 2>/dev/null; then
     echo "ERROR: External http(s) URL detected in embedded UI assets!" >&2
     exit 1
   fi

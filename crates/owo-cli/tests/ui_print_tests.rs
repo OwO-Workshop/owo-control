@@ -11,9 +11,7 @@ use std::time::Duration;
 
 use owo_cli::ui_api::UiAppState;
 use owo_cli::ui_assets::{embedded_asset, render_index_html};
-use owo_cli::ui_guard::{
-    Method, Request, Route, STRICT_CSP, TransportMode, UiSurface, UiTarget, route,
-};
+use owo_cli::ui_guard::{Method, Request, Route, STRICT_CSP, TransportMode, UiTarget, route};
 use owo_cli::ui_http::{UiLoopbackServer, UiUnixServer};
 use owo_config::{ConfigFile, ensure_secure_dir, write_atomic_secure};
 use owo_ipc::{
@@ -449,13 +447,13 @@ fn post_svc(ui_sock: &Path, action: &str, body: &Value) -> Result<Value, Box<dyn
 #[test]
 fn print_route_target_and_loopback_url() -> Result<(), Box<dyn Error>> {
     let target = UiTarget::parse("print/h2c-desk")?;
-    assert_eq!(target.surface, UiSurface::Print);
+    assert_eq!(target.surface, "print");
     assert_eq!(target.path.as_deref(), Some("h2c-desk"));
     assert_eq!(target.to_arg(), "print/h2c-desk");
 
     let env = PrintTestEnv::new("rt")?;
     let server = UiLoopbackServer::bind_ephemeral(env.ui_state(), Duration::from_secs(5))?;
-    let url = server.url_for_target(UiSurface::Print, Some("h2c-desk"));
+    let url = server.url_for_target("print", Some("h2c-desk"));
     assert!(
         url.starts_with(&format!("http://127.0.0.1:{}/print#t=", server.port())),
         "unexpected loopback url: {url}"
@@ -477,7 +475,7 @@ fn print_route_target_and_loopback_url() -> Result<(), Box<dyn Error>> {
     assert_eq!(
         route(&req_unix, TransportMode::UnixSocket),
         Ok(Route::Index {
-            surface: UiSurface::Print
+            surface: "print".to_string()
         })
     );
     Ok(())
@@ -594,7 +592,7 @@ fn print_service_rpc_over_unix_server_covers_dashboard_and_print_08d_contract()
 
 #[test]
 fn embedded_print_ui_assets_strict_csp_and_contract() -> Result<(), Box<dyn Error>> {
-    let html = render_index_html(UiSurface::Print, "owo_brass");
+    let html = render_index_html("print", "owo_brass");
     assert!(html.contains(r#"data-owo-surface="print""#));
     assert!(!html.contains("style="));
     assert!(!html.contains("<style"));
