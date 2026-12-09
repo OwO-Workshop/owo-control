@@ -295,11 +295,20 @@ impl ConfigGeneration {
             .map(|t| (t.generation, t.fingerprint.blake3_hex.as_str()))
     }
 
+    /// Primes initial fingerprints for existing `*.toml` files without emitting change events.
+    pub fn prime_dir(&mut self, config_dir: &Path) {
+        let _ = self.scan_dir_inner(config_dir, true);
+    }
+
     /// Scans `config_dir` for real (non-echo) changes across valid `*.toml` config files.
     ///
-    /// Returns a [`ConfigFileChange`] for every file whose `(ino, mtime, blake3)` changed since
-    /// the last scan (skipping initial priming and identical content writes to prevent echo loops).
+    /// Returns a [`ConfigFileChange`] for every file created or modified since priming whose
+    /// content hash changed, and prunes deleted files from the tracked table.
     pub fn scan_dir_changes(&mut self, config_dir: &Path) -> Vec<ConfigFileChange> {
+        self.scan_dir_inner(config_dir, false)
+    }
+
+    fn scan_dir_inner(&mut self, config_dir: &Path, priming: bool) -> Vec<ConfigFileChange> {
         let Ok(entries) = fs::read_dir(config_dir) else {
             return Vec::new();
         };
@@ -309,6 +318,9 @@ impl ConfigGeneration {
             .filter(|name| is_valid_config_file(name))
             .collect();
         filenames.sort();
+
+        let present: HashSet<&str> = filenames.iter().map(String::as_str).collect();
+        self.files.retain(|k, _| present.contains(k.as_str()));
 
         let mut changed = Vec::new();
         for filename in filenames {
@@ -351,7 +363,7 @@ impl ConfigGeneration {
                         top_level_keys: new_keys,
                     },
                 );
-                if content_changed {
+                if content_changed && !priming {
                     changed.push(ConfigFileChange {
                         file: filename,
                         generation: next_gen,
@@ -360,14 +372,29 @@ impl ConfigGeneration {
                     });
                 }
             } else {
+                let next_gen = if priming {
+                    self.config_rev
+                } else {
+                    self.config_rev = self.config_rev.saturating_add(1);
+                    self.config_rev
+                };
+                let changed_keys: Vec<String> = new_keys.keys().take(128).cloned().collect();
                 self.files.insert(
-                    filename,
+                    filename.clone(),
                     TrackedConfigFile {
                         fingerprint: fp,
-                        generation: self.config_rev,
+                        generation: next_gen,
                         top_level_keys: new_keys,
                     },
                 );
+                if !priming {
+                    changed.push(ConfigFileChange {
+                        file: filename,
+                        generation: next_gen,
+                        blake3: blake3_hex,
+                        changed_keys,
+                    });
+                }
             }
         }
         changed
@@ -375,33 +402,12 @@ impl ConfigGeneration {
 }
 
 fn extract_toml_top_keys(content: &str) -> BTreeMap<String, String> {
-    let mut map: BTreeMap<String, String> = BTreeMap::new();
-    let mut current_section: Option<String> = None;
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let inner = line.trim_matches(|c| c == '[' || c == ']').trim();
-            let top = inner.split('.').next().unwrap_or(inner).trim();
-            if !top.is_empty() {
-                current_section = Some(top.to_owned());
-                map.entry(top.to_owned()).or_default().push_str(line);
-                map.entry(top.to_owned()).or_default().push('\n');
-            }
-            continue;
-        }
-        if let Some(ref sec) = current_section {
-            let buf = map.entry(sec.clone()).or_default();
-            buf.push_str(line);
-            buf.push('\n');
-        } else if let Some((k, v)) = line.split_once('=') {
-            let key = k.trim().trim_matches('"');
-            if !key.is_empty() {
-                map.insert(key.to_owned(), v.trim().to_owned());
-            }
-        }
+    let mut map = BTreeMap::new();
+    let Ok(doc) = content.parse::<toml_edit::DocumentMut>() else {
+        return map;
+    };
+    for (k, item) in doc.as_table() {
+        map.insert(k.to_owned(), item.to_string());
     }
     map
 }
@@ -505,6 +511,7 @@ impl UpdateInventory {
 #[derive(Debug, Clone)]
 struct EventSubscription {
     origin: CallerOrigin,
+    pid: i32,
     patterns: BTreeMap<String, ()>,
 }
 
@@ -521,6 +528,7 @@ impl EventBus {
         &mut self,
         conn_id: ConnId,
         origin: CallerOrigin,
+        pid: i32,
         topics: &[String],
     ) -> Vec<String> {
         let entry = self
@@ -528,9 +536,11 @@ impl EventBus {
             .entry(conn_id)
             .or_insert_with(|| EventSubscription {
                 origin: origin.clone(),
+                pid,
                 patterns: BTreeMap::new(),
             });
         entry.origin = origin;
+        entry.pid = pid;
         for topic in topics {
             if is_valid_topic_pattern(topic) {
                 entry.patterns.insert(topic.clone(), ());
@@ -564,20 +574,24 @@ impl EventBus {
     /// Returns all `ConnId`s whose subscription patterns match `topic`.
     #[must_use]
     pub fn matching_subscribers(&self, topic: &str) -> Vec<ConnId> {
-        self.matching_subscribers_filtered(topic, |_| true)
+        self.matching_subscribers_filtered(topic, |_, _| true)
     }
 
-    /// Returns all `ConnId`s whose subscription patterns match `topic` AND pass `allow_origin`.
+    /// Returns all `ConnId`s whose subscription patterns match `topic` AND pass `allow_subscriber`.
     #[must_use]
-    pub fn matching_subscribers_filtered<F>(&self, topic: &str, mut allow_origin: F) -> Vec<ConnId>
+    pub fn matching_subscribers_filtered<F>(
+        &self,
+        topic: &str,
+        mut allow_subscriber: F,
+    ) -> Vec<ConnId>
     where
-        F: FnMut(&CallerOrigin) -> bool,
+        F: FnMut(&CallerOrigin, i32) -> bool,
     {
         self.subscriptions
             .iter()
             .filter_map(|(&conn_id, sub)| {
                 if sub.patterns.keys().any(|pat| topic_matches(pat, topic))
-                    && allow_origin(&sub.origin)
+                    && allow_subscriber(&sub.origin, sub.pid)
                 {
                     Some(conn_id)
                 } else {
@@ -593,6 +607,9 @@ pub const MAX_STATE_KEYS_PER_SERVICE: usize = 64;
 
 /// Maximum retained `StateTable` entries globally (matches `state.schema.json` `maxItems: 256`).
 pub const MAX_STATE_TOTAL_ENTRIES: usize = 256;
+
+/// Maximum distinct `state.watch` filters retained per connection.
+pub const MAX_WATCH_FILTERS_PER_CONN: usize = 64;
 
 /// Filter criteria for a `state.watch` subscription.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -612,6 +629,7 @@ impl StateWatchFilter {
 #[derive(Debug, Clone)]
 struct StateWatcher {
     origin: CallerOrigin,
+    pid: i32,
     filters: Vec<StateWatchFilter>,
 }
 
@@ -775,19 +793,36 @@ impl StateTable {
             .collect()
     }
 
-    /// Registers a `state.watch` filter for `conn_id`.
-    pub fn add_watch(&mut self, conn_id: ConnId, origin: CallerOrigin, filter: StateWatchFilter) {
+    /// Registers a `state.watch` filter for `conn_id`, bounded at [`MAX_WATCH_FILTERS_PER_CONN`].
+    pub fn add_watch(
+        &mut self,
+        conn_id: ConnId,
+        origin: CallerOrigin,
+        pid: i32,
+        filter: StateWatchFilter,
+    ) -> Result<(), ErrorObject> {
         let entry = self
             .watchers
             .entry(conn_id)
             .or_insert_with(|| StateWatcher {
                 origin: origin.clone(),
+                pid,
                 filters: Vec::new(),
             });
         entry.origin = origin;
+        entry.pid = pid;
         if !entry.filters.contains(&filter) {
+            if entry.filters.len() >= MAX_WATCH_FILTERS_PER_CONN {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidParams,
+                    format!(
+                        "maximum state.watch filters per connection ({MAX_WATCH_FILTERS_PER_CONN}) exceeded"
+                    ),
+                ));
+            }
             entry.filters.push(filter);
         }
+        Ok(())
     }
 
     /// Removes all `state.watch` subscriptions owned by `conn_id` on disconnect.
@@ -795,22 +830,22 @@ impl StateTable {
         self.watchers.remove(&conn_id);
     }
 
-    /// Returns all watching `ConnId`s matching `(service_id, key)` that pass `allow_for_origin`.
+    /// Returns all watching `ConnId`s matching `(service_id, key)` that pass `allow_watcher`.
     #[must_use]
     pub fn matching_watchers<F>(
         &self,
         service_id: &str,
         key: &str,
-        mut allow_for_origin: F,
+        mut allow_watcher: F,
     ) -> Vec<ConnId>
     where
-        F: FnMut(&CallerOrigin, &str) -> bool,
+        F: FnMut(&CallerOrigin, i32, &str) -> bool,
     {
         self.watchers
             .iter()
             .filter_map(|(&conn_id, watcher)| {
                 if watcher.filters.iter().any(|f| f.matches(service_id, key))
-                    && allow_for_origin(&watcher.origin, service_id)
+                    && allow_watcher(&watcher.origin, watcher.pid, service_id)
                 {
                     Some(conn_id)
                 } else {
@@ -1056,39 +1091,54 @@ mod tests {
     #[test]
     fn state_table_watchers_filter_by_service_key_and_policy() {
         let mut table = StateTable::default();
-        table.add_watch(
-            1,
-            CallerOrigin::HumanUi,
-            StateWatchFilter {
-                service_id: None,
-                key: None,
-            },
+        assert!(
+            table
+                .add_watch(
+                    1,
+                    CallerOrigin::HumanUi,
+                    1001,
+                    StateWatchFilter {
+                        service_id: None,
+                        key: None,
+                    },
+                )
+                .is_ok()
         );
-        table.add_watch(
-            2,
-            CallerOrigin::AgentMcp,
-            StateWatchFilter {
-                service_id: Some("speak".into()),
-                key: None,
-            },
+        assert!(
+            table
+                .add_watch(
+                    2,
+                    CallerOrigin::AgentMcp,
+                    1002,
+                    StateWatchFilter {
+                        service_id: Some("speak".into()),
+                        key: None,
+                    },
+                )
+                .is_ok()
         );
-        table.add_watch(
-            3,
-            CallerOrigin::LocalCli,
-            StateWatchFilter {
-                service_id: Some("mux".into()),
-                key: Some("summary".into()),
-            },
+        assert!(
+            table
+                .add_watch(
+                    3,
+                    CallerOrigin::LocalCli,
+                    1003,
+                    StateWatchFilter {
+                        service_id: Some("mux".into()),
+                        key: Some("summary".into()),
+                    },
+                )
+                .is_ok()
         );
 
         // Policy hides `speak` from AgentMcp (`conn_id 2`).
-        let mut matched = table.matching_watchers("speak", "summary", |origin, svc| {
+        let mut matched = table.matching_watchers("speak", "summary", |origin, _pid, svc| {
             !(*origin == CallerOrigin::AgentMcp && svc == "speak")
         });
         matched.sort_unstable();
         assert_eq!(matched, vec![1]);
 
-        let mut matched_mux = table.matching_watchers("mux", "summary", |_, _| true);
+        let mut matched_mux = table.matching_watchers("mux", "summary", |_, _, _| true);
         matched_mux.sort_unstable();
         assert_eq!(matched_mux, vec![1, 3]);
     }

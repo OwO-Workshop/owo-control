@@ -264,7 +264,7 @@ pub struct OwodReactor {
     active_ui_sessions: Arc<AtomicUsize>,
     peers: HashMap<ConnId, PeerConn>,
     fd_to_conn: HashMap<RawFd, ConnId>,
-    pid_to_conn: HashMap<i32, ConnId>,
+    pid_to_conns: HashMap<i32, Vec<ConnId>>,
     pending_forwards: PendingForwards,
     next_conn_id: ConnId,
     idle_timer_armed: bool,
@@ -394,7 +394,7 @@ impl OwodReactor {
             active_ui_sessions: Arc::new(AtomicUsize::new(0)),
             peers: HashMap::new(),
             fd_to_conn: HashMap::new(),
-            pid_to_conn: HashMap::new(),
+            pid_to_conns: HashMap::new(),
             pending_forwards: PendingForwards::default(),
             next_conn_id: 1,
             idle_timer_armed: false,
@@ -473,8 +473,8 @@ impl OwodReactor {
                                 return Ok(());
                             }
                         } else if ev.ident == DEBOUNCE_TIMER_IDENT {
-                            let all_conns: Vec<ConnId> = self.peers.keys().copied().collect();
-                            let actions = self.router.handle_config_dir_changed(&all_conns);
+                            let handshaken = self.handshaken_peers_snapshot();
+                            let actions = self.router.handle_config_dir_changed(&handshaken);
                             self.execute_actions(actions, now);
                         } else if ev.ident == TICK_TIMER_IDENT {
                             self.handle_active_tick(now);
@@ -551,10 +551,18 @@ impl OwodReactor {
         let _ = apply_kevents(self.kq.as_raw_fd(), &[ev]);
     }
 
+    fn handshaken_peers_snapshot(&self) -> Vec<(ConnId, CallerOrigin, i32)> {
+        self.peers
+            .iter()
+            .filter(|(_, p)| p.handshaken)
+            .map(|(&id, p)| (id, p.origin.clone(), p.peer.pid))
+            .collect()
+    }
+
     fn handle_signal(&mut self, sig: libc::c_int, now: Instant) {
         if sig == libc::SIGHUP {
-            let all_conns: Vec<ConnId> = self.peers.keys().copied().collect();
-            let actions = self.router.handle_config_dir_changed(&all_conns);
+            let handshaken = self.handshaken_peers_snapshot();
+            let actions = self.router.handle_config_dir_changed(&handshaken);
             self.execute_actions(actions, now);
         } else {
             self.begin_drain(
@@ -567,8 +575,10 @@ impl OwodReactor {
     }
 
     fn handle_proc_exit(&mut self, pid: i32) {
-        if let Some(conn_id) = self.pid_to_conn.remove(&pid) {
-            self.close_peer(conn_id);
+        if let Some(conn_ids) = self.pid_to_conns.remove(&pid) {
+            for conn_id in conn_ids {
+                self.close_peer(conn_id);
+            }
         }
     }
 
@@ -880,7 +890,18 @@ impl OwodReactor {
                     self.close_peer(conn_id);
                     return;
                 }
-                let actions = self.router.route_notify(conn_id, &method, params, now);
+                let Some(conn) = self.peers.get_mut(&conn_id) else {
+                    return;
+                };
+                let actions = self.router.route_notify(
+                    conn_id,
+                    &method,
+                    params,
+                    &conn.peer,
+                    &conn.origin,
+                    &mut conn.rate_limiter,
+                    now,
+                );
                 self.execute_actions(actions, now);
             }
             Envelope::ResOk { id, result } => {
@@ -1049,7 +1070,10 @@ impl OwodReactor {
                     }
                 }
                 RouteAction::WatchPid { conn_id, pid } => {
-                    self.pid_to_conn.insert(pid, conn_id);
+                    let entry = self.pid_to_conns.entry(pid).or_default();
+                    if !entry.contains(&conn_id) {
+                        entry.push(conn_id);
+                    }
                     let ev = libc::kevent {
                         ident: pid as usize,
                         filter: libc::EVFILT_PROC,
@@ -1058,7 +1082,12 @@ impl OwodReactor {
                         data: 0,
                         udata: std::ptr::null_mut(),
                     };
-                    let _ = apply_kevents(self.kq.as_raw_fd(), &[ev]);
+                    if let Err(CtlError::Io { source, .. }) =
+                        apply_kevents(self.kq.as_raw_fd(), &[ev])
+                        && source.raw_os_error() == Some(libc::ESRCH)
+                    {
+                        self.close_peer(conn_id);
+                    }
                 }
                 RouteAction::ReplyOk {
                     conn_id,
@@ -1484,7 +1513,10 @@ impl OwodReactor {
         };
         let fd = conn.stream.as_raw_fd();
         self.fd_to_conn.remove(&fd);
-        self.pid_to_conn.retain(|_, &mut cid| cid != conn_id);
+        self.pid_to_conns.retain(|_, conns| {
+            conns.retain(|&cid| cid != conn_id);
+            !conns.is_empty()
+        });
         let _ = delete_kevent(self.kq.as_raw_fd(), fd as usize, libc::EVFILT_READ);
         if conn.write_armed {
             let _ = delete_kevent(self.kq.as_raw_fd(), fd as usize, libc::EVFILT_WRITE);

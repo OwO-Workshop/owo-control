@@ -23,3 +23,4 @@ owo-config.workspace = true
 owo-ctl.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml_edit.workspace = true

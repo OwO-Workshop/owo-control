@@ -748,9 +748,20 @@ fn config_get_lkg_and_vnode_emits_targeted_config_changed_without_echo() -> Resu
     )
     .map_err(|e| e.to_string())?;
     thread::sleep(Duration::from_millis(80));
-    let _ = client
-        .call("config.get", json_map(json!({ "file": "mux.toml" })))
+    // Sending `config.get` forces a round-trip after debounce; any spurious `config.changed` or
+    // `config.mux.changed` notify would arrive BEFORE the `ResOk` reply.
+    let req_id = client
+        .send_request("config.get", json_map(json!({ "file": "mux.toml" })))
         .map_err(|e| e.to_string())?;
+    match client.recv_envelope().map_err(|e| e.to_string())? {
+        Envelope::ResOk { id, .. } => assert_eq!(id, req_id),
+        Envelope::Notify { method, params, .. } => {
+            return Err(format!(
+                "echo suppression failed: received unexpected notify '{method}' ({params:?})"
+            ));
+        }
+        other => return Err(format!("expected ResOk after echo rewrite, got {other:?}")),
+    }
 
     drop(client);
     shutdown.trigger();

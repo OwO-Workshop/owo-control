@@ -78,7 +78,7 @@ impl PeerRateLimiter {
 pub enum EventCoalesceKey {
     None,
     ThemeSet,
-    ConfigChanged,
+    ConfigChanged(String),
     StateDelta { service_id: String, key: String },
 }
 

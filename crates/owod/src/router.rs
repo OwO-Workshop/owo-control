@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use owo_config::{
     ConfigFile as OwoConfigFile, LkgConfigStore, McpPolicyConfig, PolicyTier,
-    parse_and_validate_toml, read_secure_string, set_config_key,
+    parse_and_validate_toml, read_secure_string, set_config_key, toml_doc_to_json,
 };
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, CallerOrigin, CommandInvokeParams, CommandSpec,
@@ -110,7 +110,7 @@ pub struct HubRouter {
 }
 
 impl HubRouter {
-    /// Initializes all 5 in-memory tables, loads fail-closed `LkgConfigStore`, and primes
+    /// Initializes all 6 in-memory tables, loads fail-closed `LkgConfigStore`, and primes
     /// initial config fingerprints.
     pub fn new(
         config_dir: std::path::PathBuf,
@@ -120,7 +120,7 @@ impl HubRouter {
     ) -> Self {
         let config_store = LkgConfigStore::new(&config_dir, None);
         let mut config_gen = ConfigGeneration::default();
-        let _ = config_gen.scan_dir_changes(&config_dir);
+        config_gen.prime_dir(&config_dir);
 
         let mut server_config = ServerConfig {
             daemon_version,
@@ -159,44 +159,64 @@ impl HubRouter {
         }
     }
 
-    /// Reloads `~/.config/owo/` on `EVFILT_VNODE` and returns `config.changed`, targeted
-    /// `config.<svc>.changed`, and `theme.changed` broadcast actions.
-    pub fn handle_config_dir_changed(&mut self, all_conns: &[ConnId]) -> Vec<RouteAction> {
+    /// Reloads `~/.config/owo/` on `EVFILT_VNODE` and returns policy-filtered `config.changed`,
+    /// targeted `config.<svc>.changed`, and `theme.changed` broadcast actions.
+    pub fn handle_config_dir_changed(
+        &mut self,
+        handshaken_peers: &[(ConnId, CallerOrigin, i32)],
+    ) -> Vec<RouteAction> {
         let _ = self.config_store.reload();
         let changes = self.config_gen.scan_dir_changes(&self.config_dir);
+        if changes.is_empty() {
+            return Vec::new();
+        }
+        let policy = load_mcp_policy(&self.config_dir).ok();
+        let mux_pids = self.registry.registered_mux_pids();
+        let handshaken_ids: std::collections::HashSet<ConnId> =
+            handshaken_peers.iter().map(|(id, _, _)| *id).collect();
         let mut actions = Vec::new();
+
         for change in changes {
+            let owning_svc = config_file_owning_service(&change.file);
             let params = json!({
                 "file": change.file,
                 "generation": change.generation,
                 "blake3": change.blake3,
                 "changed_keys": change.changed_keys,
             });
-            if let Value::Object(map) = params.clone() {
+            let allowed_conns: Vec<ConnId> = handshaken_peers
+                .iter()
+                .filter(|(_, orig, pid)| {
+                    is_peer_visible_for_service(policy.as_ref(), owning_svc, orig, *pid, &mux_pids)
+                })
+                .map(|(id, _, _)| *id)
+                .collect();
+            if !allowed_conns.is_empty()
+                && let Value::Object(map) = params.clone()
+            {
                 actions.push(RouteAction::BroadcastNotify {
-                    targets: all_conns.to_vec(),
+                    targets: allowed_conns,
                     method: "config.changed".into(),
                     params: map,
-                    coalesce: EventCoalesceKey::ConfigChanged,
+                    coalesce: EventCoalesceKey::ConfigChanged(change.file.clone()),
                 });
             }
 
             let svc_slug = change.file.strip_suffix(".toml").unwrap_or(&change.file);
-            let owning_svc = config_file_owning_service(&change.file);
             let topic = format!("config.{svc_slug}.changed");
             let targets: Vec<ConnId> = self
                 .events
-                .matching_subscribers_filtered(&topic, |orig| {
-                    is_service_visible_to_origin(&self.config_dir, owning_svc, orig)
+                .matching_subscribers_filtered(&topic, |orig, pid| {
+                    is_peer_visible_for_service(policy.as_ref(), owning_svc, orig, pid, &mux_pids)
                 })
                 .into_iter()
-                .filter(|c| all_conns.contains(c))
+                .filter(|c| handshaken_ids.contains(c))
                 .collect();
             if !targets.is_empty()
                 && let Value::Object(ev_map) = json!({
                     "topic": topic,
                     "source_service": "control",
-                    "payload": params,
+                    "payload": params.clone(),
                 })
             {
                 actions.push(RouteAction::BroadcastNotify {
@@ -210,22 +230,17 @@ impl HubRouter {
             if change.file == "owo.toml" && change.changed_keys.iter().any(|k| k == "theme") {
                 let theme_targets: Vec<ConnId> = self
                     .events
-                    .matching_subscribers_filtered("theme.changed", |orig| {
-                        is_service_visible_to_origin(&self.config_dir, "config", orig)
+                    .matching_subscribers_filtered("theme.changed", |orig, pid| {
+                        is_peer_visible_for_service(policy.as_ref(), "config", orig, pid, &mux_pids)
                     })
                     .into_iter()
-                    .filter(|c| all_conns.contains(c))
+                    .filter(|c| handshaken_ids.contains(c))
                     .collect();
                 if !theme_targets.is_empty()
                     && let Value::Object(ev_map) = json!({
                         "topic": "theme.changed",
                         "source_service": "control",
-                        "payload": {
-                            "file": change.file,
-                            "generation": change.generation,
-                            "blake3": change.blake3,
-                            "changed_keys": change.changed_keys,
-                        },
+                        "payload": params,
                     })
                 {
                     actions.push(RouteAction::BroadcastNotify {
@@ -402,16 +417,14 @@ impl HubRouter {
             "health.get" => self.handle_health_get(conn_id, req_id, params_val, now),
             "theme.set" => self.handle_theme_set(conn_id, req_id, params_val, all_conns),
             "config.get" => self.handle_config_get(conn_id, req_id, params_val, origin),
-            "state.publish" => {
-                self.handle_state_publish_req(conn_id, req_id, params_val, role, origin)
-            }
+            "state.publish" => self.handle_state_publish_req(conn_id, req_id, params_val, role),
             "state.get" => self.handle_state_get(conn_id, req_id, params_val, origin),
-            "state.watch" => self.handle_state_watch(conn_id, req_id, params_val, origin),
+            "state.watch" => self.handle_state_watch(conn_id, req_id, params_val, peer, origin),
             "event.subscribe" => {
-                self.handle_event_subscribe(conn_id, req_id, params_val, origin, true)
+                self.handle_event_subscribe(conn_id, req_id, params_val, peer, origin, true)
             }
             "event.unsubscribe" => {
-                self.handle_event_subscribe(conn_id, req_id, params_val, origin, false)
+                self.handle_event_subscribe(conn_id, req_id, params_val, peer, origin, false)
             }
             "command.invoke" => self.handle_command_invoke(
                 conn_id,
@@ -449,14 +462,28 @@ impl HubRouter {
         }
     }
 
-    /// Routes an inbound `notify` frame (`health.report`, `event.emit`, `update.readiness`).
+    /// Routes an inbound `notify` frame (`health.report`, `state.publish`, `event.emit`,
+    /// `update.readiness`), enforcing draining, rate limiting, live PTY ancestry, and `RULE-036`.
+    #[allow(clippy::too_many_arguments)]
     pub fn route_notify(
         &mut self,
         conn_id: ConnId,
         method: &str,
         params: Map<String, Value>,
+        peer: &VerifiedPeer,
+        origin: &CallerOrigin,
+        rate_limiter: &mut PeerRateLimiter,
         now: Instant,
     ) -> Vec<RouteAction> {
+        if self.draining || !rate_limiter.allow_request(now) {
+            return Vec::new();
+        }
+        let mux_pids = self.registry.registered_mux_pids();
+        let is_pty =
+            *origin == CallerOrigin::PtyDescendant || is_pid_descendant_of_any(peer.pid, &mux_pids);
+        if is_pty {
+            return Vec::new();
+        }
         let params_val = Value::Object(params.clone());
         if enforce_no_secrets(method, &params_val).is_err() {
             return Vec::new();
@@ -493,11 +520,26 @@ impl HubRouter {
                     && ev.validate().is_ok()
                     && self.registry.service_for_conn(conn_id) == Some(ev.source_service.as_str())
                 {
-                    let topic_str = ev.topic.clone();
+                    // Enforce strict topic namespace ownership & hub-reserved prefixes (`SPEC.md` §6.7).
+                    let owned_prefix = format!("{}.", ev.source_service);
+                    if !ev.topic.starts_with(&owned_prefix)
+                        || ev.topic.starts_with("ctl.")
+                        || ev.topic.starts_with("registry.")
+                        || ev.topic.starts_with("config.")
+                    {
+                        return Vec::new();
+                    }
+                    let policy = load_mcp_policy(&self.config_dir).ok();
                     let targets: Vec<ConnId> = self
                         .events
-                        .matching_subscribers_filtered(&topic_str, |orig| {
-                            is_service_visible_to_origin(&self.config_dir, &ev.source_service, orig)
+                        .matching_subscribers_filtered(&ev.topic, |orig, pid| {
+                            is_peer_visible_for_service(
+                                policy.as_ref(),
+                                &ev.source_service,
+                                orig,
+                                pid,
+                                &mux_pids,
+                            )
                         })
                         .into_iter()
                         .filter(|&id| id != conn_id)
@@ -848,7 +890,8 @@ impl HubRouter {
                 close_after: false,
             }];
         }
-        let _ = self.config_gen.scan_dir_changes(&self.config_dir);
+        let _ = self.config_store.reload();
+        self.config_gen.prime_dir(&self.config_dir);
 
         let generation = self.config_gen.apply_theme(
             params.preset,
@@ -900,8 +943,32 @@ impl HubRouter {
             actions.push(RouteAction::BroadcastNotify {
                 targets,
                 method: "theme.set".into(),
-                params: broadcast_params,
+                params: broadcast_params.clone(),
                 coalesce: EventCoalesceKey::ThemeSet,
+            });
+        }
+        let policy = load_mcp_policy(&self.config_dir).ok();
+        let mux_pids = self.registry.registered_mux_pids();
+        let theme_ev_targets: Vec<ConnId> = self
+            .events
+            .matching_subscribers_filtered("theme.changed", |orig, pid| {
+                is_peer_visible_for_service(policy.as_ref(), "config", orig, pid, &mux_pids)
+            })
+            .into_iter()
+            .filter(|c| all_conns.contains(c))
+            .collect();
+        if !theme_ev_targets.is_empty()
+            && let Value::Object(ev_map) = json!({
+                "topic": "theme.changed",
+                "source_service": "control",
+                "payload": broadcast_params,
+            })
+        {
+            actions.push(RouteAction::BroadcastNotify {
+                targets: theme_ev_targets,
+                method: "event.emit".into(),
+                params: ev_map,
+                coalesce: EventCoalesceKey::None,
             });
         }
         actions
@@ -912,6 +979,7 @@ impl HubRouter {
         conn_id: ConnId,
         req_id: u64,
         params_val: Value,
+        peer: &VerifiedPeer,
         origin: &CallerOrigin,
         subscribe: bool,
     ) -> Vec<RouteAction> {
@@ -939,9 +1007,10 @@ impl HubRouter {
         }
 
         if subscribe && *origin == CallerOrigin::AgentMcp {
+            let policy = load_mcp_policy(&self.config_dir).ok();
             for topic in &params.topics {
                 let owning_svc = topic_owning_service(topic);
-                if !is_service_visible_to_origin(&self.config_dir, owning_svc, origin) {
+                if !is_service_visible(policy.as_ref(), owning_svc, origin) {
                     return vec![RouteAction::ReplyErr {
                         conn_id,
                         req_id,
@@ -957,7 +1026,7 @@ impl HubRouter {
 
         let active = if subscribe {
             self.events
-                .subscribe(conn_id, origin.clone(), &params.topics)
+                .subscribe(conn_id, origin.clone(), peer.pid, &params.topics)
         } else {
             self.events.unsubscribe(conn_id, &params.topics)
         };
@@ -974,10 +1043,12 @@ impl HubRouter {
     }
 
     fn build_state_delta_broadcast(&self, delta: &StateDeltaParams) -> Option<RouteAction> {
+        let policy = load_mcp_policy(&self.config_dir).ok();
+        let mux_pids = self.registry.registered_mux_pids();
         let targets =
             self.state_table
-                .matching_watchers(&delta.service_id, &delta.key, |orig, svc| {
-                    is_service_visible_to_origin(&self.config_dir, svc, orig)
+                .matching_watchers(&delta.service_id, &delta.key, |orig, pid, svc| {
+                    is_peer_visible_for_service(policy.as_ref(), svc, orig, pid, &mux_pids)
                 });
         if targets.is_empty() {
             return None;
@@ -1074,9 +1145,8 @@ impl HubRouter {
         req_id: u64,
         params_val: Value,
         role: Option<PeerRole>,
-        origin: &CallerOrigin,
     ) -> Vec<RouteAction> {
-        if role != Some(PeerRole::Product) || !matches!(origin, CallerOrigin::Product(_)) {
+        if role != Some(PeerRole::Product) {
             return vec![RouteAction::ReplyErr {
                 conn_id,
                 req_id,
@@ -1158,10 +1228,15 @@ impl HubRouter {
             }];
         }
 
+        let policy = if *origin == CallerOrigin::AgentMcp {
+            load_mcp_policy(&self.config_dir).ok()
+        } else {
+            None
+        };
         let entries =
             self.state_table
                 .snapshot(params.service_id.as_deref(), params.key.as_deref(), |svc| {
-                    is_service_visible_to_origin(&self.config_dir, svc, origin)
+                    is_service_visible(policy.as_ref(), svc, origin)
                 });
         let reply = StateGetResult { entries };
         let val = serde_json::to_value(&reply).unwrap_or(Value::Null);
@@ -1189,6 +1264,7 @@ impl HubRouter {
         conn_id: ConnId,
         req_id: u64,
         params_val: Value,
+        peer: &VerifiedPeer,
         origin: &CallerOrigin,
     ) -> Vec<RouteAction> {
         let params: StateWatchParams = match serde_json::from_value(params_val) {
@@ -1214,18 +1290,15 @@ impl HubRouter {
             }];
         }
 
-        self.state_table.add_watch(
-            conn_id,
-            origin.clone(),
-            StateWatchFilter {
-                service_id: params.service_id.clone(),
-                key: params.key.clone(),
-            },
-        );
+        let policy = if *origin == CallerOrigin::AgentMcp {
+            load_mcp_policy(&self.config_dir).ok()
+        } else {
+            None
+        };
         let snapshot =
             self.state_table
                 .snapshot(params.service_id.as_deref(), params.key.as_deref(), |svc| {
-                    is_service_visible_to_origin(&self.config_dir, svc, origin)
+                    is_service_visible(policy.as_ref(), svc, origin)
                 });
         let reply = StateWatchResult {
             subscribed: true,
@@ -1237,6 +1310,22 @@ impl HubRouter {
                 conn_id,
                 req_id,
                 error: secret_err,
+                close_after: false,
+            }];
+        }
+        if let Err(err) = self.state_table.add_watch(
+            conn_id,
+            origin.clone(),
+            peer.pid,
+            StateWatchFilter {
+                service_id: params.service_id,
+                key: params.key,
+            },
+        ) {
+            return vec![RouteAction::ReplyErr {
+                conn_id,
+                req_id,
+                error: err,
                 close_after: false,
             }];
         }
@@ -1282,22 +1371,24 @@ impl HubRouter {
         }
 
         let owning_svc = config_file_owning_service(&params.file);
-        if *origin == CallerOrigin::AgentMcp
-            && (!is_service_visible_to_origin(&self.config_dir, "config", origin)
-                || !is_service_visible_to_origin(&self.config_dir, owning_svc, origin))
-        {
-            return vec![RouteAction::ReplyErr {
-                conn_id,
-                req_id,
-                error: ErrorObject::new(
-                    ErrorCode::PolicyDenied,
-                    format!(
-                        "Access to '{}' is denied by mcp-policy.toml for AgentMcp.",
-                        params.file
+        if *origin == CallerOrigin::AgentMcp {
+            let policy = load_mcp_policy(&self.config_dir).ok();
+            if !is_service_visible(policy.as_ref(), "config", origin)
+                || !is_service_visible(policy.as_ref(), owning_svc, origin)
+            {
+                return vec![RouteAction::ReplyErr {
+                    conn_id,
+                    req_id,
+                    error: ErrorObject::new(
+                        ErrorCode::PolicyDenied,
+                        format!(
+                            "Access to '{}' is denied by mcp-policy.toml for AgentMcp.",
+                            params.file
+                        ),
                     ),
-                ),
-                close_after: false,
-            }];
+                    close_after: false,
+                }];
+            }
         }
 
         let effective = match self.config_store.current() {
@@ -1322,49 +1413,71 @@ impl HubRouter {
                 "hotkeys": effective.hotkeys,
                 "owo": effective.owo,
             }),
-            "mux.toml" => effective
-                .mux
-                .as_ref()
-                .and_then(|v| serde_json::to_value(v).ok())
-                .unwrap_or_else(|| json!({})),
-            "speak.toml" => effective
-                .speak
-                .as_ref()
-                .and_then(|v| serde_json::to_value(v).ok())
-                .unwrap_or_else(|| json!({})),
-            "hardware.toml" => effective
-                .hardware
-                .as_ref()
-                .and_then(|v| serde_json::to_value(v).ok())
-                .unwrap_or_else(|| json!({})),
-            "macros.toml" => effective
-                .macros
-                .as_ref()
-                .and_then(|v| serde_json::to_value(v).ok())
-                .unwrap_or_else(|| json!({})),
-            "print.toml" => effective
-                .print
-                .as_ref()
-                .and_then(|v| serde_json::to_value(v).ok())
-                .unwrap_or_else(|| json!({})),
-            "maker.toml" => effective
-                .maker
-                .as_ref()
-                .and_then(|v| serde_json::to_value(v).ok())
-                .unwrap_or_else(|| json!({})),
-            "harness.toml" => effective
-                .harness
-                .as_ref()
-                .and_then(|v| serde_json::to_value(v).ok())
-                .unwrap_or_else(|| json!({})),
+            "mux.toml" => opt_json(effective.mux.as_ref()),
+            "speak.toml" => opt_json(effective.speak.as_ref()),
+            "hardware.toml" => opt_json(effective.hardware.as_ref()),
+            "macros.toml" => opt_json(effective.macros.as_ref()),
+            "print.toml" => opt_json(effective.print.as_ref()),
+            "maker.toml" => opt_json(effective.maker.as_ref()),
+            "harness.toml" => opt_json(effective.harness.as_ref()),
             "mcp-policy.toml" => {
                 serde_json::to_value(&effective.mcp_policy).unwrap_or_else(|_| json!({}))
             }
             other => {
                 let path = self.config_dir.join(other);
-                match read_secure_string(&path) {
-                    Ok((raw, _)) => parse_simple_toml_to_json(&raw),
-                    Err(_) => json!({}),
+                match std::fs::symlink_metadata(&path) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => json!({}),
+                    Err(err) => {
+                        return vec![RouteAction::ReplyErr {
+                            conn_id,
+                            req_id,
+                            error: ErrorObject::new(
+                                ErrorCode::PolicyDenied,
+                                format!("refused to inspect '{other}': {err}"),
+                            ),
+                            close_after: false,
+                        }];
+                    }
+                    Ok(_) => match read_secure_string(&path) {
+                        Ok((raw, _)) => match raw.parse::<toml_edit::DocumentMut>() {
+                            Ok(doc) => match toml_doc_to_json(&doc, other) {
+                                Ok(val) => val,
+                                Err(err) => {
+                                    return vec![RouteAction::ReplyErr {
+                                        conn_id,
+                                        req_id,
+                                        error: ErrorObject::new(
+                                            ErrorCode::InvalidParams,
+                                            format!("failed to convert '{other}': {err}"),
+                                        ),
+                                        close_after: false,
+                                    }];
+                                }
+                            },
+                            Err(err) => {
+                                return vec![RouteAction::ReplyErr {
+                                    conn_id,
+                                    req_id,
+                                    error: ErrorObject::new(
+                                        ErrorCode::InvalidParams,
+                                        format!("malformed TOML in '{other}': {err}"),
+                                    ),
+                                    close_after: false,
+                                }];
+                            }
+                        },
+                        Err(err) => {
+                            return vec![RouteAction::ReplyErr {
+                                conn_id,
+                                req_id,
+                                error: ErrorObject::new(
+                                    ErrorCode::PolicyDenied,
+                                    format!("refused insecure or symlinked '{other}': {err}"),
+                                ),
+                                close_after: false,
+                            }];
+                        }
+                    },
                 }
             }
         };
@@ -2090,73 +2203,58 @@ pub enum PolicyDecision {
     Deny(String),
 }
 
-/// Lightweight zero-dependency TOML-to-JSON fallback for open-world `<service>.toml` files.
-fn parse_simple_toml_to_json(raw: &str) -> Value {
-    let mut root = Map::new();
-    let mut current_section: Option<String> = None;
-    for raw_line in raw.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let sec = line.trim_matches(|c| c == '[' || c == ']').trim();
-            if !sec.is_empty() {
-                current_section = Some(sec.to_owned());
-                root.entry(sec.to_owned())
-                    .or_insert_with(|| Value::Object(Map::new()));
-            }
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let key = k.trim().trim_matches('"').to_owned();
-            let val_str = v.trim();
-            let val = if let Some(s) = val_str.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                Value::String(s.to_owned())
-            } else if val_str == "true" {
-                Value::Bool(true)
-            } else if val_str == "false" {
-                Value::Bool(false)
-            } else if let Ok(n) = val_str.parse::<i64>() {
-                Value::from(n)
-            } else {
-                Value::String(val_str.to_owned())
-            };
-            if let Some(ref sec) = current_section {
-                if let Some(Value::Object(map)) = root.get_mut(sec) {
-                    map.insert(key, val);
-                }
-            } else {
-                root.insert(key, val);
-            }
-        }
-    }
-    Value::Object(root)
+fn opt_json<T: serde::Serialize>(v: Option<&T>) -> Value {
+    v.and_then(|inner| serde_json::to_value(inner).ok())
+        .unwrap_or_else(|| json!({}))
+}
+
+fn is_pid_descendant_of_any(pid: i32, mux_pids: &[i32]) -> bool {
+    mux_pids.iter().any(|&mux_pid| {
+        pid != mux_pid && owo_ctl::is_pid_descendant_of(pid, mux_pid).unwrap_or(true)
+    })
 }
 
 /// Loads and schema-validates `~/.config/owo/mcp-policy.toml` fail-closed (`0600`, no symlinks).
-#[must_use]
-pub fn load_mcp_policy(config_dir: &Path) -> Option<McpPolicyConfig> {
+pub fn load_mcp_policy(config_dir: &Path) -> Result<McpPolicyConfig, &'static str> {
     let policy_path = config_dir.join(OwoConfigFile::McpPolicy.filename());
-    let (raw, _) = read_secure_string(&policy_path).ok()?;
-    let (_, val) = parse_and_validate_toml(OwoConfigFile::McpPolicy, &raw).ok()?;
-    serde_json::from_value(val).ok()
+    let (raw, _) = read_secure_string(&policy_path).map_err(
+        |_| "mcp-policy.toml missing, symlinked, or insecurely permissioned (fail-closed).",
+    )?;
+    parse_and_validate_toml(OwoConfigFile::McpPolicy, &raw)
+        .ok()
+        .and_then(|(_, val)| serde_json::from_value(val).ok())
+        .ok_or("mcp-policy.toml failed schema validation (fail-closed to off).")
 }
 
-/// Returns `true` when `origin` is permitted by `mcp-policy.toml` to observe `service_id`
-/// via `state.get`, `state.watch`, `config.get`, or `event.subscribe` (fail-closed for `AgentMcp`).
+/// Pure policy visibility check using a pre-loaded `mcp-policy.toml` snapshot.
 #[must_use]
-pub fn is_service_visible_to_origin(
-    config_dir: &Path,
+pub fn is_service_visible(
+    policy: Option<&McpPolicyConfig>,
     service_id: &str,
     origin: &CallerOrigin,
 ) -> bool {
     match origin {
         CallerOrigin::PtyDescendant => false,
-        CallerOrigin::AgentMcp => load_mcp_policy(config_dir)
-            .is_some_and(|pol| pol.effective_tier(service_id, None) != PolicyTier::Off),
+        CallerOrigin::AgentMcp => {
+            policy.is_some_and(|pol| pol.effective_tier(service_id, None) != PolicyTier::Off)
+        }
         _ => true,
     }
+}
+
+/// Checks both pre-loaded `mcp-policy.toml` visibility and live PTY-ancestry against `mux_pids`.
+#[must_use]
+fn is_peer_visible_for_service(
+    policy: Option<&McpPolicyConfig>,
+    service_id: &str,
+    origin: &CallerOrigin,
+    pid: i32,
+    mux_pids: &[i32],
+) -> bool {
+    if is_pid_descendant_of_any(pid, mux_pids) {
+        return false;
+    }
+    is_service_visible(policy, service_id, origin)
 }
 
 /// Maps an event topic pattern or concrete topic to its policy-owning `service_id`.
@@ -2164,6 +2262,9 @@ pub fn is_service_visible_to_origin(
 pub fn topic_owning_service(topic: &str) -> &str {
     if topic == "theme.changed" || topic == "config.owo.changed" {
         return "config";
+    }
+    if topic == "config.mcp-policy.changed" {
+        return "control";
     }
     if let Some(rest) = topic.strip_prefix("config.") {
         let svc = rest.split('.').next().unwrap_or("config");
@@ -2200,28 +2301,10 @@ pub fn evaluate_mcp_policy(
     spec: &CommandSpec,
     _origin: &CallerOrigin,
 ) -> PolicyDecision {
-    let policy_path = config_dir.join(OwoConfigFile::McpPolicy.filename());
-    let (raw, _) = match owo_config::read_secure_string(&policy_path) {
-        Ok(s) => s,
-        Err(_) => {
-            return PolicyDecision::Deny(
-                "mcp-policy.toml missing, symlinked, or insecurely permissioned (fail-closed)."
-                    .into(),
-            );
-        }
+    let parsed = match load_mcp_policy(config_dir) {
+        Ok(p) => p,
+        Err(msg) => return PolicyDecision::Deny(msg.into()),
     };
-    let parsed: owo_config::McpPolicyConfig =
-        match owo_config::parse_and_validate_toml(OwoConfigFile::McpPolicy, &raw)
-            .ok()
-            .and_then(|(_, val)| serde_json::from_value(val).ok())
-        {
-            Some(p) => p,
-            None => {
-                return PolicyDecision::Deny(
-                    "mcp-policy.toml failed schema validation (fail-closed to off).".into(),
-                );
-            }
-        };
 
     // Delegate to canonical `McpPolicyConfig::effective_tier` so `speak` defaults `off` and
     // `config`/`harness` stay capped at `read-only` (`AGENTS.md` Pillar 2).
