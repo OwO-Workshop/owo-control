@@ -1,28 +1,13 @@
 use std::path::Path;
 
 use owo_config::{
-    ConfigFile, ConfigStore, ExportFormat, build_env_map, discover_component_manifests,
-    discover_config_files_in_dir, format_env_exports, get_effective_key, get_file_key,
-    has_schema_for, register_manifest_schemas, set_config_key,
+    ConfigFile, ConfigStore, ExportFormat, build_env_map, discover_config_files_in_dir,
+    format_env_exports, get_effective_key, get_file_key, has_schema_for, set_config_key,
 };
 use serde_json::json;
 
+use crate::discovery::ensure_manifest_schemas_registered;
 use crate::ui_assets::normalize_theme_preset;
-
-fn ensure_manifest_schemas_registered(config_dir: &Path) {
-    let require_signed = ConfigStore::new(config_dir)
-        .load_file_json(&ConfigFile::owo())
-        .ok()
-        .flatten()
-        .and_then(|(val, _)| {
-            val.get("security")
-                .and_then(|s| s.get("require_signed_components"))
-                .and_then(serde_json::Value::as_bool)
-        })
-        .unwrap_or(true);
-    let manifests = discover_component_manifests(require_signed);
-    let _ = register_manifest_schemas(&manifests);
-}
 
 /// Executes `owo config <subcommand>` and returns stdout text.
 pub fn run_config_command(config_dir: &Path, args: &[String]) -> Result<String, String> {

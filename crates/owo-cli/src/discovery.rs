@@ -5,9 +5,10 @@ use std::process::Command;
 use std::time::Duration;
 
 use owo_config::{
-    DiscoveredManifest, default_component_share_dirs, discover_component_manifests_in_dirs,
-    expand_config_path, is_valid_component_id, open_secure_read, read_secure_string,
-    register_manifest_schemas, resolve_owo_home_env, validate_no_traversal,
+    ConfigFile, ConfigStore, DiscoveredManifest, default_component_share_dirs,
+    discover_component_manifests, discover_component_manifests_in_dirs, expand_config_path,
+    is_valid_component_id, open_secure_read, read_secure_string, register_manifest_schemas,
+    resolve_owo_home_env, validate_no_traversal,
 };
 use owo_ipc::{HealthResult, PingResult, RpcClient, verify_socket_file};
 use serde::{Deserialize, Serialize};
@@ -262,6 +263,23 @@ pub fn discover_validated_manifests(
         discover_component_manifests_in_dirs(&share_dirs, app_search_dirs, require_signed);
     let _ = register_manifest_schemas(&manifests);
     manifests
+}
+
+/// Discovers drop-in component manifests respecting `owo.toml`'s `[security].require_signed_components`
+/// (fail-closed `true` by default) and registers their config schemas with `owo-config`.
+pub fn ensure_manifest_schemas_registered(config_dir: &Path) {
+    let require_signed = ConfigStore::new(config_dir)
+        .load_file_json(&ConfigFile::owo())
+        .ok()
+        .flatten()
+        .and_then(|(val, _)| {
+            val.get("security")
+                .and_then(|s| s.get("require_signed_components"))
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(true);
+    let manifests = discover_component_manifests(require_signed);
+    let _ = register_manifest_schemas(&manifests);
 }
 
 /// Collects candidate service sockets from canonical Zone 2 paths, `services/*.json` descriptors,

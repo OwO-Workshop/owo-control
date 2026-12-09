@@ -25,10 +25,10 @@ pub fn build_status_report(
     runtime_dir: &Path,
     app_search_dirs: &[PathBuf],
 ) -> Result<StatusReport, String> {
+    let discovery = discover_system(config_dir, runtime_dir, app_search_dirs);
     let lkg = LkgConfigStore::new(config_dir, None);
     let effective = lkg.current().map_err(|e| e.to_string())?;
     let diagnostics = lkg.diagnostics().map_err(|e| e.to_string())?;
-    let discovery = discover_system(config_dir, runtime_dir, app_search_dirs);
 
     let mcp_tiers = allowed_policy_services()
         .into_iter()

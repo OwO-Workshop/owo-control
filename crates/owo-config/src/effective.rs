@@ -69,12 +69,6 @@ impl Default for EffectiveConfig {
 }
 
 impl EffectiveConfig {
-    /// Returns the raw schema-validated JSON value for a component overlay (`<id>.toml`).
-    #[must_use]
-    pub fn component_value(&self, id: &str) -> Option<&Value> {
-        self.components.get(id)
-    }
-
     /// Deserializes a component overlay (`<id>.toml`) into a caller-chosen typed struct.
     #[must_use]
     pub fn component<T: DeserializeOwned>(&self, id: &str) -> Option<T> {

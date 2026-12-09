@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use owo_config::{
     ConfigFile as OwoConfigFile, DiscoveredManifest, LkgConfigStore, McpPolicyConfig, PolicyTier,
     default_component_share_dirs, default_manifest_app_dirs, discover_component_manifests_in_dirs,
-    parse_and_validate_toml, read_secure_string, set_config_key, sync_manifest_schemas,
-    toml_doc_to_json,
+    has_schema_for, parse_and_validate_toml, read_secure_string, set_config_key,
+    sync_manifest_schemas, toml_doc_to_json,
 };
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, CallerOrigin, CommandInvokeParams, CommandSpec,
@@ -1527,10 +1527,15 @@ impl HubRouter {
                 serde_json::to_value(&effective.mcp_policy).unwrap_or_else(|_| json!({}))
             }
             other => {
-                if let Some(slug) = other.strip_suffix(".toml")
-                    && let Some(val) = effective.components.get(slug)
+                if let Some(cfg_file) = OwoConfigFile::from_name(other)
+                    && let Some(slug) = cfg_file.component_id()
+                    && has_schema_for(&cfg_file)
                 {
-                    val.clone()
+                    effective
+                        .components
+                        .get(slug)
+                        .cloned()
+                        .unwrap_or_else(|| json!({}))
                 } else {
                     let path = self.config_dir.join(other);
                     match std::fs::symlink_metadata(&path) {

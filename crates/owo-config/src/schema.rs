@@ -8,7 +8,7 @@ use toml_edit::{DocumentMut, Item, TableLike, Value as TomlValue};
 use crate::error::ConfigError;
 use crate::manifest::{DiscoveredManifest, read_manifest_file_safe};
 use crate::model::{MuxApps, validate_mux_app_preset};
-use crate::paths::{ConfigFile, CoreConfigFile, is_valid_component_id};
+use crate::paths::{ConfigFile, CoreConfigFile, is_reserved_core_name, is_valid_component_id};
 use crate::secrets::{scan_json_for_secrets, scan_raw_text_for_secrets};
 
 /// Core schemas embedded directly in `owo-config`.
@@ -61,11 +61,11 @@ fn builtin_fallback_cache() -> &'static RwLock<HashMap<String, Arc<Value>>> {
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// Registers a Draft 2020-12 JSON Schema for a drop-in component (`<service_id>.toml`).
-pub fn register_component_schema_json(service_id: &str, raw_json: &str) -> Result<(), ConfigError> {
-    if !is_valid_component_id(service_id)
-        || matches!(service_id, "owo" | "mcp-policy" | "mcp_policy")
-    {
+/// Maximum JSON Schema validation / `$ref` recursion depth (prevents stack overflow on cyclic `$ref`).
+const MAX_SCHEMA_DEPTH: usize = 64;
+
+fn parse_component_schema(service_id: &str, raw_json: &str) -> Result<Arc<Value>, ConfigError> {
+    if !is_valid_component_id(service_id) || is_reserved_core_name(service_id) {
         return Err(ConfigError::InvalidKey(format!(
             "invalid component schema id '{service_id}'"
         )));
@@ -85,11 +85,17 @@ pub fn register_component_schema_json(service_id: &str, raw_json: &str) -> Resul
             message: "component schema root must be a JSON object".into(),
         });
     }
-    scan_json_for_secrets(&format!("{service_id}.schema.json"), &parsed)?;
+    scan_json_for_secrets(&label, &parsed)?;
+    Ok(Arc::new(parsed))
+}
+
+/// Registers a Draft 2020-12 JSON Schema for a drop-in component (`<service_id>.toml`).
+pub fn register_component_schema_json(service_id: &str, raw_json: &str) -> Result<(), ConfigError> {
+    let schema = parse_component_schema(service_id, raw_json)?;
     let mut guard = dynamic_registry()
         .write()
         .map_err(|_| ConfigError::LockPoisoned)?;
-    guard.insert(service_id.to_string(), Arc::new(parsed));
+    guard.insert(service_id.to_string(), schema);
     Ok(())
 }
 
@@ -104,13 +110,7 @@ pub fn register_manifest_schemas(manifests: &[DiscoveredManifest]) -> usize {
         let Ok(raw) = read_manifest_file_safe(schema_path) else {
             continue;
         };
-        let config_stem = discovered
-            .manifest
-            .config_file
-            .as_deref()
-            .and_then(|f| f.strip_suffix(".toml"))
-            .unwrap_or(&discovered.manifest.service_id);
-        if register_component_schema_json(config_stem, &raw).is_ok() {
+        if register_component_schema_json(&discovered.manifest.service_id, &raw).is_ok() {
             count += 1;
         }
     }
@@ -128,45 +128,12 @@ pub fn sync_manifest_schemas(manifests: &[DiscoveredManifest]) {
         let Ok(raw) = read_manifest_file_safe(schema_path) else {
             continue;
         };
-        let config_stem = discovered
-            .manifest
-            .config_file
-            .as_deref()
-            .and_then(|f| f.strip_suffix(".toml"))
-            .unwrap_or(&discovered.manifest.service_id);
-        if !is_valid_component_id(config_stem)
-            || matches!(config_stem, "owo" | "mcp-policy" | "mcp_policy")
-        {
-            continue;
+        if let Ok(schema) = parse_component_schema(&discovered.manifest.service_id, &raw) {
+            next.insert(discovered.manifest.service_id.clone(), schema);
         }
-        let label = format!("{config_stem}.schema.json");
-        if scan_raw_text_for_secrets(&label, &raw).is_err() {
-            continue;
-        }
-        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        if !parsed.is_object() || scan_json_for_secrets(&label, &parsed).is_err() {
-            continue;
-        }
-        next.insert(config_stem.to_string(), Arc::new(parsed));
     }
     if let Ok(mut guard) = dynamic_registry().write() {
         *guard = next;
-    }
-}
-
-/// Removes a dynamically registered component schema.
-pub fn unregister_component_schema(service_id: &str) {
-    if let Ok(mut guard) = dynamic_registry().write() {
-        guard.remove(service_id);
-    }
-}
-
-/// Clears all dynamically registered component schemas (intended for tests).
-pub fn clear_dynamic_schemas() {
-    if let Ok(mut guard) = dynamic_registry().write() {
-        guard.clear();
     }
 }
 
@@ -283,7 +250,7 @@ pub fn validate_component_manifest_value(file: &str, val: &Value) -> Result<(), 
         COMPONENT_MANIFEST_SCHEMA_JSON,
         "component-manifest.schema.json",
     )?;
-    validate_against_schema(file, &schema, &schema, val, "$", false)
+    validate_against_schema(file, &schema, &schema, val, "$", false, 0)
 }
 
 /// Parses TOML text, rejects secrets, converts to JSON, and validates against the resolved
@@ -307,7 +274,7 @@ pub fn parse_and_validate_toml(
     scan_json_for_secrets(&fname, &json_val)?;
 
     let schema = parsed_schema(file)?;
-    validate_against_schema(&fname, &schema, &schema, &json_val, "$", false)?;
+    validate_against_schema(&fname, &schema, &schema, &json_val, "$", false, 0)?;
 
     if file.is_component("mux")
         && let Some(mux_ns) = json_val.get("mux")
@@ -407,14 +374,30 @@ fn validate_against_schema(
     instance: &Value,
     path: &str,
     inherit_no_additional: bool,
+    depth: usize,
 ) -> Result<(), ConfigError> {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return Err(ConfigError::SchemaViolation {
+            file: file.to_string(),
+            json_path: path.to_string(),
+            message: format!("schema validation exceeded maximum depth ({MAX_SCHEMA_DEPTH})"),
+        });
+    }
     let Some(obj) = schema.as_object() else {
         return Ok(());
     };
 
     if let Some(Value::String(reference)) = obj.get("$ref") {
         let target = resolve_ref(root, reference, file, path)?;
-        validate_against_schema(file, root, target, instance, path, inherit_no_additional)?;
+        validate_against_schema(
+            file,
+            root,
+            target,
+            instance,
+            path,
+            inherit_no_additional,
+            depth + 1,
+        )?;
     }
 
     if let Some(expected_const) = obj.get("const")
@@ -438,7 +421,7 @@ fn validate_against_schema(
     }
 
     if let Some(not_schema) = obj.get("not")
-        && validate_against_schema(file, root, not_schema, instance, path, false).is_ok()
+        && validate_against_schema(file, root, not_schema, instance, path, false, depth + 1).is_ok()
     {
         return Err(ConfigError::SchemaViolation {
             file: file.to_string(),
@@ -470,14 +453,16 @@ fn validate_against_schema(
     match instance {
         Value::String(s) => validate_string(file, obj, s, path)?,
         Value::Number(n) => validate_number(file, obj, n, path)?,
-        Value::Array(arr) => validate_array(file, root, obj, arr, path)?,
-        Value::Object(map) => validate_object(file, root, obj, map, path, inherit_no_additional)?,
+        Value::Array(arr) => validate_array(file, root, obj, arr, path, depth + 1)?,
+        Value::Object(map) => {
+            validate_object(file, root, obj, map, path, inherit_no_additional, depth + 1)?
+        }
         Value::Null | Value::Bool(_) => {}
     }
 
     if let Some(Value::Array(branches)) = obj.get("anyOf") {
         let matched = branches.iter().any(|branch| {
-            validate_against_schema(file, root, branch, instance, path, false).is_ok()
+            validate_against_schema(file, root, branch, instance, path, false, depth + 1).is_ok()
         });
         if !matched {
             return Err(ConfigError::SchemaViolation {
@@ -490,7 +475,7 @@ fn validate_against_schema(
 
     if let Some(Value::Array(branches)) = obj.get("allOf") {
         for branch in branches {
-            validate_against_schema(file, root, branch, instance, path, false)?;
+            validate_against_schema(file, root, branch, instance, path, false, depth + 1)?;
         }
     }
 
@@ -504,7 +489,17 @@ fn validate_against_schema(
             && !obj.contains_key("patternProperties");
         let mut match_count = 0usize;
         for branch in branches {
-            if validate_against_schema(file, root, branch, instance, path, enforce_closed).is_ok() {
+            if validate_against_schema(
+                file,
+                root,
+                branch,
+                instance,
+                path,
+                enforce_closed,
+                depth + 1,
+            )
+            .is_ok()
+            {
                 match_count += 1;
             }
         }
@@ -602,6 +597,7 @@ fn validate_array(
     obj: &Map<String, Value>,
     arr: &[Value],
     path: &str,
+    depth: usize,
 ) -> Result<(), ConfigError> {
     if let Some(min_items) = obj.get("minItems").and_then(Value::as_u64)
         && (arr.len() as u64) < min_items
@@ -649,6 +645,7 @@ fn validate_array(
                 item,
                 &format!("{path}[{idx}]"),
                 false,
+                depth,
             )?;
         }
     }
@@ -662,6 +659,7 @@ fn validate_object(
     map: &Map<String, Value>,
     path: &str,
     inherit_no_additional: bool,
+    depth: usize,
 ) -> Result<(), ConfigError> {
     if let Some(Value::Array(req)) = obj.get("required") {
         for key in req {
@@ -696,7 +694,7 @@ fn validate_object(
             && let Some(prop_schema) = props_map.get(key)
         {
             matched = true;
-            validate_against_schema(file, root, prop_schema, val, &child_path, false)?;
+            validate_against_schema(file, root, prop_schema, val, &child_path, false, depth)?;
         }
 
         if let Some(pat_map) = pat_props {
@@ -708,7 +706,15 @@ fn validate_object(
                 })?;
                 if re.is_match(key) {
                     matched = true;
-                    validate_against_schema(file, root, pat_schema, val, &child_path, false)?;
+                    validate_against_schema(
+                        file,
+                        root,
+                        pat_schema,
+                        val,
+                        &child_path,
+                        false,
+                        depth,
+                    )?;
                 }
             }
         }

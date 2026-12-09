@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use owo_config::{
-    DiscoveredManifest, ManifestSourceKind, discover_component_manifests, ensure_secure_dir,
-    validate_no_traversal,
+    ColdStartKind, DiscoveredManifest, ManifestSourceKind, discover_component_manifests,
+    ensure_secure_dir, validate_no_traversal,
 };
 use serde::Serialize;
 
@@ -44,6 +44,7 @@ pub struct ComponentSpec {
     pub runtime_subdir: String,
     pub runtime_sockets: Vec<String>,
     pub keychain_services: Vec<String>,
+    pub tcc_reset: bool,
 }
 
 impl ComponentSpec {
@@ -78,7 +79,13 @@ impl ComponentSpec {
             .bundle_id
             .clone()
             .unwrap_or_else(|| format!("dev.constdecimalserrno.{id}"));
-        let launchd_label = m.cold_start.as_ref().and_then(|cs| cs.label.clone());
+        let launchd_label = m.cold_start.as_ref().and_then(|cs| {
+            if cs.kind == ColdStartKind::Launchd {
+                cs.label.clone()
+            } else {
+                None
+            }
+        });
         let mut runtime_sockets = vec!["control.sock".to_string()];
         if let Some(ref sock) = m.direct_socket
             && let Some(sock_name) = Path::new(sock).file_name()
@@ -104,6 +111,7 @@ impl ComponentSpec {
             runtime_subdir: m.purge_metadata.runtime_dir.clone(),
             runtime_sockets,
             keychain_services,
+            tcc_reset: m.purge_metadata.tcc_reset,
         }
     }
 }
@@ -127,6 +135,7 @@ fn builtin_component_specs() -> Vec<ComponentSpec> {
         runtime_subdir: rt_sub.into(),
         runtime_sockets: socks.iter().map(|s| (*s).to_owned()).collect(),
         keychain_services: kc.iter().map(|s| (*s).to_owned()).collect(),
+        tcc_reset: true,
     };
 
     vec![
@@ -900,10 +909,12 @@ pub fn run_uninstall(
                 removed_paths.push(file.clone());
             }
         }
-        if !opts.dry_run {
-            ops.reset_tcc(&spec.bundle_id)?;
+        if spec.tcc_reset {
+            if !opts.dry_run {
+                ops.reset_tcc(&spec.bundle_id)?;
+            }
+            tcc_reset_bundle_id = Some(spec.bundle_id.to_string());
         }
-        tcc_reset_bundle_id = Some(spec.bundle_id.to_string());
     }
 
     Ok(UninstallReport {

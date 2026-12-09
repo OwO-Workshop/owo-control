@@ -88,6 +88,7 @@ pub fn run_system_doctor(
     };
 
     if config_dir_ok {
+        crate::discovery::ensure_manifest_schemas_registered(config_dir);
         let store = ConfigStore::new(config_dir);
         for file in discover_config_files_in_dir(config_dir) {
             match store.load_file_json(&file) {

@@ -57,16 +57,11 @@ pub fn is_allowed_component(component: &str) -> bool {
     allowed_components().iter().any(|c| c == component)
 }
 
-/// Returns the dynamic list of MCP policy service keys: core services (`control`, `config`,
-/// `harness`), built-in products, and any discovered validated drop-in component `service_id`s.
+/// Returns the dynamic list of MCP policy service keys: core `config` service plus all built-in
+/// and discovered validated drop-in component `service_id`s.
 #[must_use]
 pub fn allowed_policy_services() -> Vec<String> {
-    let mut set: BTreeSet<String> = [
-        "control", "mux", "speak", "hardware", "macros", "print", "maker", "config", "harness",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
+    let mut set: BTreeSet<String> = BTreeSet::from(["config".to_string()]);
     for spec in known_component_specs() {
         let svc = spec
             .id
@@ -616,10 +611,11 @@ fn validate_and_describe(
     match kind {
         ApprovalKind::InstallComponent { component } => {
             let trimmed = component.trim().to_ascii_lowercase();
-            if !is_allowed_component(&trimmed) {
+            let allowed = allowed_components();
+            if !allowed.iter().any(|c| c == &trimmed) {
                 return Err(format!(
                     "unknown OwO component '{component}' (allowed: {})",
-                    allowed_components().join(", ")
+                    allowed.join(", ")
                 ));
             }
             Ok((
@@ -644,10 +640,11 @@ fn validate_and_describe(
             sha256,
         } => {
             let trimmed = component.trim().to_ascii_lowercase();
-            if !is_allowed_component(&trimmed) {
+            let allowed = allowed_components();
+            if !allowed.iter().any(|c| c == &trimmed) {
                 return Err(format!(
                     "unknown OwO component '{component}' (allowed: {})",
-                    allowed_components().join(", ")
+                    allowed.join(", ")
                 ));
             }
             for opt_str in [
@@ -711,10 +708,11 @@ fn validate_and_describe(
             purge_data,
         } => {
             let trimmed = component.trim().to_ascii_lowercase();
-            if trimmed != "all" && !is_allowed_component(&trimmed) {
+            let allowed = allowed_components();
+            if trimmed != "all" && !allowed.iter().any(|c| c == &trimmed) {
                 return Err(format!(
                     "unknown OwO component '{component}' (allowed: {}, all)",
-                    allowed_components().join(", ")
+                    allowed.join(", ")
                 ));
             }
             let target_flag = if trimmed == "all" {
@@ -766,10 +764,11 @@ fn validate_and_describe(
         ApprovalKind::UpdateMcpPolicy { service, mode } => {
             let svc = service.trim().to_ascii_lowercase();
             let tier = mode.trim().to_ascii_lowercase();
-            if !is_allowed_policy_service(&svc) {
+            let allowed = allowed_policy_services();
+            if !is_valid_service_name(&svc) || !allowed.iter().any(|s| s == &svc) {
                 return Err(format!(
                     "unknown MCP policy service '{service}' (allowed: {})",
-                    allowed_policy_services().join(", ")
+                    allowed.join(", ")
                 ));
             }
             if !ALLOWED_POLICY_MODES.contains(&tier.as_str()) {
@@ -1084,6 +1083,7 @@ fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<Str
             ))
         }
         ApprovalKind::ConfigSet { file, key, value } => {
+            crate::discovery::ensure_manifest_schemas_registered(config_dir);
             let cfg_file = ConfigFile::from_name(file)
                 .ok_or_else(|| format!("unknown config file '{file}'"))?;
             if cfg_file.is_mcp_policy() {

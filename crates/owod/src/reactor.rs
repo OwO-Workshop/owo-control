@@ -489,11 +489,12 @@ impl OwodReactor {
                     libc::EVFILT_READ => self.handle_readable(ev.ident as RawFd, now),
                     libc::EVFILT_WRITE => self.handle_writable(ev.ident as RawFd, now),
                     libc::EVFILT_VNODE => {
-                        if self.manifest_vnode_fd_set.contains(&(ev.ident as RawFd)) {
-                            self.arm_manifest_debounce();
+                        let ident = if self.manifest_vnode_fd_set.contains(&(ev.ident as RawFd)) {
+                            MANIFEST_DEBOUNCE_TIMER_IDENT
                         } else {
-                            self.arm_config_debounce();
-                        }
+                            DEBOUNCE_TIMER_IDENT
+                        };
+                        self.arm_debounce_timer(ident);
                     }
                     libc::EVFILT_SIGNAL => self.handle_signal(ev.ident as libc::c_int, now),
                     libc::EVFILT_PROC => self.handle_proc_exit(ev.ident as i32),
@@ -586,21 +587,9 @@ impl OwodReactor {
         }
     }
 
-    fn arm_config_debounce(&self) {
+    fn arm_debounce_timer(&self, ident: usize) {
         let ev = libc::kevent {
-            ident: DEBOUNCE_TIMER_IDENT,
-            filter: libc::EVFILT_TIMER,
-            flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
-            fflags: 0,
-            data: CONFIG_DEBOUNCE_MS,
-            udata: std::ptr::null_mut(),
-        };
-        let _ = apply_kevents(self.kq.as_raw_fd(), &[ev]);
-    }
-
-    fn arm_manifest_debounce(&self) {
-        let ev = libc::kevent {
-            ident: MANIFEST_DEBOUNCE_TIMER_IDENT,
+            ident,
             filter: libc::EVFILT_TIMER,
             flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
             fflags: 0,

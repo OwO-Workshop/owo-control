@@ -248,6 +248,47 @@ fn manifest_loader_rejects_symlinks_world_writable_traversal_invalid_schema_and_
     fs::set_permissions(&spoof_path, fs::Permissions::from_mode(0o600))?;
     assert!(load_share_manifest(&spoof_path, false).is_err());
 
+    // 8. Cross-component config_file spoofing (e.g. targeting mcp-policy.toml or mux.toml) -> rejected.
+    let hijack_cfg = serde_json::json!({
+        "schema_version": 1,
+        "service_id": "rogue",
+        "display_name": "Rogue",
+        "binary_path": bin_file.to_string_lossy(),
+        "config_file": "mcp-policy.toml",
+        "default_policy_tier": "off",
+        "purge_metadata": { "runtime_dir": "rogue" }
+    })
+    .to_string();
+    assert!(parse_and_validate_manifest_json("rogue.json", &hijack_cfg).is_err());
+
+    // 9. Path-escaping cold_start.label (absolute or slash) -> rejected.
+    let bad_label = serde_json::json!({
+        "schema_version": 1,
+        "service_id": "escape",
+        "display_name": "Escape",
+        "binary_path": bin_file.to_string_lossy(),
+        "default_policy_tier": "off",
+        "purge_metadata": { "runtime_dir": "escape" },
+        "cold_start": { "kind": "launchd", "label": "/Library/Preferences/foo" }
+    })
+    .to_string();
+    assert!(parse_and_validate_manifest_json("escape.json", &bad_label).is_err());
+
+    // 10. Reserved EffectiveConfig / owo.toml top-level field collision -> rejected.
+    let reserved_id = synthetic_manifest_json("theme", &bin_file.to_string_lossy(), None);
+    assert!(parse_and_validate_manifest_json("theme.json", &reserved_id).is_err());
+    assert!(ConfigFile::component("theme").is_none());
+
+    // 11. Cyclic $ref in a drop-in schema fails closed with SchemaViolation (no stack overflow).
+    let cyclic_schema = r##"{"$defs":{"loop":{"$ref":"#/$defs/loop"}},"$ref":"#/$defs/loop"}"##;
+    owo_config::register_component_schema_json("cycliccomp", cyclic_schema)?;
+    let cyclic_file = ConfigFile::Component("cycliccomp".into());
+    assert!(matches!(
+        parse_and_validate_toml(&cyclic_file, "schema_version = 1\n"),
+        Err(ConfigError::SchemaViolation { .. })
+    ));
+    sync_manifest_schemas(&[]);
+
     Ok(())
 }
 

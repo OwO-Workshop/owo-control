@@ -52,10 +52,29 @@ pub fn is_valid_component_id(id: &str) -> bool {
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-/// Returns `true` if `id` is reserved for a core config file (`owo`, `mcp-policy`, `mcp_policy`).
+/// Returns `true` if `id` is reserved for a core config file or an `EffectiveConfig` / `owo.toml`
+/// top-level field (prevents `#[serde(flatten)]` collisions and `owo config` prefix hijacking).
 #[must_use]
-fn is_reserved_core_name(id: &str) -> bool {
-    matches!(id, "owo" | "mcp-policy" | "mcp_policy")
+pub(crate) fn is_reserved_core_name(id: &str) -> bool {
+    matches!(
+        id,
+        "owo"
+            | "mcp-policy"
+            | "mcp_policy"
+            | "active_profile"
+            | "resolved_mcp_profile"
+            | "theme"
+            | "hotkeys"
+            | "agents"
+            | "security"
+            | "updates"
+            | "profiles"
+            | "helper_hotkeys"
+            | "helper_actions"
+            | "mcp_policy_valid"
+            | "loaded_files"
+            | "components"
+    )
 }
 
 /// Open-world configuration file target under `~/.config/owo/`:

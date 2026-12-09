@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::error::ConfigError;
 use crate::fs_sec::{MAX_CONFIG_FILE_BYTES, current_euid};
 use crate::model::PolicyTier;
-use crate::paths::{is_valid_component_id, validate_no_traversal};
+use crate::paths::{is_reserved_core_name, is_valid_component_id, validate_no_traversal};
 use crate::schema::validate_component_manifest_value;
 use crate::secrets::{scan_json_for_secrets, scan_raw_text_for_secrets};
 
@@ -324,16 +324,35 @@ pub fn parse_and_validate_manifest_json(
             message: err.to_string(),
         })?;
 
-    if !is_valid_component_id(&manifest.service_id)
-        || matches!(
-            manifest.service_id.as_str(),
-            "owo" | "mcp-policy" | "mcp_policy"
-        )
-    {
+    if !is_valid_component_id(&manifest.service_id) || is_reserved_core_name(&manifest.service_id) {
         return Err(ConfigError::SchemaViolation {
             file: file_label.to_string(),
             json_path: "$.service_id".into(),
             message: format!("invalid or reserved service_id '{}'", manifest.service_id),
+        });
+    }
+
+    if let Some(ref cfg_file) = manifest.config_file {
+        let expected = format!("{}.toml", manifest.service_id);
+        if cfg_file != &expected {
+            return Err(ConfigError::SchemaViolation {
+                file: file_label.to_string(),
+                json_path: "$.config_file".into(),
+                message: format!("config_file '{cfg_file}' must match service_id ('{expected}')"),
+            });
+        }
+    }
+
+    if let Some(ref cs) = manifest.cold_start
+        && let Some(ref label) = cs.label
+        && !is_valid_reverse_dns_label(label)
+    {
+        return Err(ConfigError::SchemaViolation {
+            file: file_label.to_string(),
+            json_path: "$.cold_start.label".into(),
+            message: format!(
+                "invalid cold_start.label '{label}' (must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$ without '..')"
+            ),
         });
     }
 
@@ -352,6 +371,17 @@ pub fn parse_and_validate_manifest_json(
     }
 
     Ok(manifest)
+}
+
+fn is_valid_reverse_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 || label.contains("..") {
+        return false;
+    }
+    bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn resolve_manifest_relative_path(root_dir: &Path, raw: &str) -> Result<PathBuf, ConfigError> {
@@ -400,19 +430,17 @@ pub fn load_share_manifest(
     }
 
     let bin_path = resolve_manifest_relative_path(parent, &manifest.binary_path)?;
-    let code_signed = if bin_path.exists() {
-        match fs::symlink_metadata(&bin_path) {
-            Ok(meta)
-                if !meta.file_type().is_symlink()
-                    && meta.is_file()
-                    && (meta.mode() & 0o002 == 0) =>
-            {
-                verify_codesign_strict(&bin_path)
-            }
-            _ => false,
+    let expected_uid = current_euid();
+    let code_signed = match fs::symlink_metadata(&bin_path) {
+        Ok(meta)
+            if !meta.file_type().is_symlink()
+                && meta.is_file()
+                && (meta.uid() == 0 || meta.uid() == expected_uid)
+                && (meta.mode() & 0o002 == 0) =>
+        {
+            verify_codesign_strict(&bin_path)
         }
-    } else {
-        false
+        _ => false,
     };
     if require_signed && !code_signed {
         return Err(ConfigError::InsecurePermissions {

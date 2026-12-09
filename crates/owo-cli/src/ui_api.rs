@@ -594,6 +594,7 @@ impl UiAppState {
             return self.handle_helper_actions_set(req.key.trim(), &req.value);
         }
 
+        crate::discovery::ensure_manifest_schemas_registered(&self.config_dir);
         let Some(file) = ConfigFile::from_name(file_name) else {
             return ApiReply::err(400, format!("unknown config file '{}'", req.file));
         };

@@ -28,13 +28,16 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::discovery::{SOCKET_PROBE_TIMEOUT, collect_service_sockets, default_app_search_dirs};
-use crate::install::{InstallPaths, RealSystemOps};
+use crate::discovery::{
+    SOCKET_PROBE_TIMEOUT, collect_service_sockets, default_app_search_dirs,
+    ensure_manifest_schemas_registered,
+};
+use crate::install::{InstallPaths, RealSystemOps, known_component_specs};
 use crate::setup::{UpdateOptions, build_setup_status, lookup_persona_suite, run_update};
 use crate::status::build_status_report;
 use crate::ui_approvals::{
-    ALLOWED_POLICY_MODES, ApprovalCard, ApprovalKind, ApprovalStore, allowed_components,
-    allowed_policy_services, summarize_service_args,
+    ALLOWED_POLICY_MODES, ApprovalCard, ApprovalKind, ApprovalStore, allowed_policy_services,
+    summarize_service_args,
 };
 use crate::ui_assets::{CANONICAL_THEME_PRESETS, normalize_theme_preset};
 use crate::ui_guard::UiSurface;
@@ -256,6 +259,7 @@ impl McpGateway {
     /// Creates a new gateway backed by an `LkgConfigStore`.
     #[must_use]
     pub fn new(opts: McpOptions) -> Self {
+        ensure_manifest_schemas_registered(&opts.config_dir);
         let lkg = LkgConfigStore::new(&opts.config_dir, None);
         let filter_set = opts.services_filter.iter().cloned().collect();
         Self {
@@ -1787,6 +1791,19 @@ fn staged_approval_reply(card: &ApprovalCard) -> Result<ToolCallResult, String> 
 
 fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
     let surfaces = UiSurface::ALL.map(UiSurface::as_str);
+    let specs = known_component_specs();
+    let comp_enum: Vec<String> = specs.iter().map(|s| s.id.clone()).collect();
+    let mut uninstall_enum = comp_enum.clone();
+    uninstall_enum.push("all".to_string());
+    let mut policy_svc_set: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::from(["config".to_string()]);
+    for spec in &specs {
+        let svc = spec.id.strip_prefix("owo-").unwrap_or(spec.id.as_str());
+        if crate::discovery::is_valid_service_name(svc) && svc != "mcp" {
+            policy_svc_set.insert(svc.to_string());
+        }
+    }
+    let policy_svc_enum: Vec<String> = policy_svc_set.into_iter().collect();
     let mut tools = vec![
         ResolvedTool {
             wire_name: "owo_control_list_services".into(),
@@ -1956,7 +1973,7 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
                     "properties": {
                         "component": {
                             "type": "string",
-                            "enum": allowed_components()
+                            "enum": comp_enum
                         },
                         "online": {
                             "type": "boolean",
@@ -1997,10 +2014,6 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
                 tier,
             },
         });
-        let comp_enum = allowed_components();
-        let mut uninstall_enum = comp_enum.clone();
-        uninstall_enum.push("all".to_string());
-        let policy_svc_enum = allowed_policy_services();
         tools.push(ResolvedTool {
             wire_name: "owo_control_install_component".into(),
             service: "control".into(),

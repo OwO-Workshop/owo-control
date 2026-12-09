@@ -63,9 +63,9 @@ pub use paths::{
     resolve_owo_home_env, validate_no_traversal,
 };
 pub use schema::{
-    clear_dynamic_schemas, has_schema_for, parse_and_validate_toml, raw_schema_json,
-    register_component_schema_json, register_manifest_schemas, sync_manifest_schemas,
-    toml_doc_to_json, unregister_component_schema, validate_component_manifest_value,
+    has_schema_for, parse_and_validate_toml, raw_schema_json, register_component_schema_json,
+    register_manifest_schemas, sync_manifest_schemas, toml_doc_to_json,
+    validate_component_manifest_value,
 };
 pub use secrets::{detect_secret_in_str, scan_json_for_secrets, scan_raw_text_for_secrets};
 pub use watcher::ConfigWatcher;
