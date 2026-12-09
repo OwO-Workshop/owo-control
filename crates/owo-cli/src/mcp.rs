@@ -14,14 +14,15 @@ use owo_config::{
     HELPER_HOTKEYS_FILENAME, HelperActionsWriteOutcome, LkgConfigStore, MuxAppPreset, PolicyTier,
     discover_config_files_in_dir, ensure_secure_dir, expand_config_path, get_effective_key,
     parse_and_validate_helper_actions, parse_and_validate_helper_hotkeys, read_helper_actions,
-    read_helper_hotkeys, resolve_owo_home_env, set_config_key, try_write_helper_actions_if_ungated,
-    validate_no_traversal, write_helper_hotkeys,
+    read_helper_hotkeys, resolve_owo_home_env, scan_json_for_secrets, set_config_key,
+    try_write_helper_actions_if_ungated, validate_no_traversal, write_helper_hotkeys,
 };
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, ClientIdentity, CommandInvokeParams,
     CommandInvokeResult, CtlClient, CtlError, Envelope, ErrorCode, EventSubscribeParams,
     HelloParams, MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, PollInterest,
-    RiskTier, darwin_user_temp_dir, resolve_socket_path_with, wait_ready,
+    RiskTier, StateGetParams, StateGetResult, darwin_user_temp_dir, is_valid_service_id,
+    is_valid_state_key, resolve_socket_path_with, wait_ready,
 };
 use owo_ipc::{RpcClient, ToolCallResult, ToolContent, read_frame_bytes, write_frame};
 use serde::de::DeserializeOwned;
@@ -814,6 +815,89 @@ impl McpGateway {
                     &default_app_search_dirs(),
                 )?;
                 let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+                Ok(ToolCallResult {
+                    content: vec![ToolContent::text(text)],
+                    is_error: false,
+                })
+            }
+            "state_get" | "state_list" => {
+                let service_id = match args.get("service_id") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => {
+                        let trimmed = s.trim();
+                        if !is_valid_service_id(trimmed) {
+                            return Err(format!("invalid service_id '{trimmed}'"));
+                        }
+                        Some(trimmed.to_string())
+                    }
+                    Some(_) => return Err("argument 'service_id' must be a string".to_string()),
+                };
+                if action == "state_get" && service_id.is_none() {
+                    return Err(
+                        "argument 'service_id' is required for owo_control_state_get".to_string(),
+                    );
+                }
+                let key = if action == "state_get" {
+                    match args.get("key") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(k)) => {
+                            let trimmed = k.trim();
+                            if !is_valid_state_key(trimmed) {
+                                return Err(format!("invalid state key '{trimmed}'"));
+                            }
+                            Some(trimmed.to_string())
+                        }
+                        Some(_) => return Err("argument 'key' must be a string".to_string()),
+                    }
+                } else {
+                    None
+                };
+
+                let params = StateGetParams { service_id, key };
+                let owod_res = connect_owod_client(
+                    &self.opts.runtime_dir,
+                    "owo-mcp",
+                    "origin:mcp",
+                    SOCKET_PROBE_TIMEOUT,
+                )
+                .and_then(|mut client| {
+                    owod_call_typed::<_, StateGetResult>(&mut client, "state.get", &params)
+                });
+
+                let (owod_running, raw_entries) = match owod_res {
+                    Ok(res) => (true, res.entries),
+                    Err(err) if is_clean_owod_fallback(&err) => (false, Vec::new()),
+                    Err(err) => return Err(format!("owod state.get failed: {err}")),
+                };
+
+                // Defense-in-depth: re-filter by mcp-policy.toml and redact RULE-036 secrets.
+                let mut entries = Vec::with_capacity(raw_entries.len());
+                for mut entry in raw_entries {
+                    if effective
+                        .mcp_policy
+                        .effective_tier(&entry.service_id, self.opts.profile.as_deref())
+                        == PolicyTier::Off
+                    {
+                        continue;
+                    }
+                    let payload_val = Value::Object(entry.payload.clone());
+                    if scan_json_for_secrets("state.get", &payload_val).is_err() {
+                        let mut redacted = Map::new();
+                        redacted.insert("redacted".into(), Value::Bool(true));
+                        redacted.insert(
+                            "reason".into(),
+                            Value::String("RULE-036 secret redacted".into()),
+                        );
+                        entry.payload = redacted;
+                    }
+                    entries.push(entry);
+                }
+
+                let text = serde_json::to_string_pretty(&json!({
+                    "owod_running": owod_running,
+                    "entries": entries,
+                }))
+                .map_err(|e| e.to_string())?;
                 Ok(ToolCallResult {
                     content: vec![ToolContent::text(text)],
                     is_error: false,
@@ -1825,6 +1909,55 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
             },
             backend: ToolBackend::BuiltinControl {
                 action: "get_status",
+                tier,
+            },
+        },
+        ResolvedTool {
+            wire_name: "owo_control_state_get".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_state_get".into(),
+                description: "Read retained live StateTable entries for a service (and optional key) from owod, respecting mcp-policy.toml visibility and RULE-036 secret redaction (read-only).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "service_id": {
+                            "type": "string",
+                            "description": "OwO service ID (e.g. 'mux', 'speak', 'hardware')."
+                        },
+                        "key": {
+                            "type": ["string", "null"],
+                            "description": "Optional StateTable key filter within the service."
+                        }
+                    },
+                    "required": ["service_id"],
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "state_get",
+                tier,
+            },
+        },
+        ResolvedTool {
+            wire_name: "owo_control_state_list".into(),
+            service: "control".into(),
+            descriptor: McpToolDescriptor {
+                name: "owo_control_state_list".into(),
+                description: "List retained live StateTable entries across visible OwO services from owod with 6-state summary badges, respecting mcp-policy.toml and RULE-036 secret redaction (read-only).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "service_id": {
+                            "type": ["string", "null"],
+                            "description": "Optional service ID filter."
+                        }
+                    },
+                    "additionalProperties": false
+                }),
+            },
+            backend: ToolBackend::BuiltinControl {
+                action: "state_list",
                 tier,
             },
         },

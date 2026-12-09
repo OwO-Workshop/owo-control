@@ -17,7 +17,8 @@ use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, AbilityManifest, ClientIdentity, CommandInvokeParams,
     CommandInvokeResult, CommandSpec, CtlClient, CtlError, ErrorCode, HealthGetParams, HelloParams,
     PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, ProductAbilitiesRecord, RiskTier,
-    is_valid_service_id, resolve_socket_path,
+    StateGetParams, StateGetResult, StateWatchParams, StateWatchResult, is_valid_service_id,
+    resolve_socket_path,
 };
 use owo_ipc::{HealthStatus, RpcClient, ServiceDescribeResult, ServiceToolDef};
 use serde_json::{Map, Value, json};
@@ -264,6 +265,58 @@ pub fn owod_health_get(
         map.insert("probe_live".into(), Value::Bool(true));
     }
     owod_call(cfg, "health.get", map)
+}
+
+fn state_filter_params(service_id: Option<&str>, key: Option<&str>) -> Map<String, Value> {
+    let mut map = Map::new();
+    if let Some(sid) = service_id {
+        map.insert("service_id".into(), Value::String(sid.to_string()));
+    }
+    if let Some(k) = key {
+        map.insert("key".into(), Value::String(k.to_string()));
+    }
+    map
+}
+
+/// Calls `state.get` on `owod.sock`, returning a typed [`StateGetResult`].
+pub fn owod_state_get(
+    cfg: &OwodClientConfig,
+    params: &StateGetParams,
+) -> OwodOutcome<StateGetResult> {
+    let map = state_filter_params(params.service_id.as_deref(), params.key.as_deref());
+    match owod_call(cfg, "state.get", map) {
+        OwodOutcome::Ok(res_map) => match serde_json::from_value(Value::Object(res_map)) {
+            Ok(parsed) => OwodOutcome::Ok(parsed),
+            Err(err) => OwodOutcome::FailClosed(CtlError::InvalidFrame(format!(
+                "invalid state.get result: {err}"
+            ))),
+        },
+        OwodOutcome::Fallback(r) => OwodOutcome::Fallback(r),
+        OwodOutcome::FailClosed(e) => OwodOutcome::FailClosed(e),
+    }
+}
+
+/// Connects to `owod.sock`, subscribes via `state.watch`, and returns the live client
+/// alongside the initial [`StateWatchResult`] snapshot.
+pub fn owod_state_watch(
+    cfg: &OwodClientConfig,
+    params: &StateWatchParams,
+) -> OwodOutcome<(CtlClient<UnixStream>, StateWatchResult)> {
+    let mut client = match connect_owod(cfg) {
+        OwodOutcome::Ok(c) => c,
+        OwodOutcome::Fallback(r) => return OwodOutcome::Fallback(r),
+        OwodOutcome::FailClosed(e) => return OwodOutcome::FailClosed(e),
+    };
+    let map = state_filter_params(params.service_id.as_deref(), params.key.as_deref());
+    match client.call("state.watch", map) {
+        Ok(res_map) => match serde_json::from_value::<StateWatchResult>(Value::Object(res_map)) {
+            Ok(parsed) => OwodOutcome::Ok((client, parsed)),
+            Err(err) => OwodOutcome::FailClosed(CtlError::InvalidFrame(format!(
+                "invalid state.watch result: {err}"
+            ))),
+        },
+        Err(err) => classify_ctl_error(err),
+    }
 }
 
 /// Read-only status probe snapshot from `owod.sock` (`hello` + `health.get`),

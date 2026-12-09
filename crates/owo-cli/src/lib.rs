@@ -14,6 +14,7 @@ pub mod monitor;
 pub mod one_cli;
 pub mod schema_cli;
 pub mod setup;
+pub mod state_cmd;
 pub mod status;
 pub mod touch_id;
 pub mod ui_api;

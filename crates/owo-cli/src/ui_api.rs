@@ -1088,9 +1088,9 @@ impl UiAppState {
         }
     }
 
-    /// Routes theme changes through `owod` `theme.set` for `< 5 ms` fan-out, retaining
-    /// `propagate_theme_to_mux` / `propagate_theme_to_speak` strictly for unmigrated products
-    /// or when `owod` is absent (`OWOD.md` §4.2, Wave 4b retirement).
+    /// Routes theme changes through `owod` `theme.set` for `< 5 ms` fan-out, falling back to
+    /// `propagate_theme_to_mux` / `propagate_theme_to_speak` only in Pillar 1 standalone mode
+    /// when `owod` is absent/draining (`OWOD.md` §4.2).
     fn apply_theme_preset(&self, preset: &str) -> Result<(), ApiReply> {
         let preset_enum: Option<ThemePreset> =
             serde_json::from_value(Value::String(preset.to_owned())).ok();
@@ -1114,17 +1114,13 @@ impl UiAppState {
             });
 
             match owod_res {
-                Ok(res) => {
-                    // Ensure `self.config_dir/owo.toml` is persisted even if `owod` ran against
-                    // a different config dir in tests, and push only to unmigrated legacy apps.
+                Ok(_res) => {
+                    // `owod` handled `theme.set` and fanned out `theme.set` + `theme.changed`
+                    // to all connected peers; skip legacy ad-hoc per-product pushes.
+                    // Ensure `self.config_dir/owo.toml` is persisted when `owod` uses a separate
+                    // config dir in isolated tests.
                     set_config_key(&self.config_dir, &ConfigFile::owo(), "theme.preset", preset)
                         .map_err(|err| ApiReply::err(400, err.to_string()))?;
-                    if !res.notified_services.iter().any(|s| s == "mux") {
-                        self.propagate_theme_to_mux(preset);
-                    }
-                    if !res.notified_services.iter().any(|s| s == "speak") {
-                        self.propagate_theme_to_speak(preset);
-                    }
                     return Ok(());
                 }
                 Err(err) if is_clean_owod_fallback(&err) => {

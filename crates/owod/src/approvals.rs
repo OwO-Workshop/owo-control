@@ -2,12 +2,11 @@
 //! (`apr_<32 hex>`) binding and consumption (`OWOD.md` §3.3).
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
-use owo_config::{ensure_secure_dir, write_atomic_secure};
+use owo_cli::ui_approvals::{ApprovalStore, summarize_service_args};
 use owo_ctl::{AuditToken, ErrorCode, ErrorObject, is_valid_approval_id};
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::limits::MAX_GLOBAL_PENDING_APPROVALS;
@@ -42,32 +41,23 @@ pub struct MintedApprovalToken {
     pub consumed: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct DiskApprovalCard {
-    id: String,
-    command: String,
-    args_hash: String,
-    caller_audit_hash: String,
-    high_risk: bool,
-    created_at_unix_secs: u64,
-    expires_at_unix_secs: u64,
-    status: String,
-}
-
-/// Manages staged Micro-Approval Cards and single-use `approval_token`s inside `owod`.
+/// Manages staged Micro-Approval Cards and single-use `approval_token`s inside `owod`,
+/// sharing the canonical `0700`/`0600` `~/Library/Application Support/owo/approvals/` store
+/// with `owo ui approve` and `owo mcp`.
 #[derive(Debug)]
 pub struct ApprovalEngine {
-    approvals_dir: PathBuf,
+    store: ApprovalStore,
     cards: HashMap<String, StagedApprovalCard>,
     tokens: HashMap<String, MintedApprovalToken>,
 }
 
 impl ApprovalEngine {
-    /// Creates an engine storing `0600` card JSON snapshots under `<runtime_dir>/approvals/`.
+    /// Creates an engine storing canonical `0600` [`ApprovalCard`] JSON files under
+    /// `<runtime_dir>/approvals/` via [`ApprovalStore`].
     #[must_use]
     pub fn new(runtime_dir: &Path) -> Self {
         Self {
-            approvals_dir: runtime_dir.join("approvals"),
+            store: ApprovalStore::new(runtime_dir.join("approvals")),
             cards: HashMap::new(),
             tokens: HashMap::new(),
         }
@@ -121,7 +111,23 @@ impl ApprovalEngine {
             consumed: false,
         };
 
-        let _ = self.persist_card_to_disk(&card);
+        self.store
+            .stage_owod_command(
+                &card.approval_id,
+                &card.command,
+                &card.args_hash,
+                &card.caller_audit_hash,
+                &summarize_service_args(arguments),
+                card.high_risk,
+            )
+            .map_err(|msg| {
+                let code = if msg.contains("approval queue full") {
+                    ErrorCode::RateLimited
+                } else {
+                    ErrorCode::InternalError
+                };
+                ErrorObject::new(code, format!("Failed to persist approval card: {msg}"))
+            })?;
         self.cards.insert(approval_id, card.clone());
         Ok(card)
     }
@@ -157,12 +163,22 @@ impl ApprovalEngine {
             expires_at: now + APPROVAL_TOKEN_TTL,
             consumed: false,
         };
+        self.store
+            .record_owod_approved_token(approval_id, &token_str, APPROVAL_TOKEN_TTL.as_secs())
+            .map_err(|msg| {
+                ErrorObject::new(
+                    ErrorCode::Unauthorized,
+                    format!("Approval card could not be approved on disk: {msg}"),
+                )
+            })?;
         self.tokens.insert(token_str, minted.clone());
         Ok(minted)
     }
 
     /// Verifies and atomically consumes a single-use `approval_token`.
     ///
+    /// Checks in-memory tokens first and falls back to redeeming tokens minted on disk by
+    /// `owo ui approve` in the unified `approvals/` store under exclusive `flock`.
     /// Fails closed with `ErrorCode::Unauthorized` on malformed format, unknown token, expiry,
     /// replay, command mismatch, argument-hash mismatch, or caller `audit_token` mismatch.
     pub fn verify_and_consume_token(
@@ -179,34 +195,38 @@ impl ApprovalEngine {
                 "Malformed approval_token.",
             ));
         }
-        let Some(entry) = self.tokens.get_mut(token) else {
-            return Err(ErrorObject::new(
-                ErrorCode::Unauthorized,
-                "Unknown, expired, or already-consumed approval_token.",
-            ));
-        };
-        if entry.consumed || now >= entry.expires_at {
-            entry.consumed = true;
-            return Err(ErrorObject::new(
-                ErrorCode::Unauthorized,
-                "approval_token expired or already consumed.",
-            ));
-        }
-
         let expected_args_hash = canonical_json_hash(arguments);
         let expected_caller_hash = audit_token_hash(caller_audit_token);
-        if entry.command != command
-            || entry.args_hash != expected_args_hash
-            || entry.caller_audit_hash != expected_caller_hash
-        {
-            return Err(ErrorObject::new(
-                ErrorCode::Unauthorized,
-                "approval_token binding mismatch (command, arguments, or caller).",
-            ));
+
+        if let Some(entry) = self.tokens.get_mut(token) {
+            if entry.consumed || now >= entry.expires_at {
+                entry.consumed = true;
+                let _ = self.store.mark_owod_token_consumed(token);
+                return Err(ErrorObject::new(
+                    ErrorCode::Unauthorized,
+                    "approval_token expired or already consumed.",
+                ));
+            }
+            if entry.command != command
+                || entry.args_hash != expected_args_hash
+                || entry.caller_audit_hash != expected_caller_hash
+            {
+                return Err(ErrorObject::new(
+                    ErrorCode::Unauthorized,
+                    "approval_token binding mismatch (command, arguments, or caller).",
+                ));
+            }
+            entry.consumed = true;
+            self.store
+                .mark_owod_token_consumed(token)
+                .map_err(|msg| ErrorObject::new(ErrorCode::Unauthorized, msg))?;
+            return Ok(());
         }
 
-        entry.consumed = true;
-        Ok(())
+        // Redeem a single-use 60s token minted externally by `owo ui approve` in the unified store.
+        self.store
+            .redeem_owod_token(token, command, &expected_args_hash, &expected_caller_hash)
+            .map_err(|msg| ErrorObject::new(ErrorCode::Unauthorized, msg))
     }
 
     /// Builds the normative `APPROVAL_REQUIRED` [`ErrorObject`] (`SPEC.md` §5.2, `OWOD.md` §3.3).
@@ -226,31 +246,6 @@ impl ApprovalEngine {
             approval_id: Some(card.approval_id.clone()),
             data: Some(data),
         }
-    }
-
-    fn persist_card_to_disk(&self, card: &StagedApprovalCard) -> Result<(), String> {
-        ensure_secure_dir(&self.approvals_dir).map_err(|e| e.to_string())?;
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let disk = DiskApprovalCard {
-            id: card.approval_id.clone(),
-            command: card.command.clone(),
-            args_hash: card.args_hash.clone(),
-            caller_audit_hash: card.caller_audit_hash.clone(),
-            high_risk: card.high_risk,
-            created_at_unix_secs: now_unix,
-            expires_at_unix_secs: now_unix.saturating_add(APPROVAL_CARD_TTL.as_secs()),
-            status: "pending".into(),
-        };
-        let bytes = serde_json::to_vec_pretty(&disk).map_err(|e| e.to_string())?;
-        let path = self
-            .approvals_dir
-            .join(format!("{}.json", card.approval_id));
-        write_atomic_secure(&path, &bytes)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
     }
 }
 
@@ -301,6 +296,7 @@ pub fn csprng_hex_16() -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::path::PathBuf;
 
     #[test]
     fn approval_token_is_single_use_and_bound_to_command_args_and_caller() {
@@ -414,6 +410,101 @@ mod tests {
                 Some(ErrorCode::Unauthorized)
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owod_staged_card_approved_in_ui_store_redeems_once_and_rejects_replay() {
+        let dir = owo_ctl::darwin_user_temp_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(format!("owo-apr-unified-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config_dir = dir.join("config");
+        let _ = std::fs::create_dir_all(&config_dir);
+
+        let mut engine = ApprovalEngine::new(&dir);
+        let t0 = Instant::now();
+        let caller: AuditToken = [501, 501, 20, 501, 20, 7777, 1, 3];
+        let other_caller: AuditToken = [501, 501, 20, 501, 20, 8888, 1, 4];
+        let args = json!({ "target": "eeprom", "slot": 1 });
+
+        let card_res = engine.stage_card("hardware.vial_write", &args, &caller, true, t0);
+        assert!(card_res.is_ok(), "stage_card failed: {:?}", card_res.err());
+        let Ok(card) = card_res else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+
+        // `owo ui approve` uses the exact same `approvals/` directory and lists the owod-staged card.
+        let ui_store = ApprovalStore::new(dir.join("approvals"));
+        let listed = ui_store.list();
+        assert!(listed.is_ok());
+        let listed = listed.unwrap_or_default();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, card.approval_id);
+        assert!(listed[0].is_high_risk());
+
+        // Human approves the card in `owo ui approve`, minting a single-use 60 s `apr_<hex>` token.
+        let resolved = ui_store.resolve(
+            &card.approval_id,
+            owo_cli::ui_approvals::ApprovalDecision::Approve,
+            &config_dir,
+        );
+        assert!(resolved.is_ok());
+        let approved_card = match resolved {
+            Ok(c) => c,
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        let minted_token = approved_card.approval_token.unwrap_or_default();
+        assert!(is_valid_approval_id(&minted_token));
+
+        // Wrong caller or tampered args fail closed before consumption.
+        assert_eq!(
+            engine
+                .verify_and_consume_token(
+                    &minted_token,
+                    "hardware.vial_write",
+                    &args,
+                    &other_caller,
+                    t0
+                )
+                .err()
+                .map(|e| e.code),
+            Some(ErrorCode::Unauthorized)
+        );
+        assert_eq!(
+            engine
+                .verify_and_consume_token(
+                    &minted_token,
+                    "hardware.vial_write",
+                    &json!({ "target": "eeprom", "slot": 2 }),
+                    &caller,
+                    t0
+                )
+                .err()
+                .map(|e| e.code),
+            Some(ErrorCode::Unauthorized)
+        );
+
+        // Exact caller + command + args redeems the single-use token ONCE.
+        assert!(
+            engine
+                .verify_and_consume_token(&minted_token, "hardware.vial_write", &args, &caller, t0)
+                .is_ok()
+        );
+
+        // Replay fails closed with UNAUTHORIZED.
+        assert_eq!(
+            engine
+                .verify_and_consume_token(&minted_token, "hardware.vial_write", &args, &caller, t0)
+                .err()
+                .map(|e| e.code),
+            Some(ErrorCode::Unauthorized)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

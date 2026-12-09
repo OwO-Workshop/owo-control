@@ -35,6 +35,9 @@ pub const PRESENCE_CHECK_FAILED_PREFIX: &str = "human-presence check failed (car
 /// Default lifetime (10 minutes) for a staged Micro-Approval Card.
 pub const APPROVAL_TTL_SECS: u64 = 600;
 
+/// Lifetime (60 seconds) of a single-use `apr_<hex>` approval token minted for `owod`.
+pub const APPROVAL_TOKEN_TTL_SECS: u64 = 60;
+
 /// Maximum number of concurrent pending approval cards (anti-DoS bound).
 pub const MAX_PENDING_APPROVALS: usize = 64;
 
@@ -162,6 +165,17 @@ pub enum ApprovalKind {
         #[serde(default = "default_empty_json_object")]
         arguments: serde_json::Value,
     },
+    /// Command staged by `owod` awaiting human confirmation in `owo ui approve` to mint
+    /// a single-use `60 s` `apr_<32 hex>` token bound to `(command, args_hash, caller_audit_hash)`.
+    OwodCommand {
+        command: String,
+        args_hash: String,
+        caller_audit_hash: String,
+        #[serde(default)]
+        args_summary: String,
+        #[serde(default)]
+        high_risk: bool,
+    },
 }
 
 /// Outcome of resolving a Micro-Approval Card, including any forwarded Service RPC result.
@@ -206,6 +220,15 @@ pub struct ApprovalCard {
     pub created_at_secs: u64,
     pub expires_at_secs: u64,
     pub result_message: Option<String>,
+    /// Optional single-use `60 s` `apr_<32 hex>` token minted upon approving an `OwodCommand` card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_token: Option<String>,
+    /// Unix timestamp (seconds) after which `approval_token` expires fail-closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_expires_at_secs: Option<u64>,
+    /// Whether `approval_token` has already been redeemed once by `owod`.
+    #[serde(default)]
+    pub token_consumed: bool,
 }
 
 impl ApprovalCard {
@@ -347,6 +370,37 @@ impl ApprovalStore {
 
     /// Stages a validated privileged action as a `Pending` `0600` Micro-Approval Card.
     pub fn stage(&self, kind: ApprovalKind) -> Result<ApprovalCard, String> {
+        let id = format!("apr_{}", generate_csprng_hex(8));
+        self.stage_with_id(id, kind)
+    }
+
+    /// Stages an `owod` command approval card with a caller-supplied `apr_<hex>` ID under
+    /// exclusive `flock` so `owod` and `owo ui approve` share one canonical `0700`/`0600` store.
+    pub fn stage_owod_command(
+        &self,
+        approval_id: &str,
+        command: &str,
+        args_hash: &str,
+        caller_audit_hash: &str,
+        args_summary: &str,
+        high_risk: bool,
+    ) -> Result<ApprovalCard, String> {
+        if !is_valid_approval_id(approval_id) {
+            return Err(format!("invalid approval id '{approval_id}'"));
+        }
+        self.stage_with_id(
+            approval_id.to_string(),
+            ApprovalKind::OwodCommand {
+                command: command.to_string(),
+                args_hash: args_hash.to_string(),
+                caller_audit_hash: caller_audit_hash.to_string(),
+                args_summary: truncate_utf8(args_summary, MAX_ARGS_SUMMARY_BYTES),
+                high_risk,
+            },
+        )
+    }
+
+    fn stage_with_id(&self, id: String, kind: ApprovalKind) -> Result<ApprovalCard, String> {
         let (title, badge, summary, scope, diff_lines, danger, normalized_kind) =
             validate_and_describe(kind, self.config_dir.as_deref())?;
 
@@ -365,7 +419,6 @@ impl ApprovalStore {
         }
 
         let now = now_secs();
-        let id = format!("apr_{}", generate_csprng_hex(8));
         let card = ApprovalCard {
             id,
             status: ApprovalStatus::Pending,
@@ -380,9 +433,108 @@ impl ApprovalStore {
             created_at_secs: now,
             expires_at_secs: now.saturating_add(APPROVAL_TTL_SECS),
             result_message: None,
+            approval_token: None,
+            token_expires_at_secs: None,
+            token_consumed: false,
         };
         self.save_card(&card)?;
         Ok(card)
+    }
+
+    /// Records an `owod`-minted single-use `60 s` token on an existing `Pending` canonical card.
+    pub fn record_owod_approved_token(
+        &self,
+        approval_id: &str,
+        token: &str,
+        ttl_secs: u64,
+    ) -> Result<(), String> {
+        if !is_valid_approval_id(approval_id) || !is_valid_approval_id(token) {
+            return Err("invalid approval_id or token".to_string());
+        }
+        let _lock = ApprovalsLock::acquire(&self.dir)?;
+        let mut card = self.load_card_readonly(approval_id)?;
+        if card.status != ApprovalStatus::Pending {
+            return Err(format!(
+                "approval '{approval_id}' is no longer pending (status: {:?})",
+                card.status
+            ));
+        }
+        card.status = ApprovalStatus::Approved;
+        card.approval_token = Some(token.to_string());
+        card.token_expires_at_secs = Some(now_secs().saturating_add(ttl_secs));
+        card.token_consumed = false;
+        card.result_message = Some(format!("approved; single-use {ttl_secs}s token minted"));
+        self.save_card(&card)
+    }
+
+    /// Marks an `OwodCommand` token as consumed on disk under exclusive `flock` so evicted
+    /// or expired in-memory tokens can never be replayed from disk after `prune()`.
+    pub fn mark_owod_token_consumed(&self, token: &str) -> Result<(), String> {
+        if !is_valid_approval_id(token) {
+            return Err("malformed approval_token".to_string());
+        }
+        let _lock = ApprovalsLock::acquire(&self.dir)?;
+        let cards = self.list_unlocked()?;
+        for mut card in cards {
+            if card.approval_token.as_deref() == Some(token) && !card.token_consumed {
+                card.token_consumed = true;
+                self.save_card(&card)?;
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically verifies and consumes a single-use `60 s` `apr_<hex>` token minted by
+    /// `owo ui approve` for an `OwodCommand` card under exclusive `flock`.
+    pub fn redeem_owod_token(
+        &self,
+        token: &str,
+        command: &str,
+        args_hash: &str,
+        caller_audit_hash: &str,
+    ) -> Result<(), String> {
+        if !is_valid_approval_id(token) {
+            return Err("malformed approval_token".to_string());
+        }
+        let _lock = ApprovalsLock::acquire(&self.dir)?;
+        let cards = self.list_unlocked()?;
+        let now = now_secs();
+        for mut card in cards {
+            if card.approval_token.as_deref() != Some(token) {
+                continue;
+            }
+            if card.status != ApprovalStatus::Approved || card.token_consumed {
+                return Err("approval_token expired or already consumed".to_string());
+            }
+            let expires_at = card.token_expires_at_secs.unwrap_or(0);
+            if now >= expires_at {
+                card.token_consumed = true;
+                let _ = self.save_card(&card);
+                return Err("approval_token expired".to_string());
+            }
+            let ApprovalKind::OwodCommand {
+                command: ref card_cmd,
+                args_hash: ref card_args_hash,
+                caller_audit_hash: ref card_caller_hash,
+                ..
+            } = card.action
+            else {
+                return Err("approval_token does not belong to an owod command card".to_string());
+            };
+            if card_cmd != command
+                || card_args_hash != args_hash
+                || card_caller_hash != caller_audit_hash
+            {
+                return Err(
+                    "approval_token binding mismatch (command, arguments, or caller)".to_string(),
+                );
+            }
+            card.token_consumed = true;
+            self.save_card(&card)?;
+            return Ok(());
+        }
+        Err("unknown, expired, or already-consumed approval_token".to_string())
     }
 
     /// Loads one card by validated ID without writing to disk (safe to call unlocked).
@@ -550,6 +702,16 @@ impl ApprovalStore {
                         let res = call_service(service, tool, arguments)?;
                         service_result = Some(res);
                         format!("forwarded service RPC {service}/{tool}")
+                    }
+                    ApprovalKind::OwodCommand { command, .. } => {
+                        let token = format!("apr_{}", generate_csprng_hex(16));
+                        card.approval_token = Some(token.clone());
+                        card.token_expires_at_secs =
+                            Some(now_secs().saturating_add(APPROVAL_TOKEN_TTL_SECS));
+                        card.token_consumed = false;
+                        format!(
+                            "approved owod command '{command}'; single-use {APPROVAL_TOKEN_TTL_SECS}s token minted: {token}"
+                        )
                     }
                     other => apply_approved_action(other, config_dir)?,
                 };
@@ -1015,6 +1177,71 @@ fn validate_and_describe(
                 },
             ))
         }
+        ApprovalKind::OwodCommand {
+            command,
+            args_hash,
+            caller_audit_hash,
+            args_summary,
+            high_risk,
+        } => {
+            let cmd_clean = command.trim().to_string();
+            if cmd_clean.is_empty()
+                || cmd_clean.len() > 128
+                || !cmd_clean
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return Err(format!("invalid owod command '{command}'"));
+            }
+            if args_hash.len() != 64 || !args_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("invalid args_hash (expected 64-char BLAKE3 hex)".into());
+            }
+            if caller_audit_hash.len() != 64
+                || !caller_audit_hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err("invalid caller_audit_hash (expected 64-char BLAKE3 hex)".into());
+            }
+            let summary_clean = truncate_utf8(args_summary.trim(), MAX_ARGS_SUMMARY_BYTES);
+            let escaped_summary = escape_diff_value(&summary_clean);
+            let title = if high_risk {
+                format!("High-Risk owod Command: {cmd_clean}")
+            } else {
+                format!("Approve owod Command: {cmd_clean}")
+            };
+            let summary = if high_risk {
+                "High-risk command staged by owod (Pillar 5 human confirmation required; mints a single-use 60 s approval token)."
+                    .into()
+            } else {
+                "Command staged by owod awaiting human confirmation (mints a single-use 60 s approval token)."
+                    .into()
+            };
+            let scope = format!(
+                "owod · command={cmd_clean} · args_hash={}.. · high_risk={high_risk}",
+                &args_hash[..12]
+            );
+            let diff_lines = vec![
+                format!("@@ owod command.invoke {cmd_clean} @@"),
+                format!("+ command = \"{cmd_clean}\""),
+                format!("+ args = {escaped_summary}"),
+                format!("+ args_hash = \"{args_hash}\""),
+                format!("+ token_ttl = \"{APPROVAL_TOKEN_TTL_SECS}s (single-use)\""),
+            ];
+            Ok((
+                title,
+                "owod".into(),
+                summary,
+                scope,
+                diff_lines,
+                high_risk,
+                ApprovalKind::OwodCommand {
+                    command: cmd_clean,
+                    args_hash,
+                    caller_audit_hash,
+                    args_summary: summary_clean,
+                    high_risk,
+                },
+            ))
+        }
     }
 }
 
@@ -1128,6 +1355,9 @@ fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<Str
         }
         ApprovalKind::ServiceCall { service, tool, .. } => Err(format!(
             "service call '{service}/{tool}' must be resolved via resolve_with_service_caller"
+        )),
+        ApprovalKind::OwodCommand { command, .. } => Err(format!(
+            "owod command '{command}' must be resolved via resolve_with_service_caller"
         )),
     }
 }
