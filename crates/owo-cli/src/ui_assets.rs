@@ -2,7 +2,49 @@
 //!
 //! Zero external URLs, zero runtime CDN fetches, zero inline scripts or styles.
 
+use std::sync::OnceLock;
+
 use crate::ui_guard::UiSurface;
+
+include!(concat!(env!("OUT_DIR"), "/embedded_ui_assets_z.rs"));
+
+unsafe extern "C" {
+    fn uncompress(
+        dest: *mut u8,
+        dest_len: *mut libc::c_ulong,
+        source: *const u8,
+        source_len: libc::c_ulong,
+    ) -> libc::c_int;
+}
+
+fn inflate_ui_asset(slot: &'static OnceLock<Vec<u8>>, entry: (usize, &[u8])) -> &'static [u8] {
+    slot.get_or_init(|| {
+        let (expected_len, compressed) = entry;
+        let mut out = vec![0u8; expected_len];
+        let mut dest_len = expected_len as libc::c_ulong;
+        // SAFETY: `out` has capacity `expected_len` and `compressed` is a valid slice of
+        // `compressed.len()` bytes; system `libz::uncompress` writes at most `dest_len` bytes.
+        let rc = unsafe {
+            uncompress(
+                out.as_mut_ptr(),
+                &mut dest_len,
+                compressed.as_ptr(),
+                compressed.len() as libc::c_ulong,
+            )
+        };
+        if rc == 0 {
+            out.truncate(dest_len as usize);
+            out
+        } else {
+            Vec::new()
+        }
+    })
+    .as_slice()
+}
+
+static THEMES_CSS_CACHE: OnceLock<Vec<u8>> = OnceLock::new();
+static OWO_UI_CSS_CACHE: OnceLock<Vec<u8>> = OnceLock::new();
+static OWO_UI_JS_CACHE: OnceLock<Vec<u8>> = OnceLock::new();
 
 /// Embedded static asset with MIME content type.
 #[derive(Debug, Clone, Copy)]
@@ -12,11 +54,8 @@ pub struct EmbeddedAsset {
 }
 
 const TOKENS_CSS: &str = include_str!("../../../.owo-spec/tokens/tokens.css");
-const THEMES_CSS: &str = include_str!("../../../.owo-spec/themes/themes.css");
 /// Canonical shared theme catalog synced from `.owo-spec/themes/themes.json`.
 pub const THEMES_JSON: &str = include_str!("../../../.owo-spec/themes/themes.json");
-const OWO_UI_CSS: &str = include_str!("../../../.owo-spec/ui-kit/owo-ui.css");
-const OWO_UI_JS: &str = include_str!("../../../.owo-spec/ui-kit/owo-ui.js");
 const FONT_SPACE_GROTESK: &[u8] =
     include_bytes!("../../../.owo-spec/ui-kit/fonts/sub-SpaceGrotesk-700.woff2");
 const FONT_JETBRAINS_MONO: &[u8] =
@@ -4857,7 +4896,7 @@ pub fn embedded_asset(relative_path: &str) -> Option<EmbeddedAsset> {
         }),
         "themes/themes.css" => Some(EmbeddedAsset {
             content_type: "text/css; charset=utf-8",
-            bytes: THEMES_CSS.as_bytes(),
+            bytes: inflate_ui_asset(&THEMES_CSS_CACHE, THEMES_CSS_Z),
         }),
         "themes/themes.json" => Some(EmbeddedAsset {
             content_type: "application/json; charset=utf-8",
@@ -4865,11 +4904,11 @@ pub fn embedded_asset(relative_path: &str) -> Option<EmbeddedAsset> {
         }),
         "ui-kit/owo-ui.css" => Some(EmbeddedAsset {
             content_type: "text/css; charset=utf-8",
-            bytes: OWO_UI_CSS.as_bytes(),
+            bytes: inflate_ui_asset(&OWO_UI_CSS_CACHE, OWO_UI_CSS_Z),
         }),
         "ui-kit/owo-ui.js" => Some(EmbeddedAsset {
             content_type: "application/javascript; charset=utf-8",
-            bytes: OWO_UI_JS.as_bytes(),
+            bytes: inflate_ui_asset(&OWO_UI_JS_CACHE, OWO_UI_JS_Z),
         }),
         "ui-kit/fonts/sub-SpaceGrotesk-700.woff2" => Some(EmbeddedAsset {
             content_type: "font/woff2",
