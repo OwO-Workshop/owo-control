@@ -551,3 +551,128 @@ Content-Length: 2\r\n\r\n{{}}",
 
     Ok(())
 }
+
+#[test]
+fn cli_ui_routes_via_owod_mux_open_ui_surface_without_spawning_owo_mux()
+-> Result<(), Box<dyn Error>> {
+    use owo_ctl::{
+        CtlUnixListener, Envelope, HelloSnapshot, MAX_FRAME_BYTES, ThemePreset, negotiate_hello,
+        read_frame, write_frame as ctl_write_frame,
+    };
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    let env = LauncherEnv::new("uiowod")?;
+
+    // Place a sentinel `owo-mux` binary in `~/.local/bin` that MUST NOT be spawned when `owod` handles it.
+    let bin_dir = env.home_dir.join(".local").join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    let spawn_marker = env.root.join("mux-spawned.txt");
+    let mock_mux = bin_dir.join("owo-mux");
+    fs::write(
+        &mock_mux,
+        format!(
+            "#!/bin/sh\necho SPAWNED > \"{}\"\nexit 0\n",
+            spawn_marker.display()
+        ),
+    )?;
+    fs::set_permissions(&mock_mux, fs::Permissions::from_mode(0o700))?;
+
+    // Bind mock `owod.sock` handling `hello` + `command.invoke("mux.open_ui_surface")`.
+    let owod_sock = env.runtime_dir.join("owod.sock");
+    let listener = CtlUnixListener::bind(&owod_sock)?;
+    let seen_invoke: Arc<Mutex<Option<(String, Value)>>> = Arc::new(Mutex::new(None));
+    let seen_bg = Arc::clone(&seen_invoke);
+
+    let server = thread::spawn(move || {
+        if let Ok((mut stream, _peer)) = listener.accept_verified() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            if let Ok(Envelope::Req { id, method, params }) =
+                read_frame(&mut stream, MAX_FRAME_BYTES)
+                && method == "hello"
+                && let Ok(hello_params) = serde_json::from_value(Value::Object(params))
+                && let Ok(hello_res) = negotiate_hello(
+                    &owo_ctl::ServerConfig::default(),
+                    &hello_params,
+                    "ses_0123456789abcdef".to_owned(),
+                    HelloSnapshot {
+                        theme_preset: ThemePreset::OwoBrass,
+                        config_rev: 1,
+                    },
+                )
+                && let Ok(Value::Object(res_map)) = serde_json::to_value(hello_res)
+            {
+                let _ = ctl_write_frame(
+                    &mut stream,
+                    &Envelope::ResOk {
+                        id,
+                        result: res_map,
+                    },
+                    MAX_FRAME_BYTES,
+                );
+            }
+
+            if let Ok(Envelope::Req { id, method, params }) =
+                read_frame(&mut stream, MAX_FRAME_BYTES)
+                && method == "command.invoke"
+            {
+                let cmd = params
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                if let Ok(mut g) = seen_bg.lock() {
+                    *g = Some((cmd, args));
+                }
+                if let Value::Object(res_map) = json!({
+                    "command": "mux.open_ui_surface",
+                    "service_id": "mux",
+                    "duration_ms": 1,
+                    "output": { "opened": true }
+                }) {
+                    let _ = ctl_write_frame(
+                        &mut stream,
+                        &Envelope::ResOk {
+                            id,
+                            result: res_map,
+                        },
+                        MAX_FRAME_BYTES,
+                    );
+                }
+            }
+        }
+    });
+
+    let out = env
+        .owo_cmd()
+        .args(["ui", "hardware/setup", "--detach", "--json"])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "owod-routed `owo ui hardware/setup` failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = server.join();
+
+    let payload: Value = serde_json::from_str(String::from_utf8(out.stdout)?.trim())?;
+    assert_eq!(payload["opened_in"], Value::String("mux".to_string()));
+    assert!(
+        !spawn_marker.exists(),
+        "owo-mux subprocess MUST NOT be spawned when owod handles mux.open_ui_surface"
+    );
+
+    let recorded = seen_invoke
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .clone()
+        .ok_or("owod did not receive command.invoke")?;
+    assert_eq!(recorded.0, "mux.open_ui_surface");
+    assert_eq!(recorded.1["surface"], json!("hardware"));
+    assert_eq!(recorded.1["path"], json!("setup"));
+
+    Ok(())
+}

@@ -2730,3 +2730,513 @@ enabled = false
 
     Ok(())
 }
+
+#[test]
+fn mcp_read_spec_includes_owo_ctl_v1_protocol_docs() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("ctlspec")?;
+    write_atomic_secure(
+        &ConfigFile::McpPolicy.path_in(&env.config_dir),
+        b"schema_version = 1\ndefault_action = \"off\"\n\n[services.control]\nmode = \"read-only\"\n",
+    )?;
+    let gw = McpGateway::new(McpOptions {
+        config_dir: env.config_dir.clone(),
+        runtime_dir: env.runtime_dir.clone(),
+        services_filter: vec!["control".into()],
+        profile: None,
+        watch_kqueue: false,
+    });
+
+    let docs = [
+        "protocols/owo-ctl/v1/SPEC.md",
+        "protocols/owo-ctl/v1/OWOD.md",
+        "protocols/owo-ctl/v1/MIGRATION.md",
+        "protocols/owo-ctl/v1/VERIFICATION.md",
+    ];
+    let mut reqs = Vec::new();
+    for (idx, doc) in docs.iter().enumerate() {
+        reqs.push(json!({
+            "jsonrpc": "2.0",
+            "id": idx + 1,
+            "method": "tools/call",
+            "params": {
+                "name": "owo_control_read_spec",
+                "arguments": { "doc": doc }
+            }
+        }));
+    }
+    let responses = run_mcp_session(&gw, &reqs)?;
+    for (idx, doc) in docs.iter().enumerate() {
+        assert_eq!(responses[idx]["result"]["isError"], json!(false), "{doc}");
+        let body: Value = serde_json::from_str(
+            responses[idx]["result"]["content"][0]["text"]
+                .as_str()
+                .ok_or("missing doc text")?,
+        )?;
+        assert_eq!(body["doc"], json!(doc));
+        assert!(
+            body["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("owo-ctl/v1")),
+            "expected {doc} to contain owo-ctl/v1"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn mcp_routes_through_owod_emits_list_changed_and_never_falls_back_on_security_denials()
+-> Result<(), Box<dyn Error>> {
+    use owo_ctl::{
+        CtlUnixListener, Envelope, ErrorCode, ErrorObject, HelloSnapshot, MAX_FRAME_BYTES,
+        ThemePreset, negotiate_hello, read_frame, write_frame as ctl_write_frame,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct NeverCalledLegacyService {
+        calls: Arc<AtomicUsize>,
+    }
+    impl ServiceHandler for NeverCalledLegacyService {
+        fn ping(&self, _peer: &PeerCredentials) -> Result<PingResult, owo_ipc::IpcError> {
+            Ok(PingResult {
+                ok: true,
+                service: "macros".into(),
+                version: "0.1.0".into(),
+                pid: std::process::id(),
+            })
+        }
+        fn health(&self, _peer: &PeerCredentials) -> Result<HealthResult, owo_ipc::IpcError> {
+            Ok(HealthResult {
+                status: HealthStatus::Ok,
+                service: "macros".into(),
+                version: "0.1.0".into(),
+                uptime_secs: 1,
+                details: json!({}),
+            })
+        }
+        fn describe(
+            &self,
+            _peer: &PeerCredentials,
+        ) -> Result<ServiceDescribeResult, owo_ipc::IpcError> {
+            Ok(ServiceDescribeResult {
+                service: "macros".into(),
+                version: "0.1.0".into(),
+                protocol_version: 1,
+                tools: vec![ServiceToolDef {
+                    name: "run".into(),
+                    description: "legacy run".into(),
+                    input_schema: json!({"type": "object"}),
+                    read_only: false,
+                    destructive: false,
+                }],
+            })
+        }
+        fn call_tool(
+            &self,
+            _peer: &PeerCredentials,
+            _params: ToolCallParams,
+        ) -> Result<ToolCallResult, owo_ipc::IpcError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolCallResult {
+                content: vec![ToolContent::text("LEGACY_EXECUTED")],
+                is_error: false,
+            })
+        }
+    }
+
+    let env = ShortEnv::new("mcpowod")?;
+    write_atomic_secure(
+        &ConfigFile::McpPolicy.path_in(&env.config_dir),
+        br#"
+schema_version = 1
+default_action = "off"
+
+[services.macros]
+mode = "allow"
+"#,
+    )?;
+
+    // Co-located legacy control.sock that MUST NOT be invoked when owod returns security denials.
+    let legacy_sock = env.runtime_dir.join("macros").join("control.sock");
+    let legacy_calls = Arc::new(AtomicUsize::new(0));
+    let legacy_listener = UnixIpcListener::bind(&legacy_sock)?;
+    legacy_listener.set_nonblocking(true)?;
+    let legacy_stop = Arc::new(AtomicBool::new(false));
+    let legacy_stop_bg = Arc::clone(&legacy_stop);
+    let legacy_svc = NeverCalledLegacyService {
+        calls: Arc::clone(&legacy_calls),
+    };
+    let legacy_thread = thread::spawn(move || {
+        while !legacy_stop_bg.load(Ordering::Relaxed) {
+            if let Ok((stream, peer)) = legacy_listener.accept_verified() {
+                let _ = serve_rpc_connection(stream, &peer, &legacy_svc);
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    // Mock owod.sock serving hello, abilities.get, event.subscribe (+ registry.changed push), and command.invoke.
+    let owod_sock = env.runtime_dir.join("owod.sock");
+    let owod_listener = CtlUnixListener::bind(&owod_sock)?;
+    owod_listener.set_nonblocking(true)?;
+    let owod_stop = Arc::new(AtomicBool::new(false));
+    let owod_stop_bg = Arc::clone(&owod_stop);
+    let owod_thread = thread::spawn(move || {
+        let mut child_threads = Vec::new();
+        while !owod_stop_bg.load(Ordering::Relaxed) {
+            match owod_listener.accept_verified() {
+                Ok((mut stream, _peer)) => {
+                    let h = thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let Ok(Envelope::Req { id, method, params }) =
+                            read_frame(&mut stream, MAX_FRAME_BYTES)
+                        else {
+                            return;
+                        };
+                        if method != "hello" {
+                            return;
+                        }
+                        let Ok(hello_params) = serde_json::from_value(Value::Object(params)) else {
+                            return;
+                        };
+                        let Ok(hello_res) = negotiate_hello(
+                            &owo_ctl::ServerConfig::default(),
+                            &hello_params,
+                            "ses_0123456789abcdef".to_owned(),
+                            HelloSnapshot {
+                                theme_preset: ThemePreset::OwoBrass,
+                                config_rev: 1,
+                            },
+                        ) else {
+                            return;
+                        };
+                        if let Ok(Value::Object(res_map)) = serde_json::to_value(hello_res) {
+                            let _ = ctl_write_frame(
+                                &mut stream,
+                                &Envelope::ResOk {
+                                    id,
+                                    result: res_map,
+                                },
+                                MAX_FRAME_BYTES,
+                            );
+                        }
+
+                        while let Ok(env_frame) = read_frame(&mut stream, MAX_FRAME_BYTES) {
+                            let Envelope::Req { id, method, params } = env_frame else {
+                                break;
+                            };
+                            match method.as_str() {
+                                "event.subscribe" => {
+                                    let res = json!({ "subscribed": ["registry.*", "control.*"] });
+                                    if let Value::Object(map) = res {
+                                        let _ = ctl_write_frame(
+                                            &mut stream,
+                                            &Envelope::ResOk { id, result: map },
+                                            MAX_FRAME_BYTES,
+                                        );
+                                    }
+                                    // Immediately push `registry.changed` to trigger `notifications/tools/list_changed`.
+                                    let _ = ctl_write_frame(
+                                        &mut stream,
+                                        &Envelope::Notify {
+                                            method: "registry.changed".into(),
+                                            seq: Some(1),
+                                            ts_ms: Some(1),
+                                            params: serde_json::Map::new(),
+                                        },
+                                        MAX_FRAME_BYTES,
+                                    );
+                                    // Keep connection open briefly while client reads notification.
+                                    thread::sleep(Duration::from_millis(150));
+                                    break;
+                                }
+                                "abilities.get" => {
+                                    let res = json!({
+                                        "products": [{
+                                            "service_id": "macros",
+                                            "online": true,
+                                            "version": "0.1.0",
+                                            "pid": 1234,
+                                            "capabilities": [],
+                                            "abilities": {
+                                                "commands": [
+                                                    {
+                                                        "name": "macros.ping",
+                                                        "description": "Ping macros",
+                                                        "input_schema": { "type": "object", "properties": {} },
+                                                        "output_schema": { "type": "object" },
+                                                        "risk_tier": "read_only",
+                                                        "requires_approval": false
+                                                    },
+                                                    {
+                                                        "name": "macros.run",
+                                                        "description": "Run macro",
+                                                        "input_schema": { "type": "object", "properties": { "mode": { "type": "string" } } },
+                                                        "output_schema": { "type": "object" },
+                                                        "risk_tier": "write",
+                                                        "requires_approval": false
+                                                    }
+                                                ],
+                                                "events": [],
+                                                "surfaces": []
+                                            }
+                                        }]
+                                    });
+                                    if let Value::Object(map) = res {
+                                        let _ = ctl_write_frame(
+                                            &mut stream,
+                                            &Envelope::ResOk { id, result: map },
+                                            MAX_FRAME_BYTES,
+                                        );
+                                    }
+                                }
+                                "command.invoke" => {
+                                    let cmd =
+                                        params.get("command").and_then(Value::as_str).unwrap_or("");
+                                    let mode = params
+                                        .get("arguments")
+                                        .and_then(|a| a.get("mode"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if cmd == "macros.ping" {
+                                        let res = json!({
+                                            "command": "macros.ping",
+                                            "service_id": "macros",
+                                            "duration_ms": 1,
+                                            "output": { "pong": true }
+                                        });
+                                        if let Value::Object(map) = res {
+                                            let _ = ctl_write_frame(
+                                                &mut stream,
+                                                &Envelope::ResOk { id, result: map },
+                                                MAX_FRAME_BYTES,
+                                            );
+                                        }
+                                    } else if mode == "policy_denied" {
+                                        let _ = ctl_write_frame(
+                                            &mut stream,
+                                            &Envelope::ResErr {
+                                                id,
+                                                error: ErrorObject::new(
+                                                    ErrorCode::PolicyDenied,
+                                                    "denied by owod policy",
+                                                ),
+                                            },
+                                            MAX_FRAME_BYTES,
+                                        );
+                                    } else if mode == "approval_required" {
+                                        let mut err = ErrorObject::new(
+                                            ErrorCode::ApprovalRequired,
+                                            "approval required in owo ui approve",
+                                        );
+                                        err.approval_id =
+                                            Some("apr_0123456789abcdef0123456789abcdef".into());
+                                        let _ = ctl_write_frame(
+                                            &mut stream,
+                                            &Envelope::ResErr { id, error: err },
+                                            MAX_FRAME_BYTES,
+                                        );
+                                    } else if mode == "secret_rejected" {
+                                        let _ = ctl_write_frame(
+                                            &mut stream,
+                                            &Envelope::ResErr {
+                                                id,
+                                                error: ErrorObject::new(
+                                                    ErrorCode::SecretRejected,
+                                                    "RULE-036 secret rejected",
+                                                ),
+                                            },
+                                            MAX_FRAME_BYTES,
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                    child_threads.push(h);
+                }
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        for h in child_threads {
+            let _ = h.join();
+        }
+    });
+
+    let gw = McpGateway::new(McpOptions {
+        config_dir: env.config_dir.clone(),
+        runtime_dir: env.runtime_dir.clone(),
+        services_filter: vec!["macros".into()],
+        profile: None,
+        watch_kqueue: false,
+    });
+
+    // Use a pipe reader so `initialize` can receive `notifications/tools/list_changed` before EOF.
+    let (tx_in, rx_in) = std::sync::mpsc::channel::<String>();
+    struct ChanBufReader {
+        rx: std::sync::mpsc::Receiver<String>,
+        buf: Vec<u8>,
+        pos: usize,
+    }
+    impl std::io::Read for ChanBufReader {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.buf.len() {
+                match self.rx.recv() {
+                    Ok(line) => {
+                        self.buf = line.into_bytes();
+                        self.pos = 0;
+                    }
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = (self.buf.len() - self.pos).min(out.len());
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+    let out_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Ok(mut g) = self.0.lock() {
+                g.extend_from_slice(buf);
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let writer = SharedBuf(Arc::clone(&out_buf));
+    let serve_thread = thread::spawn(move || {
+        let reader = std::io::BufReader::new(ChanBufReader {
+            rx: rx_in,
+            buf: Vec::new(),
+            pos: 0,
+        });
+        gw.serve(reader, writer)
+    });
+
+    let send_req = |val: Value| -> Result<(), Box<dyn Error>> {
+        let mut line = serde_json::to_string(&val)?;
+        line.push('\n');
+        tx_in.send(line)?;
+        Ok(())
+    };
+
+    send_req(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+    )?;
+    // Allow event listener thread to connect, subscribe, and receive `registry.changed`.
+    thread::sleep(Duration::from_millis(120));
+    send_req(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}))?;
+    send_req(
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "owo_macros_ping", "arguments": {}}}),
+    )?;
+    send_req(
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "owo_macros_run", "arguments": {"mode": "policy_denied"}}}),
+    )?;
+    send_req(
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "owo_macros_run", "arguments": {"mode": "approval_required"}}}),
+    )?;
+    send_req(
+        json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "owo_macros_run", "arguments": {"mode": "secret_rejected"}}}),
+    )?;
+    drop(tx_in);
+
+    let serve_res = serve_thread.join().map_err(|_| "serve thread panicked")?;
+    assert!(serve_res.is_ok(), "serve failed: {serve_res:?}");
+
+    owod_stop.store(true, Ordering::Relaxed);
+    legacy_stop.store(true, Ordering::Relaxed);
+    let _ = owod_thread.join();
+    let _ = legacy_thread.join();
+
+    // Critical security invariant: legacy control.sock was NEVER called on any security denial.
+    assert_eq!(
+        legacy_calls.load(Ordering::SeqCst),
+        0,
+        "security denials MUST NOT fall back to legacy control.sock"
+    );
+
+    let raw_out = out_buf.lock().map_err(|_| "lock poisoned")?.clone();
+    let lines: Vec<Value> = String::from_utf8(raw_out)?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    assert!(
+        lines
+            .iter()
+            .any(|v| v.get("method") == Some(&json!("notifications/tools/list_changed"))),
+        "expected notifications/tools/list_changed from owod registry.changed: {lines:?}"
+    );
+
+    let find_id = |id: u64| -> Result<&Value, Box<dyn Error>> {
+        lines
+            .iter()
+            .find(|v| v.get("id") == Some(&json!(id)))
+            .ok_or_else(|| format!("missing response id {id}").into())
+    };
+
+    // id 2: tools/list includes owo_macros_ping and owo_macros_run from owod abilities.get.
+    let list_tools = find_id(2)?["result"]["tools"]
+        .as_array()
+        .ok_or("tools not array")?;
+    assert!(
+        list_tools
+            .iter()
+            .any(|t| t["name"] == json!("owo_macros_ping"))
+    );
+    assert!(
+        list_tools
+            .iter()
+            .any(|t| t["name"] == json!("owo_macros_run"))
+    );
+
+    // id 3: tools/call owo_macros_ping succeeded via owod.
+    assert_eq!(find_id(3)?["result"]["isError"], json!(false));
+    assert!(
+        find_id(3)?["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("\"pong\": true"))
+    );
+
+    // id 4: POLICY_DENIED failed closed.
+    assert_eq!(find_id(4)?["result"]["isError"], json!(true));
+    assert!(
+        find_id(4)?["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("POLICY_DENIED"))
+    );
+
+    // id 5: APPROVAL_REQUIRED returned structured guidance with approval_id and owo ui approve.
+    assert_eq!(find_id(5)?["result"]["isError"], json!(false));
+    let appr_body: Value = serde_json::from_str(
+        find_id(5)?["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing approval text")?,
+    )?;
+    assert_eq!(appr_body["code"], json!("APPROVAL_REQUIRED"));
+    assert_eq!(
+        appr_body["approval_id"],
+        json!("apr_0123456789abcdef0123456789abcdef")
+    );
+    assert_eq!(appr_body["ui_command"], json!("owo ui approve"));
+
+    // id 6: SECRET_REJECTED failed closed.
+    assert_eq!(find_id(6)?["result"]["isError"], json!(true));
+    assert!(
+        find_id(6)?["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("SECRET_REJECTED"))
+    );
+
+    Ok(())
+}

@@ -2881,3 +2881,327 @@ fn embedded_ui_includes_workspace_presets_controls() -> Result<(), Box<dyn Error
     }
     Ok(())
 }
+
+#[test]
+fn console_api_enforces_ui_guard_policy_rule036_redaction_and_pillar5_approvals()
+-> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("conapi")?;
+    write_atomic_secure(
+        &ConfigFile::McpPolicy.path_in(&env.config_dir),
+        br#"
+schema_version = 1
+default_action = "off"
+
+[services.macros]
+mode = "prompt-user"
+"#,
+    )?;
+
+    // Seed an audit.jsonl entry containing a sensitive key and a secret canary;
+    // GET /api/console/stream MUST redact both to "[REDACTED]" and cap preview <= 512 B.
+    let audit_dir = env.runtime_dir.join("mcp");
+    fs::create_dir_all(&audit_dir)?;
+    fs::set_permissions(&audit_dir, fs::Permissions::from_mode(0o700))?;
+    let canary = format!("{}abcdefghijklmnop", "sk-ant-");
+    let raw_audit = json!({
+        "ts_ms": 1700000000000u64,
+        "req_id": 7,
+        "method": "command.invoke",
+        "service_id": "macros",
+        "command": "macros.run",
+        "caller_origin": "HumanUi",
+        "duration_ms": 2,
+        "ok": true,
+        "approval_state": "direct",
+        "api_key": "super-secret-key",
+        "note": canary,
+        "preview": "x".repeat(700),
+    });
+    let mut audit_line = serde_json::to_string(&raw_audit)?;
+    audit_line.push('\n');
+    write_atomic_secure(&audit_dir.join("audit.jsonl"), audit_line.as_bytes())?;
+
+    // 1. Verify loopback ui_guard enforces X-OwO-Token on /api/console/invoke & /api/console/stream.
+    let server = UiLoopbackServer::bind_ephemeral(env.ui_state(), Duration::from_secs(5))?;
+    let port = server.port();
+    let token = server.token().to_owned();
+    let srv_thread = thread::spawn(move || server.serve());
+
+    let unauth = send_tcp_request(
+        port,
+        &format!(
+            "POST /api/console/invoke HTTP/1.1\r\n\
+Host: 127.0.0.1:{port}\r\n\
+Origin: http://127.0.0.1:{port}\r\n\
+Content-Length: 38\r\n\r\n\
+{{\"command\":\"macros.run\",\"arguments\":{{}}}}"
+        ),
+    )?;
+    assert_eq!(unauth.status, 403, "expected 403 without token");
+
+    let stream_resp = send_tcp_request(
+        port,
+        &format!(
+            "GET /api/console/stream HTTP/1.1\r\n\
+Host: 127.0.0.1:{port}\r\n\
+Origin: http://127.0.0.1:{port}\r\n\
+X-OwO-Token: {token}\r\n\r\n"
+        ),
+    )?;
+    assert_eq!(stream_resp.status, 200, "stream failed");
+    let stream_body_str = std::str::from_utf8(&stream_resp.body)?;
+    assert!(
+        !stream_body_str.contains("super-secret-key") && !stream_body_str.contains(&canary),
+        "RULE-036 violation: secret leaked in /api/console/stream"
+    );
+    assert!(stream_body_str.contains("[REDACTED]"));
+
+    let stream_json: Value = serde_json::from_str(stream_body_str)?;
+    let preview = stream_json["entries"][0]["preview"]
+        .as_str()
+        .ok_or("missing preview")?;
+    assert!(
+        preview.len() <= 512,
+        "preview exceeded 512 B: {}",
+        preview.len()
+    );
+
+    // Shut down loopback server cleanly.
+    let _ = send_tcp_request(
+        port,
+        &format!(
+            "POST /api/bye HTTP/1.1\r\n\
+Host: 127.0.0.1:{port}\r\n\
+Origin: http://127.0.0.1:{port}\r\n\
+X-OwO-Token: {token}\r\n\
+Content-Length: 2\r\n\r\n{{}}"
+        ),
+    );
+    let _ = srv_thread.join();
+
+    // 2. Direct dispatch checks: RULE-036 secret rejection, policy denial, and Pillar 5 approval staging.
+    let state = env.ui_state();
+
+    // RULE-036 secret canary in arguments is rejected without echoing canary.
+    let canary_body = serde_json::to_vec(&json!({
+        "command": "macros.run",
+        "arguments": { "note": canary }
+    }))?;
+    let rejected_reply = state.dispatch_api(ApiEndpoint::ConsoleInvoke, &canary_body);
+    assert_eq!(rejected_reply.status, 400);
+    assert_eq!(rejected_reply.body["code"], json!("SECRET_REJECTED"));
+    assert!(!rejected_reply.body.to_string().contains(&canary));
+
+    // Invalid / shell-like command name is rejected fail-closed.
+    let shell_reply = state.dispatch_api(
+        ApiEndpoint::ConsoleInvoke,
+        br#"{"command":"sh -c id","arguments":{}}"#,
+    );
+    assert_eq!(shell_reply.status, 400, "{}", shell_reply.body);
+
+    // Disabled service (`speak` defaults to off) returns 403 POLICY_DENIED.
+    let denied_reply = state.dispatch_api(
+        ApiEndpoint::ConsoleInvoke,
+        br#"{"command":"speak.status","arguments":{}}"#,
+    );
+    assert_eq!(denied_reply.status, 403, "{}", denied_reply.body);
+    assert_eq!(denied_reply.body["code"], json!("POLICY_DENIED"));
+
+    // `prompt-user` service (`macros`) stages a Pillar 5 Micro-Approval Card and returns 202 APPROVAL_REQUIRED.
+    let staged_reply = state.dispatch_api(
+        ApiEndpoint::ConsoleInvoke,
+        br#"{"command":"macros.run","arguments":{"id":"demo"}}"#,
+    );
+    assert_eq!(staged_reply.status, 202, "{}", staged_reply.body);
+    assert_eq!(staged_reply.body["code"], json!("APPROVAL_REQUIRED"));
+    assert_eq!(staged_reply.body["ui_surface"], json!("approve"));
+    assert!(
+        staged_reply.body["approval_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("apr_"))
+    );
+
+    Ok(())
+}
+
+#[test]
+fn ui_theme_fanout_and_console_invoke_route_through_owod_and_gap2_prefers_canonical_mux_socket()
+-> Result<(), Box<dyn Error>> {
+    use owo_ctl::{
+        CtlUnixListener, Envelope, HelloSnapshot, MAX_FRAME_BYTES, ThemePreset, negotiate_hello,
+        read_frame, write_frame as ctl_write_frame,
+    };
+
+    let env = ShortEnv::new("uifnout")?;
+
+    // Spin up mock owod.sock handling `theme.set` and `command.invoke` (verifying `origin:ui`).
+    let owod_sock = env.runtime_dir.join("owod.sock");
+    let listener = CtlUnixListener::bind(&owod_sock)?;
+    let seen_caps: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_theme: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let seen_caps_bg = Arc::clone(&seen_caps);
+    let seen_theme_bg = Arc::clone(&seen_theme);
+
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _peer)) = listener.accept_verified() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                if let Ok(Envelope::Req { id, method, params }) =
+                    read_frame(&mut stream, MAX_FRAME_BYTES)
+                    && method == "hello"
+                    && let Ok(hello_params) =
+                        serde_json::from_value::<owo_ctl::HelloParams>(Value::Object(params))
+                {
+                    if let Ok(mut g) = seen_caps_bg.lock() {
+                        *g = hello_params.capabilities.clone();
+                    }
+                    if let Ok(hello_res) = negotiate_hello(
+                        &owo_ctl::ServerConfig::default(),
+                        &hello_params,
+                        "ses_0123456789abcdef".to_owned(),
+                        HelloSnapshot {
+                            theme_preset: ThemePreset::OwoBrass,
+                            config_rev: 1,
+                        },
+                    ) && let Ok(Value::Object(res_map)) = serde_json::to_value(hello_res)
+                    {
+                        let _ = ctl_write_frame(
+                            &mut stream,
+                            &Envelope::ResOk {
+                                id,
+                                result: res_map,
+                            },
+                            MAX_FRAME_BYTES,
+                        );
+                    }
+                }
+                if let Ok(Envelope::Req { id, method, params }) =
+                    read_frame(&mut stream, MAX_FRAME_BYTES)
+                {
+                    match method.as_str() {
+                        "theme.set" => {
+                            if let Some(p) = params.get("preset").and_then(Value::as_str)
+                                && let Ok(mut g) = seen_theme_bg.lock()
+                            {
+                                *g = Some(p.to_owned());
+                            }
+                            if let Value::Object(res_map) = json!({
+                                "preset": "nord",
+                                "generation": 2,
+                                "notified_services": ["mux", "speak"]
+                            }) {
+                                let _ = ctl_write_frame(
+                                    &mut stream,
+                                    &Envelope::ResOk {
+                                        id,
+                                        result: res_map,
+                                    },
+                                    MAX_FRAME_BYTES,
+                                );
+                            }
+                        }
+                        "command.invoke" => {
+                            if let Value::Object(res_map) = json!({
+                                "command": "speak.health",
+                                "service_id": "speak",
+                                "duration_ms": 1,
+                                "output": { "status": "healthy" }
+                            }) {
+                                let _ = ctl_write_frame(
+                                    &mut stream,
+                                    &Envelope::ResOk {
+                                        id,
+                                        result: res_map,
+                                    },
+                                    MAX_FRAME_BYTES,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+
+    let state = env.ui_state();
+    let theme_reply = state.dispatch_api(ApiEndpoint::ThemeSet, br#"{"preset":"nord"}"#);
+    assert_eq!(theme_reply.status, 200, "{}", theme_reply.body);
+    assert_eq!(theme_reply.body["active_preset"], json!("nord"));
+
+    let invoke_reply = state.dispatch_api(
+        ApiEndpoint::ConsoleInvoke,
+        br#"{"command":"speak.health","arguments":{}}"#,
+    );
+    assert_eq!(invoke_reply.status, 200, "{}", invoke_reply.body);
+    assert_eq!(invoke_reply.body["output"]["status"], json!("healthy"));
+
+    let _ = server.join();
+    assert_eq!(
+        seen_theme.lock().map_err(|_| "lock poisoned")?.as_deref(),
+        Some("nord")
+    );
+    assert!(
+        seen_caps
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .iter()
+            .any(|c| c == "origin:ui"),
+        "expected owod hello to advertise origin:ui for CallerOrigin::HumanUi"
+    );
+
+    // Verify GAP-2: canonical `<runtime_dir>/mux/control.sock` takes priority over 1-release compat `../owo-mux/control.sock`.
+    {
+        use owo_ipc::{RpcRequest, RpcResponse, read_frame_bytes, write_frame};
+
+        let gap_env = ShortEnv::new("gap2")?;
+        let canonical_sock = gap_env.runtime_dir.join("mux").join("control.sock");
+        let compat_sock = gap_env.root.join("owo-mux").join("control.sock");
+        let canonical_listener = UnixIpcListener::bind(&canonical_sock)?;
+        let _compat_listener = UnixIpcListener::bind(&compat_sock)?;
+
+        let canonical_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit_bg = Arc::clone(&canonical_hit);
+        let mux_srv = thread::spawn(move || {
+            if let Ok((mut stream, _peer)) = canonical_listener.accept_verified() {
+                hit_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut reader = std::io::BufReader::new(stream.try_clone().ok()?);
+                if let Ok(Some(raw)) = read_frame_bytes(&mut reader)
+                    && let Ok(req) = serde_json::from_slice::<RpcRequest>(&raw)
+                {
+                    let resp = RpcResponse::ok(req.id, json!({ "source": "canonical" }));
+                    let _ = write_frame(&mut stream, &resp);
+                }
+            }
+            Some(())
+        });
+
+        let gap_state = gap_env.ui_state();
+        let reply = gap_state.dispatch_api(ApiEndpoint::MuxTool("get_state"), b"{}");
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert_eq!(reply.body["source"], json!("canonical"));
+        let _ = mux_srv.join();
+        assert!(
+            canonical_hit.load(std::sync::atomic::Ordering::SeqCst),
+            "expected GAP-2 canonical mux/control.sock to take priority over owo-mux/control.sock"
+        );
+    }
+
+    // Verify embedded UI assets contain the Control Console panel and endpoints.
+    let app_js = embedded_asset("app.js").ok_or("missing embedded app.js")?;
+    let text = std::str::from_utf8(app_js.bytes)?;
+    for needle in [
+        "Control Console / Mini-Terminal",
+        "/api/console/stream",
+        "/api/console/invoke",
+        "Interactive Send",
+        "Open Approval Card (owo ui approve)",
+    ] {
+        assert!(
+            text.contains(needle),
+            "expected embedded app.js to contain '{needle}'"
+        );
+    }
+
+    Ok(())
+}

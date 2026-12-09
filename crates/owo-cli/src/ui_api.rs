@@ -1,28 +1,37 @@
 //! Transport-agnostic JSON API router shared by `AF_UNIX` and `127.0.0.1` `owo ui` transports.
 
-use std::fs;
-use std::io::{BufReader, ErrorKind};
-use std::os::unix::fs::MetadataExt;
+use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_config::{
     ConfigError, ConfigFile, EffectiveConfig, HELPER_ACTIONS_FILENAME, HELPER_HOTKEYS_FILENAME,
     HelperActionsWriteOutcome, LkgConfigStore, MuxAppPreset, PolicyTier, current_euid,
-    expand_config_path, parse_and_validate_helper_actions, parse_and_validate_helper_hotkeys,
-    read_secure_string, remove_mux_app, set_config_key, try_write_helper_actions_if_ungated,
+    detect_secret_in_str, ensure_secure_dir, expand_config_path, open_secure_read,
+    parse_and_validate_helper_actions, parse_and_validate_helper_hotkeys, read_secure_string,
+    remove_mux_app, scan_json_for_secrets, set_config_key, try_write_helper_actions_if_ungated,
     upsert_mux_app, validate_no_traversal, verify_dir_permissions, write_helper_hotkeys,
+};
+use owo_ctl::{
+    AbilitiesGetParams, AbilitiesGetResult, CommandInvokeParams, CommandInvokeResult, CtlError,
+    ErrorCode, ThemePreset, ThemeSetParams, ThemeSetResult, is_valid_command_name,
 };
 use owo_ipc::{
     IpcError, RpcClient, ServiceToolDef, connect_verified, read_frame_bytes, write_frame,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use crate::discovery::collect_service_sockets;
+use crate::discovery::{SOCKET_PROBE_TIMEOUT, collect_service_sockets};
 use crate::install::InstallPaths;
-use crate::mcp::{is_hard_denied, is_privileged_hardware_action, normalize_wire_tool_name};
+use crate::mcp::{
+    connect_owod_client, is_clean_owod_fallback, is_hard_denied, is_privileged_hardware_action,
+    normalize_wire_tool_name, owod_call_typed,
+};
 use crate::mcp_doctor::run_doctor;
 use crate::setup::build_setup_status;
 use crate::status::build_status_report;
@@ -34,8 +43,20 @@ use crate::ui_approvals::{
 use crate::ui_assets::{THEMES_JSON, normalize_theme_preset};
 use crate::ui_guard::{ApiEndpoint, MAX_JSON_DEPTH, check_json_depth};
 
-/// Mux's own default `control.sock`, used when `mux.toml` sets no `[mcp].socket_path`.
-const DEFAULT_MUX_CONTROL_SOCKET: &str = "~/Library/Application Support/owo-mux/control.sock";
+/// Maximum number of redacted entries returned by `GET /api/console/stream` (`OWOD.md` §4.2).
+const CONSOLE_STREAM_LIMIT: usize = 256;
+
+/// Hard byte cap on redacted metadata previews in Control Console rows (`OWOD.md` §4.2).
+const CONSOLE_PREVIEW_MAX_BYTES: usize = 512;
+
+const CONSOLE_SENSITIVE_KEY_FRAGMENTS: [&str; 6] = [
+    "token",
+    "secret",
+    "password",
+    "api_key",
+    "access_code",
+    "authorization",
+];
 
 /// Stays under the 2 s timeout of Mux's `ui.sock` client so Mux sees our error, not its own.
 const MUX_RPC_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -188,6 +209,16 @@ struct ApproveConfirmBody {
     decision: ApprovalDecision,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsoleInvokeBody {
+    command: String,
+    #[serde(default)]
+    arguments: Value,
+    #[serde(default)]
+    approval_token: Option<String>,
+}
+
 impl UiAppState {
     /// Creates a new `UiAppState` with approvals stored under `<runtime_dir>/approvals`.
     #[must_use]
@@ -306,6 +337,8 @@ impl UiAppState {
             },
             ApiEndpoint::ApproveStage => self.handle_approve_stage(body_bytes),
             ApiEndpoint::ApproveConfirm => self.handle_approve_confirm(body_bytes),
+            ApiEndpoint::ConsoleStream => self.handle_console_stream(),
+            ApiEndpoint::ConsoleInvoke => self.handle_console_invoke(body_bytes),
             ApiEndpoint::MuxTool(tool) => self.handle_mux_tool(tool, body_bytes),
             ApiEndpoint::ServiceCall { service, tool } => {
                 self.handle_service_call(&service, &tool, body_bytes)
@@ -527,7 +560,7 @@ impl UiAppState {
     }
 
     fn forward_mux_tool(&self, tool: &str, arguments: Value) -> ApiReply {
-        let socket = match mux_control_socket(&self.config_dir) {
+        let socket = match mux_control_socket(&self.config_dir, &self.runtime_dir) {
             Ok(path) => path,
             Err(err) => return ApiReply::err(500, err),
         };
@@ -589,19 +622,25 @@ impl UiAppState {
             raw_val.to_string()
         };
 
-        match set_config_key(&self.config_dir, file, key, &value) {
-            Ok(_) => {
-                if is_theme_preset {
-                    self.propagate_theme_to_mux(&value);
-                    self.propagate_theme_to_speak(&value);
-                }
-                ApiReply::ok(json!({
+        if is_theme_preset {
+            return match self.apply_theme_preset(&value) {
+                Ok(()) => ApiReply::ok(json!({
                     "ok": true,
                     "file": file.filename(),
                     "key": key,
                     "value": value,
-                }))
-            }
+                })),
+                Err(reply) => reply,
+            };
+        }
+
+        match set_config_key(&self.config_dir, file, key, &value) {
+            Ok(_) => ApiReply::ok(json!({
+                "ok": true,
+                "file": file.filename(),
+                "key": key,
+                "value": value,
+            })),
             Err(err) => ApiReply::err(400, err.to_string()),
         }
     }
@@ -996,6 +1035,64 @@ impl UiAppState {
         }
     }
 
+    /// Routes theme changes through `owod` `theme.set` for `< 5 ms` fan-out, retaining
+    /// `propagate_theme_to_mux` / `propagate_theme_to_speak` strictly for unmigrated products
+    /// or when `owod` is absent (`OWOD.md` §4.2, Wave 4b retirement).
+    fn apply_theme_preset(&self, preset: &str) -> Result<(), ApiReply> {
+        let preset_enum: Option<ThemePreset> =
+            serde_json::from_value(Value::String(preset.to_owned())).ok();
+
+        if let Some(theme_preset) = preset_enum {
+            let owod_res = connect_owod_client(
+                &self.runtime_dir,
+                "owo-ui",
+                "origin:ui",
+                SOCKET_PROBE_TIMEOUT,
+            )
+            .and_then(|mut client| {
+                let params = ThemeSetParams {
+                    preset: theme_preset,
+                    follow_system: None,
+                    accent_hex: None,
+                    generation: None,
+                    blake3: None,
+                };
+                owod_call_typed::<_, ThemeSetResult>(&mut client, "theme.set", &params)
+            });
+
+            match owod_res {
+                Ok(res) => {
+                    // Ensure `self.config_dir/owo.toml` is persisted even if `owod` ran against
+                    // a different config dir in tests, and push only to unmigrated legacy apps.
+                    set_config_key(&self.config_dir, ConfigFile::Owo, "theme.preset", preset)
+                        .map_err(|err| ApiReply::err(400, err.to_string()))?;
+                    if !res.notified_services.iter().any(|s| s == "mux") {
+                        self.propagate_theme_to_mux(preset);
+                    }
+                    if !res.notified_services.iter().any(|s| s == "speak") {
+                        self.propagate_theme_to_speak(preset);
+                    }
+                    return Ok(());
+                }
+                Err(err) if is_clean_owod_fallback(&err) => {
+                    // Pillar 1 standalone fallback when `owod` is absent/draining.
+                }
+                Err(err) => {
+                    // Fail closed on security/policy/permission denials.
+                    return Err(ApiReply::forbidden(format!(
+                        "theme.set rejected by owod: {err}"
+                    )));
+                }
+            }
+        }
+
+        set_config_key(&self.config_dir, ConfigFile::Owo, "theme.preset", preset)
+            .map_err(|err| ApiReply::err(400, err.to_string()))?;
+        self.propagate_theme_to_mux(preset);
+        self.propagate_theme_to_speak(preset);
+        Ok(())
+    }
+
     fn handle_theme_set(&self, body_bytes: &[u8]) -> ApiReply {
         let req: ThemeSetBody = match serde_json::from_slice(body_bytes) {
             Ok(v) => v,
@@ -1004,16 +1101,279 @@ impl UiAppState {
         let Some(preset) = normalize_theme_preset(&req.preset) else {
             return ApiReply::err(400, format!("unknown theme preset '{}'", req.preset));
         };
-        match set_config_key(&self.config_dir, ConfigFile::Owo, "theme.preset", preset) {
-            Ok(_) => {
-                self.propagate_theme_to_mux(preset);
-                self.propagate_theme_to_speak(preset);
+        match self.apply_theme_preset(preset) {
+            Ok(()) => ApiReply::ok(json!({
+                "ok": true,
+                "active_preset": preset,
+            })),
+            Err(reply) => reply,
+        }
+    }
+
+    /// `GET /api/console/stream`: returns the redacted 256-entry control-plane stream and
+    /// live `abilities.get` catalog for the Control Console / Mini-Terminal panel (`OWOD.md` §4.2).
+    fn handle_console_stream(&self) -> ApiReply {
+        let entries = read_redacted_console_entries(&self.runtime_dir);
+        let (owod_connected, abilities) = match connect_owod_client(
+            &self.runtime_dir,
+            "owo-ui",
+            "origin:ui",
+            SOCKET_PROBE_TIMEOUT,
+        )
+        .and_then(|mut client| {
+            owod_call_typed::<_, AbilitiesGetResult>(
+                &mut client,
+                "abilities.get",
+                &AbilitiesGetParams {
+                    service_id: None,
+                    include_offline: false,
+                },
+            )
+        }) {
+            Ok(res) => {
+                let mut catalog = Vec::new();
+                for prod in res.products {
+                    if !prod.online {
+                        continue;
+                    }
+                    for cmd in prod.abilities.commands {
+                        catalog.push(json!({
+                            "command": cmd.name,
+                            "service_id": prod.service_id,
+                            "description": cmd.description,
+                            "risk_tier": cmd.risk_tier,
+                            "requires_approval": cmd.requires_approval,
+                            "input_schema": cmd.input_schema,
+                        }));
+                    }
+                }
+                (true, catalog)
+            }
+            Err(_) => (false, Vec::new()),
+        };
+
+        ApiReply::ok(json!({
+            "owod_connected": owod_connected,
+            "entries": entries,
+            "abilities": abilities,
+        }))
+    }
+
+    /// `POST /api/console/invoke`: typed `command.invoke` dispatcher (`CallerOrigin::HumanUi`),
+    /// enforcing `RULE-036` secret scanning, `mcp-policy.toml`, and Pillar 5 `APPROVAL_REQUIRED`
+    /// staging with zero shell execution (`OWOD.md` §4.2).
+    fn handle_console_invoke(&self, body_bytes: &[u8]) -> ApiReply {
+        let req: ConsoleInvokeBody = match serde_json::from_slice(body_bytes) {
+            Ok(v) => v,
+            Err(err) => return ApiReply::err(400, format!("invalid console invoke body: {err}")),
+        };
+        let command = req.command.trim();
+        if !is_valid_command_name(command) {
+            return ApiReply::err(
+                400,
+                format!("invalid command '{command}' (expected '<service_id>.<action>')"),
+            );
+        }
+        let args_val = if req.arguments.is_null() {
+            json!({})
+        } else if req.arguments.is_object() {
+            req.arguments
+        } else {
+            return ApiReply::err(400, "console invoke 'arguments' must be a JSON object");
+        };
+
+        // Fail-closed RULE-036 secret scan before any socket I/O or logging.
+        if scan_json_for_secrets("console.invoke", &args_val).is_err() {
+            return ApiReply {
+                status: 400,
+                body: json!({
+                    "ok": false,
+                    "code": "SECRET_REJECTED",
+                    "error": "Payload rejected by RULE-036 secret scanner.",
+                }),
+                should_shutdown: false,
+            };
+        }
+
+        let args_map = args_val.as_object().cloned().unwrap_or_default();
+        let owod_res = connect_owod_client(
+            &self.runtime_dir,
+            "owo-ui",
+            "origin:ui",
+            self.svc_rpc_timeout,
+        )
+        .and_then(|mut client| {
+            let params = CommandInvokeParams {
+                command: command.to_owned(),
+                arguments: args_map,
+                timeout_ms: Some(self.svc_rpc_timeout.as_millis() as u64),
+                approval_token: req.approval_token.clone(),
+            };
+            owod_call_typed::<_, CommandInvokeResult>(&mut client, "command.invoke", &params)
+        });
+
+        match owod_res {
+            Ok(res) => ApiReply::ok(json!({
+                "ok": true,
+                "command": res.command,
+                "service_id": res.service_id,
+                "duration_ms": res.duration_ms,
+                "output": redact_console_value(&Value::Object(res.output)),
+            })),
+            Err(CtlError::Remote(err)) if err.code == ErrorCode::ApprovalRequired => ApiReply {
+                status: 202,
+                body: json!({
+                    "ok": false,
+                    "code": "APPROVAL_REQUIRED",
+                    "approval_id": err.approval_id,
+                    "ui_surface": "approve",
+                    "error": err.message,
+                    "data": err.data,
+                }),
+                should_shutdown: false,
+            },
+            Err(err) if is_clean_owod_fallback(&err) => {
+                self.console_invoke_standalone(command, &args_val)
+            }
+            Err(CtlError::Remote(err)) => {
+                let status = match err.code {
+                    ErrorCode::PolicyDenied
+                    | ErrorCode::PtyAncestryDenied
+                    | ErrorCode::Unauthorized => 403,
+                    ErrorCode::MethodNotFound => 404,
+                    ErrorCode::RateLimited => 429,
+                    ErrorCode::SecretRejected
+                    | ErrorCode::InvalidParams
+                    | ErrorCode::JsonDepthExceeded
+                    | ErrorCode::FrameTooLarge => 400,
+                    _ => 502,
+                };
+                ApiReply {
+                    status,
+                    body: json!({
+                        "ok": false,
+                        "code": err.code.as_str(),
+                        "error": err.message,
+                    }),
+                    should_shutdown: false,
+                }
+            }
+            Err(err) => ApiReply {
+                status: 403,
+                body: json!({
+                    "ok": false,
+                    "code": "UNAUTHORIZED",
+                    "error": err.to_string(),
+                }),
+                should_shutdown: false,
+            },
+        }
+    }
+
+    /// Standalone fallback for `POST /api/console/invoke` when `owod` is absent.
+    /// Enforces `mcp-policy.toml`, Pillar 5 `APPROVAL_REQUIRED` staging (including destructive
+    /// hardware tools), and `RULE-036` redaction.
+    fn console_invoke_standalone(&self, command: &str, args_val: &Value) -> ApiReply {
+        let Some((service, action)) = command.split_once('.') else {
+            return ApiReply::err(400, format!("invalid command '{command}'"));
+        };
+
+        let (socket_path, tier, effective) = match self.resolve_service_policy_and_socket(service) {
+            Ok(v) => v,
+            Err(mut reply) => {
+                if reply.status == 403
+                    && let Value::Object(ref mut map) = reply.body
+                {
+                    map.insert("ok".to_owned(), Value::Bool(false));
+                    map.insert("code".to_owned(), Value::String("POLICY_DENIED".to_owned()));
+                }
+                return reply;
+            }
+        };
+
+        if tier == PolicyTier::PromptUser {
+            return self.stage_console_approval(service, command, action, args_val);
+        }
+
+        let (mut client, raw_tool) =
+            match self.connect_and_find_tool(service, action, &socket_path, tier, &effective) {
+                Ok(v) => v,
+                Err(reply) => return reply,
+            };
+
+        if service == "hardware" && is_privileged_hardware_action(action, raw_tool.destructive) {
+            return self.stage_console_approval(service, command, action, args_val);
+        }
+
+        match self.invoke_checked_tool(
+            service,
+            action,
+            &socket_path,
+            &mut client,
+            &raw_tool.name,
+            args_val.clone(),
+        ) {
+            Ok(output) => {
+                let redacted = redact_console_value(&output);
+                append_redacted_console_entry(
+                    &self.runtime_dir,
+                    service,
+                    command,
+                    "allow",
+                    "direct",
+                    true,
+                    None,
+                    args_val,
+                );
                 ApiReply::ok(json!({
                     "ok": true,
-                    "active_preset": preset,
+                    "command": command,
+                    "service_id": service,
+                    "duration_ms": 0,
+                    "output": redacted,
                 }))
             }
-            Err(err) => ApiReply::err(400, err.to_string()),
+            Err(reply) => reply,
+        }
+    }
+
+    fn stage_console_approval(
+        &self,
+        service: &str,
+        command: &str,
+        action: &str,
+        args_val: &Value,
+    ) -> ApiReply {
+        match self.approvals.stage(ApprovalKind::ServiceCall {
+            service: service.to_owned(),
+            tool: action.to_owned(),
+            args_summary: summarize_service_args(args_val),
+            arguments: args_val.clone(),
+        }) {
+            Ok(card) => {
+                append_redacted_console_entry(
+                    &self.runtime_dir,
+                    service,
+                    command,
+                    "prompt_user",
+                    "staged",
+                    false,
+                    Some("APPROVAL_REQUIRED"),
+                    args_val,
+                );
+                ApiReply {
+                    status: 202,
+                    body: json!({
+                        "ok": false,
+                        "code": "APPROVAL_REQUIRED",
+                        "approval_id": card.id,
+                        "ui_surface": "approve",
+                        "error": format!("Action '{command}' requires approval in owo ui approve."),
+                    }),
+                    should_shutdown: false,
+                }
+            }
+            Err(err) => ApiReply::err(400, err),
         }
     }
 
@@ -1078,8 +1438,11 @@ impl UiAppState {
     }
 }
 
-/// Resolves Mux's `control.sock` the way Mux does: `[mcp].socket_path` in `mux.toml`, else the default.
-fn mux_control_socket(config_dir: &Path) -> Result<PathBuf, String> {
+/// Resolves Mux's `control.sock` in strict priority order (closes GAP-2):
+/// 1. Explicit `[mcp].socket_path` in `mux.toml` (when configured).
+/// 2. Canonical `<runtime_dir>/mux/control.sock` (`~/Library/Application Support/owo/mux/control.sock`).
+/// 3. 1-release compat `<runtime_dir>/../owo-mux/control.sock` (only if canonical is absent and compat exists).
+fn mux_control_socket(config_dir: &Path, runtime_dir: &Path) -> Result<PathBuf, String> {
     let mux_toml = ConfigFile::Mux.path_in(config_dir);
     let configured = match read_secure_string(&mux_toml) {
         Ok((text, _)) => text
@@ -1092,8 +1455,161 @@ fn mux_control_socket(config_dir: &Path) -> Result<PathBuf, String> {
         Err(ConfigError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => None,
         Err(err) => return Err(format!("cannot read {}: {err}", mux_toml.display())),
     };
-    expand_config_path(configured.as_deref().unwrap_or(DEFAULT_MUX_CONTROL_SOCKET))
-        .map_err(|err| format!("invalid OwO Mux control socket path: {err}"))
+    if let Some(explicit) = configured {
+        return expand_config_path(&explicit)
+            .map_err(|err| format!("invalid OwO Mux control socket path: {err}"));
+    }
+
+    let canonical = runtime_dir.join("mux").join("control.sock");
+    if fs::symlink_metadata(&canonical).is_ok() {
+        return Ok(canonical);
+    }
+    if let Some(compat) = runtime_dir
+        .parent()
+        .map(|p| p.join("owo-mux").join("control.sock"))
+        && fs::symlink_metadata(&compat).is_ok()
+    {
+        return Ok(compat);
+    }
+    Ok(canonical)
+}
+
+/// Recursively redacts sensitive keys and secret-matching strings to `"[REDACTED]"` (`RULE-036`).
+#[must_use]
+fn redact_console_value(value: &Value) -> Value {
+    match value {
+        Value::String(s) => {
+            if detect_secret_in_str(s).is_some() {
+                Value::String("[REDACTED]".to_owned())
+            } else {
+                Value::String(s.clone())
+            }
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_console_value).collect()),
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                let lower = k.to_ascii_lowercase();
+                if CONSOLE_SENSITIVE_KEY_FRAGMENTS
+                    .iter()
+                    .any(|frag| lower.contains(frag))
+                    || detect_secret_in_str(k).is_some()
+                {
+                    out.insert(k.clone(), Value::String("[REDACTED]".to_owned()));
+                } else {
+                    out.insert(k.clone(), redact_console_value(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+    }
+}
+
+fn truncate_console_preview(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_owned();
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &raw[..end])
+}
+
+/// Streams the last `CONSOLE_STREAM_LIMIT` (`256`) redacted entries from
+/// `<runtime_dir>/mcp/audit.jsonl` (constant memory, handles files > 1 MiB, enforces
+/// `O_NOFOLLOW`, `0600`, and same-UID via `open_secure_read`).
+fn read_redacted_console_entries(runtime_dir: &Path) -> Vec<Value> {
+    let audit_path = runtime_dir.join("mcp").join("audit.jsonl");
+    let Ok((file, _)) = open_secure_read(&audit_path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut ring: VecDeque<Value> = VecDeque::with_capacity(CONSOLE_STREAM_LIMIT);
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let mut redacted = redact_console_value(&parsed);
+        if let Value::Object(ref mut obj) = redacted
+            && let Some(Value::String(prev)) = obj.get("preview")
+        {
+            let bounded = truncate_console_preview(prev, CONSOLE_PREVIEW_MAX_BYTES);
+            obj.insert("preview".to_owned(), Value::String(bounded));
+        }
+        if ring.len() >= CONSOLE_STREAM_LIMIT {
+            let _ = ring.pop_front();
+        }
+        ring.push_back(redacted);
+    }
+    ring.into_iter().collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_redacted_console_entry(
+    runtime_dir: &Path,
+    service_id: &str,
+    command: &str,
+    decision: &str,
+    approval_state: &str,
+    ok: bool,
+    error_code: Option<&str>,
+    args_val: &Value,
+) {
+    let path = runtime_dir.join("mcp").join("audit.jsonl");
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if ensure_secure_dir(parent).is_err() {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        return;
+    }
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let preview_str =
+        serde_json::to_string(&redact_console_value(args_val)).unwrap_or_else(|_| "{}".to_owned());
+    let entry = json!({
+        "ts_ms": ts_ms,
+        "method": "command.invoke",
+        "service_id": service_id,
+        "command": command,
+        "pid": std::process::id(),
+        "caller_origin": "HumanUi",
+        "decision": decision,
+        "approval_state": approval_state,
+        "duration_ms": 0,
+        "ok": ok,
+        "error_code": error_code,
+        "preview": truncate_console_preview(&preview_str, CONSOLE_PREVIEW_MAX_BYTES),
+    });
+    let Ok(mut line) = serde_json::to_vec(&entry) else {
+        return;
+    };
+    line.push(b'\n');
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+    {
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        let _ = f.write_all(&line);
+    }
 }
 
 fn parse_json_object_body(context: &str, body_bytes: &[u8]) -> Result<Value, ApiReply> {

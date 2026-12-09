@@ -499,6 +499,16 @@ const APP_JS: &str = r#"
     approvals: [],
     setupStatus: null,
     selectedSuite: 'dev',
+    consoleMode: 'stream',
+    consoleOwodConnected: false,
+    consoleEntries: [],
+    consoleAbilities: [],
+    consoleCommand: '',
+    consoleArgsText: '{}',
+    consoleApprovalToken: '',
+    consoleResult: null,
+    consoleError: null,
+    consoleLoaded: false,
   };
 
   const THEME_CHANNEL_NAME = 'owo-theme';
@@ -895,6 +905,260 @@ const APP_JS: &str = r#"
     }
     container.appendChild(renderAutoUpdatesCard());
     container.appendChild(renderPolicyCard());
+    container.appendChild(renderControlConsoleCard());
+  }
+
+  async function refreshConsoleStream() {
+    try {
+      const res = await window.OwOUI.call('/api/console/stream');
+      state.consoleOwodConnected = Boolean(res && res.owod_connected);
+      state.consoleEntries = Array.isArray(res && res.entries) ? res.entries : [];
+      state.consoleAbilities = Array.isArray(res && res.abilities) ? res.abilities : [];
+      state.consoleLoaded = true;
+      if (state.surface === 'config') {
+        renderMain();
+      }
+    } catch (err) {
+      state.consoleError = err && err.message ? err.message : 'Failed to load console stream';
+      state.consoleLoaded = true;
+      if (state.surface === 'config') {
+        renderMain();
+      }
+    }
+  }
+
+  function validateConsoleArgsAgainstSchema(argsObj, spec) {
+    if (!spec || !spec.input_schema || typeof spec.input_schema !== 'object') {
+      return null;
+    }
+    const required = Array.isArray(spec.input_schema.required) ? spec.input_schema.required : [];
+    for (const key of required) {
+      if (!Object.prototype.hasOwnProperty.call(argsObj, key)) {
+        return `Missing required argument '${key}' for ${spec.command}`;
+      }
+    }
+    return null;
+  }
+
+  function renderControlConsoleCard() {
+    if (!state.consoleLoaded) {
+      state.consoleLoaded = true;
+      refreshConsoleStream();
+    }
+    const badgeText = state.consoleOwodConnected ? 'owod live' : 'standalone';
+    const badgeVariant = state.consoleOwodConnected ? 'live' : 'read-only';
+    const { card, body } = makeCard('Control Console / Mini-Terminal', badgeText, badgeVariant);
+    card.dataset.owoPanel = 'control-console';
+
+    const toolbar = el('div', 'owo-row');
+    const streamBtn = el(
+      'button',
+      state.consoleMode === 'stream' ? 'owo-btn owo-btn-primary' : 'owo-btn',
+      'Live Stream'
+    );
+    streamBtn.type = 'button';
+    streamBtn.addEventListener('click', () => {
+      state.consoleMode = 'stream';
+      renderMain();
+    });
+
+    const sendBtn = el(
+      'button',
+      state.consoleMode === 'send' ? 'owo-btn owo-btn-primary' : 'owo-btn',
+      'Interactive Send'
+    );
+    sendBtn.type = 'button';
+    sendBtn.addEventListener('click', () => {
+      state.consoleMode = 'send';
+      renderMain();
+    });
+
+    const refreshBtn = el('button', 'owo-btn', 'Refresh');
+    refreshBtn.type = 'button';
+    refreshBtn.addEventListener('click', () => {
+      refreshConsoleStream();
+    });
+
+    toolbar.appendChild(streamBtn);
+    toolbar.appendChild(sendBtn);
+    toolbar.appendChild(refreshBtn);
+    body.appendChild(toolbar);
+
+    if (state.consoleMode === 'stream') {
+      body.appendChild(
+        el(
+          'p',
+          'owo-muted',
+          'Redacted 256-entry control-plane stream (RULE-036 scrubbed, <= 512 B preview, zero shell execution).'
+        )
+      );
+      const list = el('div', 'owo-status-list');
+      if (state.consoleEntries.length === 0) {
+        list.appendChild(el('p', 'owo-muted', 'No control-plane events recorded yet.'));
+      } else {
+        const recent = state.consoleEntries.slice(-50).reverse();
+        for (const entry of recent) {
+          const row = el('div', 'owo-status-row');
+          const label = [
+            entry.ts_ms ? `${entry.ts_ms}ms` : '',
+            entry.req_id != null ? `#${entry.req_id}` : '',
+            entry.method || 'command.invoke',
+            entry.command || entry.service_id || '',
+          ]
+            .filter(Boolean)
+            .join(' ');
+          row.appendChild(el('span', 'owo-mono', label));
+          const meta = [
+            entry.caller_origin || 'unknown',
+            entry.duration_ms != null ? `${entry.duration_ms}ms` : '',
+            entry.ok ? 'ok' : (entry.error_code || 'err'),
+            entry.approval_state || '',
+          ]
+            .filter(Boolean)
+            .join(' | ');
+          row.appendChild(el('span', 'owo-muted', meta));
+          list.appendChild(row);
+          if (entry.preview) {
+            list.appendChild(el('pre', 'owo-mono', String(entry.preview)));
+          }
+        }
+      }
+      body.appendChild(list);
+      return card;
+    }
+
+    const form = el('form', 'owo-stack');
+    const datalist = el('datalist', '');
+    datalist.id = 'owo-console-abilities';
+    for (const ab of state.consoleAbilities) {
+      const opt = el('option', '');
+      opt.value = ab.command;
+      datalist.appendChild(opt);
+    }
+    form.appendChild(datalist);
+
+    const cmdWrap = el('label', 'owo-field');
+    cmdWrap.appendChild(el('span', 'owo-label', 'Command (<service_id>.<action>)'));
+    const cmdInput = el('input', 'owo-input owo-mono');
+    cmdInput.type = 'text';
+    cmdInput.setAttribute('list', 'owo-console-abilities');
+    cmdInput.placeholder = 'e.g. speak.health, mux.open_session, print.status';
+    cmdInput.value = state.consoleCommand;
+    cmdInput.addEventListener('input', () => {
+      state.consoleCommand = cmdInput.value;
+    });
+    cmdWrap.appendChild(cmdInput);
+    form.appendChild(cmdWrap);
+
+    const matchedSpec = state.consoleAbilities.find((a) => a.command === state.consoleCommand.trim());
+    if (matchedSpec) {
+      form.appendChild(
+        el(
+          'p',
+          'owo-muted',
+          `${matchedSpec.description || matchedSpec.command} (risk: ${matchedSpec.risk_tier || 'read_only'})`
+        )
+      );
+    }
+
+    const argsWrap = el('label', 'owo-field');
+    argsWrap.appendChild(el('span', 'owo-label', 'Arguments (JSON object)'));
+    const argsInput = el('textarea', 'owo-input owo-mono');
+    argsInput.rows = 4;
+    argsInput.value = state.consoleArgsText;
+    argsInput.addEventListener('input', () => {
+      state.consoleArgsText = argsInput.value;
+    });
+    argsWrap.appendChild(argsInput);
+    form.appendChild(argsWrap);
+
+    const tokWrap = el('label', 'owo-field');
+    tokWrap.appendChild(el('span', 'owo-label', 'Approval Token (optional, apr_...)'));
+    const tokInput = el('input', 'owo-input owo-mono');
+    tokInput.type = 'text';
+    tokInput.placeholder = 'Leave blank unless re-submitting an approved card';
+    tokInput.value = state.consoleApprovalToken;
+    tokInput.addEventListener('input', () => {
+      state.consoleApprovalToken = tokInput.value;
+    });
+    tokWrap.appendChild(tokInput);
+    form.appendChild(tokWrap);
+
+    const actions = el('div', 'owo-row');
+    const runBtn = el('button', 'owo-btn owo-btn-primary', 'Invoke Command');
+    runBtn.type = 'submit';
+    actions.appendChild(runBtn);
+    form.appendChild(actions);
+
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      state.consoleError = null;
+      state.consoleResult = null;
+      const command = state.consoleCommand.trim();
+      let parsedArgs;
+      try {
+        parsedArgs = JSON.parse(state.consoleArgsText.trim() || '{}');
+      } catch (err) {
+        state.consoleError = `Invalid JSON arguments: ${err.message}`;
+        renderMain();
+        return;
+      }
+      if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) {
+        state.consoleError = 'Arguments must be a JSON object.';
+        renderMain();
+        return;
+      }
+      const spec = state.consoleAbilities.find((a) => a.command === command);
+      const schemaErr = validateConsoleArgsAgainstSchema(parsedArgs, spec);
+      if (schemaErr) {
+        state.consoleError = schemaErr;
+        renderMain();
+        return;
+      }
+      const payload = { command, arguments: parsedArgs };
+      if (state.consoleApprovalToken.trim()) {
+        payload.approval_token = state.consoleApprovalToken.trim();
+      }
+      try {
+        const res = await window.OwOUI.call('/api/console/invoke', payload);
+        state.consoleResult = res;
+        refreshConsoleStream();
+      } catch (err) {
+        state.consoleError = err && err.message ? err.message : 'Console invoke failed';
+        renderMain();
+      }
+    });
+
+    body.appendChild(form);
+
+    if (state.consoleError) {
+      body.appendChild(el('p', 'owo-muted', `Error: ${state.consoleError}`));
+    }
+    if (state.consoleResult) {
+      if (state.consoleResult.code === 'APPROVAL_REQUIRED') {
+        const box = el('div', 'owo-stack');
+        box.appendChild(
+          el(
+            'p',
+            'owo-muted',
+            `Approval required (${state.consoleResult.approval_id || 'staged'}): review and confirm in Approvals.`
+          )
+        );
+        const openApprove = el('button', 'owo-btn owo-btn-primary', 'Open Approval Card (owo ui approve)');
+        openApprove.type = 'button';
+        openApprove.addEventListener('click', () => {
+          state.surface = 'approve';
+          document.documentElement.dataset.owoSurface = 'approve';
+          refreshAll();
+        });
+        box.appendChild(openApprove);
+        body.appendChild(box);
+      } else {
+        body.appendChild(el('pre', 'owo-mono', JSON.stringify(state.consoleResult, null, 2)));
+      }
+    }
+
+    return card;
   }
 
   async function stagePolicyEnable(service, mode) {
