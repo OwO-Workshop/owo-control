@@ -29,12 +29,12 @@ impl OwodUiContext {
     /// Initializes `UiAppState` and resolves the verified Hardware Studio bundle.
     #[must_use]
     pub fn new(config_dir: PathBuf, runtime_dir: PathBuf, app_search_dirs: Vec<PathBuf>) -> Self {
-        let hardware_bundle = resolve_hardware_bundle(&config_dir, &runtime_dir);
-        let state = UiAppState::new(config_dir, runtime_dir, app_search_dirs);
-        Self {
-            state: Arc::new(state),
-            hardware_bundle: Arc::new(hardware_bundle),
-        }
+        Self::with_manifest_share_dirs(
+            config_dir,
+            runtime_dir,
+            app_search_dirs,
+            owo_config::default_component_share_dirs(),
+        )
     }
 
     /// Initializes `UiAppState` with explicit drop-in manifest share directories matching `owod`.

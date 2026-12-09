@@ -51,6 +51,7 @@ fn build() -> Result<(), String> {
     let spec_root = manifest_dir.join("../../.owo-spec");
     build_compressed_spec_docs(&spec_root, &out_dir)?;
     build_compressed_ui_assets(&manifest_dir, &spec_root, &out_dir)?;
+    println!("cargo:rustc-link-lib=z");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return Ok(());
@@ -105,7 +106,6 @@ fn build() -> Result<(), String> {
     println!("cargo:rustc-link-lib=static=owo_touch_id");
     println!("cargo:rustc-link-lib=framework=LocalAuthentication");
     println!("cargo:rustc-link-lib=framework=Foundation");
-    println!("cargo:rustc-link-lib=z");
     Ok(())
 }
 

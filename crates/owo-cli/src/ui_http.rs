@@ -24,15 +24,18 @@ use serde_json::{Map, Value, json};
 
 use crate::discovery::discover_validated_manifests;
 use crate::mcp::{connect_owod_client, is_clean_owod_fallback, owod_call_typed};
-use crate::ui_api::{ApiReply, UiAppState, mux_call_is_orchestrate, require_signed_components_in};
+use crate::ui_api::{
+    ApiReply, UiAppState, dynamic_surfaces_from_manifests, mux_call_is_orchestrate,
+    require_signed_components_in, surface_title_from_manifests,
+};
 use crate::ui_approvals::generate_csprng_hex;
 use crate::ui_assets::{
     embedded_asset, render_hardware_fallback_html, render_index_html_with_title,
 };
 use crate::ui_guard::{
     ApiEndpoint, Denial, MAX_HEADER_BYTES, Method, Request, Route, STRICT_CSP, TransportMode,
-    UiTarget, is_valid_header_name, is_valid_surface_name, route_with_surfaces,
-    validate_loopback_addr, validate_subpath,
+    UiTarget, is_valid_header_name, is_valid_surface_name, route, route_with_surfaces,
+    surface_label, validate_loopback_addr, validate_subpath,
 };
 use crate::ui_hardware_bundle::{
     HardwareBundleLoad, load_hardware_bundle_from_dir, resolve_hardware_bundle,
@@ -471,19 +474,9 @@ pub fn run_ui_command(
         }
     }
 
-    let dynamic_surfaces: Vec<String> =
-        discover_validated_manifests(app_search_dirs, require_signed_components_in(config_dir))
-            .into_iter()
-            .filter_map(|d| {
-                let s = d
-                    .manifest
-                    .ui_surface
-                    .as_ref()
-                    .map(|u| u.surface.clone())
-                    .unwrap_or(d.manifest.service_id);
-                is_valid_surface_name(&s).then_some(s)
-            })
-            .collect();
+    let manifests =
+        discover_validated_manifests(app_search_dirs, require_signed_components_in(config_dir));
+    let dynamic_surfaces = dynamic_surfaces_from_manifests(&manifests);
 
     let mut target = UiTarget::default_overview();
     let mut target_set = false;
@@ -827,13 +820,23 @@ fn handle_http_stream<S: Read + Write>(
         has_transfer_encoding,
     };
 
-    let dynamic_surfaces = if method == Method::Get && !target.starts_with("/api/") {
-        state.discover_dynamic_surfaces()
-    } else {
-        Vec::new()
-    };
-
-    let routed = match route_with_surfaces(&req, mode, &dynamic_surfaces) {
+    // First validate Host/Origin/Token and built-in routes with zero filesystem I/O.
+    // Only scan drop-in component manifests when a non-embedded GET path needs dynamic surface lookup.
+    let mut discovered_manifests = None;
+    let routed = match route(&req, mode) {
+        Ok(Route::Static(rel)) if embedded_asset(&rel).is_some() => Route::Static(rel),
+        Ok(Route::Static(_)) if method == Method::Get => {
+            let manifests = state.discover_manifests();
+            let dyn_surfaces = dynamic_surfaces_from_manifests(&manifests);
+            discovered_manifests = Some(manifests);
+            match route_with_surfaces(&req, mode, &dyn_surfaces) {
+                Ok(r) => r,
+                Err(denial) => {
+                    let _ = write_denial(stream, denial);
+                    return Ok(false);
+                }
+            }
+        }
         Ok(r) => r,
         Err(denial) => {
             let _ = write_denial(stream, denial);
@@ -856,7 +859,15 @@ fn handle_http_stream<S: Read + Write>(
                     }
                 },
                 other => {
-                    let title = state.surface_title(other);
+                    let title = match mode {
+                        TransportMode::UnixSocket => {
+                            let manifests =
+                                discovered_manifests.unwrap_or_else(|| state.discover_manifests());
+                            surface_title_from_manifests(other, &manifests)
+                        }
+                        // Pre-auth loopback HTML never leaks local manifest metadata; client updates title after auth.
+                        TransportMode::Loopback { .. } => surface_label(other).to_string(),
+                    };
                     render_index_html_with_title(other, &title, theme)
                 }
             };

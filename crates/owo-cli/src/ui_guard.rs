@@ -72,26 +72,33 @@ pub fn is_valid_surface_name(raw: &str) -> bool {
     first_ok && rest_ok
 }
 
-/// Returns `true` if `name` is one of the built-in core Master UI Shell views.
-#[must_use]
-pub fn is_core_surface(name: &str) -> bool {
-    CORE_SURFACES.contains(&name)
-}
-
-/// Returns `true` if `name` is one of the bundled product surfaces.
-#[must_use]
-pub fn is_bundled_product_surface(name: &str) -> bool {
-    BUNDLED_PRODUCT_SURFACES.contains(&name)
-}
-
 /// Returns `true` if `name` is a valid, registered surface (core view, bundled product, or
 /// manifest-registered dynamic surface). Rejects unregistered and traversal names fail-closed.
 #[must_use]
 pub fn is_allowed_surface(name: &str, dynamic_surfaces: &[String]) -> bool {
     is_valid_surface_name(name)
-        && (is_core_surface(name)
-            || is_bundled_product_surface(name)
+        && (CORE_SURFACES.contains(&name)
+            || BUNDLED_PRODUCT_SURFACES.contains(&name)
             || dynamic_surfaces.iter().any(|s| s == name))
+}
+
+/// Formats a consistent fail-closed error message for an unknown UI surface.
+#[must_use]
+pub fn unknown_surface_error(raw: &str, dynamic_surfaces: &[String]) -> String {
+    let mut expected: Vec<&str> = CORE_SURFACES
+        .iter()
+        .chain(BUNDLED_PRODUCT_SURFACES.iter())
+        .copied()
+        .collect();
+    for dyn_s in dynamic_surfaces {
+        if !expected.contains(&dyn_s.as_str()) {
+            expected.push(dyn_s.as_str());
+        }
+    }
+    format!(
+        "unknown ui surface '{raw}' (expected one of: {})",
+        expected.join(", ")
+    )
 }
 
 /// Returns a human-readable default title for a core or bundled surface, falling back to `surface`.
@@ -172,20 +179,7 @@ impl UiTarget {
             None => (raw, None),
         };
         if !is_allowed_surface(surface_raw, dynamic_surfaces) {
-            let mut expected: Vec<&str> = CORE_SURFACES
-                .iter()
-                .chain(BUNDLED_PRODUCT_SURFACES.iter())
-                .copied()
-                .collect();
-            for dyn_s in dynamic_surfaces {
-                if !expected.contains(&dyn_s.as_str()) {
-                    expected.push(dyn_s.as_str());
-                }
-            }
-            return Err(format!(
-                "unknown ui surface '{surface_raw}' (expected one of: {})",
-                expected.join(", ")
-            ));
+            return Err(unknown_surface_error(surface_raw, dynamic_surfaces));
         }
         let path = match subpath_raw {
             Some(p) => Some(validate_subpath(p)?.to_string()),

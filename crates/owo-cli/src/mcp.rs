@@ -42,7 +42,7 @@ use crate::ui_approvals::{
 use crate::ui_assets::{CANONICAL_THEME_PRESETS, normalize_theme_preset};
 use crate::ui_guard::{
     BUNDLED_PRODUCT_SURFACES, CORE_SURFACES, DEFAULT_SURFACE, is_allowed_surface,
-    is_valid_surface_name,
+    is_valid_surface_name, unknown_surface_error,
 };
 use crate::ui_http::try_open_in_mux;
 
@@ -53,34 +53,8 @@ const EMBEDDED_SPEC_VERSION: &str = include_str!("../../../.owo-spec/SPEC_VERSIO
 
 include!(concat!(env!("OUT_DIR"), "/embedded_spec_docs.rs"));
 
-unsafe extern "C" {
-    fn uncompress(
-        dest: *mut u8,
-        dest_len: *mut libc::c_ulong,
-        source: *const u8,
-        source_len: libc::c_ulong,
-    ) -> libc::c_int;
-}
-
 fn decompress_spec_doc(compressed: &[u8], expected_len: usize) -> Result<String, String> {
-    let mut out = vec![0u8; expected_len];
-    let mut dest_len = expected_len as libc::c_ulong;
-    // SAFETY: `out` has `expected_len` writable bytes matching `dest_len`, and `compressed` is a
-    // valid slice of length `compressed.len()`. System `libz::uncompress` writes at most
-    // `dest_len` bytes and returns `0` (`Z_OK`) on success.
-    let rc = unsafe {
-        uncompress(
-            out.as_mut_ptr(),
-            &mut dest_len,
-            compressed.as_ptr(),
-            compressed.len() as libc::c_ulong,
-        )
-    };
-    if rc != 0 || dest_len as usize != expected_len {
-        return Err(format!(
-            "failed to decompress embedded spec doc (zlib rc={rc}, len={dest_len}/{expected_len})"
-        ));
-    }
+    let out = crate::ui_assets::decompress_zlib(compressed, expected_len)?;
     String::from_utf8(out).map_err(|e| format!("embedded spec doc utf-8 error: {e}"))
 }
 
@@ -939,36 +913,13 @@ impl McpGateway {
                     .get("surface")
                     .and_then(Value::as_str)
                     .unwrap_or(DEFAULT_SURFACE);
-                let dynamic_surfaces: Vec<String> = crate::discovery::discover_validated_manifests(
+                let manifests = crate::discovery::discover_validated_manifests(
                     &crate::discovery::default_app_search_dirs(),
                     crate::ui_api::require_signed_components_in(&self.opts.config_dir),
-                )
-                .into_iter()
-                .filter_map(|d| {
-                    let s = d
-                        .manifest
-                        .ui_surface
-                        .as_ref()
-                        .map(|u| u.surface.clone())
-                        .unwrap_or(d.manifest.service_id);
-                    is_valid_surface_name(&s).then_some(s)
-                })
-                .collect();
+                );
+                let dynamic_surfaces = crate::ui_api::dynamic_surfaces_from_manifests(&manifests);
                 if !is_allowed_surface(raw_surface, &dynamic_surfaces) {
-                    let mut expected: Vec<&str> = CORE_SURFACES
-                        .iter()
-                        .chain(BUNDLED_PRODUCT_SURFACES.iter())
-                        .copied()
-                        .collect();
-                    for dyn_s in &dynamic_surfaces {
-                        if !expected.contains(&dyn_s.as_str()) {
-                            expected.push(dyn_s.as_str());
-                        }
-                    }
-                    return Err(format!(
-                        "unknown ui surface '{raw_surface}' (expected one of: {})",
-                        expected.join(", ")
-                    ));
+                    return Err(unknown_surface_error(raw_surface, &dynamic_surfaces));
                 }
                 let dry_run = args
                     .get("dry_run")

@@ -19,37 +19,49 @@ unsafe extern "C" {
     ) -> libc::c_int;
 }
 
-fn inflate_once(slot: &'static OnceLock<Vec<u8>>, spec: (usize, &'static [u8])) -> &'static [u8] {
-    slot.get_or_init(|| {
-        let (expected_len, compressed) = spec;
-        let mut out = vec![0u8; expected_len];
-        let mut dest_len = expected_len as libc::c_ulong;
-        // SAFETY: `out` has `expected_len` writable bytes matching `dest_len`, and `compressed` is
-        // a valid `'static` slice of length `compressed.len()`. System `libz::uncompress` writes
-        // at most `dest_len` bytes and returns `0` (`Z_OK`) on success.
-        let rc = unsafe {
-            uncompress(
-                out.as_mut_ptr(),
-                &mut dest_len,
-                compressed.as_ptr(),
-                compressed.len() as libc::c_ulong,
-            )
-        };
-        if rc == 0 && dest_len as usize == expected_len {
-            out
-        } else {
-            Vec::new()
-        }
-    })
-    .as_slice()
+/// Shared zlib decompression helper backed by system `libz` (`build.rs`).
+pub(crate) fn decompress_zlib(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; expected_len];
+    let mut dest_len = expected_len as libc::c_ulong;
+    // SAFETY: `out` has `expected_len` writable bytes matching `dest_len`, and `compressed` is a
+    // valid slice of length `compressed.len()`. System `libz::uncompress` writes at most
+    // `dest_len` bytes and returns `0` (`Z_OK`) on success.
+    let rc = unsafe {
+        uncompress(
+            out.as_mut_ptr(),
+            &mut dest_len,
+            compressed.as_ptr(),
+            compressed.len() as libc::c_ulong,
+        )
+    };
+    if rc != 0 || dest_len as usize != expected_len {
+        return Err(format!(
+            "failed to decompress embedded asset (zlib rc={rc}, len={dest_len}/{expected_len})"
+        ));
+    }
+    Ok(out)
 }
 
-static TOKENS_CSS_CACHE: OnceLock<Vec<u8>> = OnceLock::new();
-static THEMES_CSS_CACHE: OnceLock<Vec<u8>> = OnceLock::new();
-static OWO_UI_CSS_CACHE: OnceLock<Vec<u8>> = OnceLock::new();
-static OWO_UI_JS_CACHE: OnceLock<Vec<u8>> = OnceLock::new();
-static APP_CSS_CACHE: OnceLock<Vec<u8>> = OnceLock::new();
-static APP_JS_CACHE: OnceLock<Vec<u8>> = OnceLock::new();
+fn inflate_once(
+    slot: &'static OnceLock<Option<Vec<u8>>>,
+    spec: (usize, &'static [u8]),
+) -> Option<&'static [u8]> {
+    slot.get_or_init(|| match decompress_zlib(spec.1, spec.0) {
+        Ok(bytes) => Some(bytes),
+        Err(err) => {
+            eprintln!("owo ui: {err}");
+            None
+        }
+    })
+    .as_deref()
+}
+
+static TOKENS_CSS_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static THEMES_CSS_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static OWO_UI_CSS_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static OWO_UI_JS_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static APP_CSS_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static APP_JS_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
 
 /// Embedded static asset with MIME content type.
 #[derive(Debug, Clone, Copy)]
@@ -191,26 +203,34 @@ const HARDWARE_BOOTSTRAP_JS: &str = r#"(function () {
 #[must_use]
 pub fn embedded_asset(relative_path: &str) -> Option<EmbeddedAsset> {
     match relative_path {
-        "tokens/tokens.css" => Some(EmbeddedAsset {
-            content_type: "text/css; charset=utf-8",
-            bytes: inflate_once(&TOKENS_CSS_CACHE, TOKENS_CSS_Z),
-        }),
-        "themes/themes.css" => Some(EmbeddedAsset {
-            content_type: "text/css; charset=utf-8",
-            bytes: inflate_once(&THEMES_CSS_CACHE, THEMES_CSS_Z),
-        }),
+        "tokens/tokens.css" => {
+            inflate_once(&TOKENS_CSS_CACHE, TOKENS_CSS_Z).map(|bytes| EmbeddedAsset {
+                content_type: "text/css; charset=utf-8",
+                bytes,
+            })
+        }
+        "themes/themes.css" => {
+            inflate_once(&THEMES_CSS_CACHE, THEMES_CSS_Z).map(|bytes| EmbeddedAsset {
+                content_type: "text/css; charset=utf-8",
+                bytes,
+            })
+        }
         "themes/themes.json" => Some(EmbeddedAsset {
             content_type: "application/json; charset=utf-8",
             bytes: THEMES_JSON.as_bytes(),
         }),
-        "ui-kit/owo-ui.css" => Some(EmbeddedAsset {
-            content_type: "text/css; charset=utf-8",
-            bytes: inflate_once(&OWO_UI_CSS_CACHE, OWO_UI_CSS_Z),
-        }),
-        "ui-kit/owo-ui.js" => Some(EmbeddedAsset {
-            content_type: "application/javascript; charset=utf-8",
-            bytes: inflate_once(&OWO_UI_JS_CACHE, OWO_UI_JS_Z),
-        }),
+        "ui-kit/owo-ui.css" => {
+            inflate_once(&OWO_UI_CSS_CACHE, OWO_UI_CSS_Z).map(|bytes| EmbeddedAsset {
+                content_type: "text/css; charset=utf-8",
+                bytes,
+            })
+        }
+        "ui-kit/owo-ui.js" => {
+            inflate_once(&OWO_UI_JS_CACHE, OWO_UI_JS_Z).map(|bytes| EmbeddedAsset {
+                content_type: "application/javascript; charset=utf-8",
+                bytes,
+            })
+        }
         "ui-kit/fonts/sub-SpaceGrotesk-700.woff2" => Some(EmbeddedAsset {
             content_type: "font/woff2",
             bytes: FONT_SPACE_GROTESK,
@@ -267,13 +287,13 @@ pub fn embedded_asset(relative_path: &str) -> Option<EmbeddedAsset> {
             content_type: "image/svg+xml; charset=utf-8",
             bytes: ICON_OWO_MONITOR,
         }),
-        "app.css" => Some(EmbeddedAsset {
+        "app.css" => inflate_once(&APP_CSS_CACHE, APP_CSS_Z).map(|bytes| EmbeddedAsset {
             content_type: "text/css; charset=utf-8",
-            bytes: inflate_once(&APP_CSS_CACHE, APP_CSS_Z),
+            bytes,
         }),
-        "app.js" => Some(EmbeddedAsset {
+        "app.js" => inflate_once(&APP_JS_CACHE, APP_JS_Z).map(|bytes| EmbeddedAsset {
             content_type: "application/javascript; charset=utf-8",
-            bytes: inflate_once(&APP_JS_CACHE, APP_JS_Z),
+            bytes,
         }),
         "hardware-bootstrap.js" => Some(EmbeddedAsset {
             content_type: "application/javascript; charset=utf-8",

@@ -296,43 +296,13 @@ impl UiAppState {
     /// Returns all valid dynamic surface names registered by discovered drop-in component manifests.
     #[must_use]
     pub fn discover_dynamic_surfaces(&self) -> Vec<String> {
-        let mut surfaces = Vec::new();
-        for discovered in self.discover_manifests() {
-            let candidate = discovered
-                .manifest
-                .ui_surface
-                .as_ref()
-                .map(|u| u.surface.as_str())
-                .unwrap_or(discovered.manifest.service_id.as_str());
-            if is_valid_surface_name(candidate) && !surfaces.iter().any(|s| s == candidate) {
-                surfaces.push(candidate.to_string());
-            }
-        }
-        surfaces
+        dynamic_surfaces_from_manifests(&self.discover_manifests())
     }
 
     /// Resolves a display title for `surface`, honoring manifest `ui_surface.title` or `display_name`.
     #[must_use]
     pub fn surface_title(&self, surface: &str) -> String {
-        for discovered in self.discover_manifests() {
-            let sid = discovered
-                .manifest
-                .ui_surface
-                .as_ref()
-                .map(|u| u.surface.as_str())
-                .unwrap_or(discovered.manifest.service_id.as_str());
-            if sid == surface {
-                if let Some(ref ui) = discovered.manifest.ui_surface
-                    && !ui.title.trim().is_empty()
-                {
-                    return ui.title.clone();
-                }
-                if !discovered.manifest.display_name.trim().is_empty() {
-                    return discovered.manifest.display_name.clone();
-                }
-            }
-        }
-        surface_label(surface).to_string()
+        surface_title_from_manifests(surface, &self.discover_manifests())
     }
 
     /// Returns the currently configured canonical theme preset ID from `owo.toml` (default `owo_brass`).
@@ -1525,7 +1495,6 @@ impl UiAppState {
     /// status badges (with Pillar 1 standalone fallback when `owod` is stopped).
     fn handle_shell_nav(&self) -> ApiReply {
         let manifests = self.discover_manifests();
-        let apps = discover_app_bundles(&self.app_search_dirs);
 
         let pending_approvals = self
             .approvals
@@ -1584,22 +1553,24 @@ impl UiAppState {
             }
         }
 
-        // Pillar 1 standalone fallback (and supplementary socket probe when owod has no live state).
-        let mut socket_map = collect_service_sockets(&self.config_dir, &self.runtime_dir, &apps);
-        for discovered in &manifests {
-            if let Some(ref raw_sock) = discovered.manifest.direct_socket
-                && let Ok(expanded) = expand_config_path(raw_sock)
-                && validate_no_traversal(&expanded).is_ok()
-            {
-                socket_map
-                    .entry(discovered.manifest.service_id.clone())
-                    .or_insert((
-                        expanded,
-                        format!("manifest:{}", discovered.manifest.service_id),
-                    ));
-            }
-        }
+        // Pillar 1 standalone fallback when `owod` is stopped/unavailable.
         let probes: BTreeMap<String, SocketProbe> = if !owod_connected {
+            let apps = discover_app_bundles(&self.app_search_dirs);
+            let mut socket_map =
+                collect_service_sockets(&self.config_dir, &self.runtime_dir, &apps);
+            for discovered in &manifests {
+                if let Some(ref raw_sock) = discovered.manifest.direct_socket
+                    && let Ok(expanded) = expand_config_path(raw_sock)
+                    && validate_no_traversal(&expanded).is_ok()
+                {
+                    socket_map
+                        .entry(discovered.manifest.service_id.clone())
+                        .or_insert((
+                            expanded,
+                            format!("manifest:{}", discovered.manifest.service_id),
+                        ));
+                }
+            }
             socket_map
                 .into_iter()
                 .map(|(svc, (path, source))| {
@@ -1689,37 +1660,7 @@ impl UiAppState {
                 abilities_by_svc.get(&m.service_id),
                 probes.get(&m.service_id),
             );
-            products_map.insert(m.service_id.clone(), entry);
-        }
-
-        // 3. Include any live services registered in owod abilities/StateTable not yet listed.
-        for svc_id in abilities_by_svc
-            .keys()
-            .chain(state_by_svc.keys())
-            .cloned()
-            .collect::<Vec<_>>()
-        {
-            if matches!(svc_id.as_str(), "control" | "config" | "owod")
-                || products_map.contains_key(&svc_id)
-                || !is_valid_surface_name(&svc_id)
-            {
-                continue;
-            }
-            let entry = build_shell_product_entry(
-                &svc_id,
-                &svc_id,
-                surface_label(&svc_id),
-                "Live service discovered via owod",
-                product_icon_for(&svc_id, None),
-                "owod",
-                "schema_rpc",
-                None,
-                None,
-                state_by_svc.get(&svc_id),
-                abilities_by_svc.get(&svc_id),
-                probes.get(&svc_id),
-            );
-            products_map.insert(svc_id, entry);
+            products_map.insert(surface_id.to_string(), entry);
         }
 
         let core_views = json!([
@@ -1767,6 +1708,58 @@ impl UiAppState {
             "core_views": core_views,
             "products": products,
         }))
+    }
+}
+
+/// Extracts deduplicated valid dynamic surface names from discovered drop-in component manifests.
+#[must_use]
+pub fn dynamic_surfaces_from_manifests(manifests: &[DiscoveredManifest]) -> Vec<String> {
+    let mut surfaces = Vec::new();
+    for discovered in manifests {
+        let candidate = discovered
+            .manifest
+            .ui_surface
+            .as_ref()
+            .map(|u| u.surface.as_str())
+            .unwrap_or(discovered.manifest.service_id.as_str());
+        if is_valid_surface_name(candidate) && !surfaces.iter().any(|s| s == candidate) {
+            surfaces.push(candidate.to_string());
+        }
+    }
+    surfaces
+}
+
+/// Resolves a display title for `surface` from an already-discovered manifest slice.
+#[must_use]
+pub fn surface_title_from_manifests(surface: &str, manifests: &[DiscoveredManifest]) -> String {
+    for discovered in manifests {
+        let sid = discovered
+            .manifest
+            .ui_surface
+            .as_ref()
+            .map(|u| u.surface.as_str())
+            .unwrap_or(discovered.manifest.service_id.as_str());
+        if sid == surface {
+            if let Some(ref ui) = discovered.manifest.ui_surface
+                && !ui.title.trim().is_empty()
+            {
+                return ui.title.clone();
+            }
+            if !discovered.manifest.display_name.trim().is_empty() {
+                return discovered.manifest.display_name.clone();
+            }
+        }
+    }
+    surface_label(surface).to_string()
+}
+
+/// Scrubs any secret-matching scalar string before exposing it in UI JSON (`RULE-036`).
+#[must_use]
+fn redact_scalar_str(raw: &str) -> String {
+    if detect_secret_in_str(raw).is_some() {
+        "[REDACTED]".to_string()
+    } else {
+        raw.to_string()
     }
 }
 
@@ -1870,14 +1863,17 @@ fn derive_status_badge(
                     _ => None,
                 };
                 if let Some(b) = badge {
-                    let summary = entry
+                    let raw_summary = entry
                         .payload
                         .get("summary")
                         .or_else(|| entry.payload.get("message"))
                         .and_then(Value::as_str)
-                        .unwrap_or(b)
-                        .to_string();
-                    return (b, top_summary.map(summary_state_name), summary);
+                        .unwrap_or(b);
+                    return (
+                        b,
+                        top_summary.map(summary_state_name),
+                        redact_scalar_str(raw_summary),
+                    );
                 }
             }
         }
@@ -1980,7 +1976,7 @@ fn build_shell_product_entry(
                     e.payload
                         .get("version")
                         .and_then(Value::as_str)
-                        .map(String::from)
+                        .map(redact_scalar_str)
                 })
             })
         })
