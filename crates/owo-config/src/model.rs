@@ -1264,7 +1264,11 @@ impl McpPolicyConfig {
                 .harness
                 .as_ref()
                 .map_or(self.default_action, |s| s.mode),
-            _ => self.default_action,
+            other => self
+                .services
+                .extra
+                .get(other)
+                .map_or(self.default_action, |s| s.mode),
         };
 
         let tier = if let Some(prof_name) = profile {
@@ -1290,7 +1294,12 @@ impl McpPolicyConfig {
                     "maker" => prof.services.maker.unwrap_or(profile_default),
                     "config" => prof.services.config.unwrap_or(profile_default),
                     "harness" => prof.services.harness.unwrap_or(profile_default),
-                    _ => profile_default,
+                    other => prof
+                        .services
+                        .extra
+                        .get(other)
+                        .copied()
+                        .unwrap_or(profile_default),
                 }
             } else {
                 profile_default
@@ -1313,7 +1322,6 @@ impl McpPolicyConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
 pub struct McpServicesPolicy {
     pub control: Option<McpControlServicePolicy>,
     pub mux: Option<McpMuxServicePolicy>,
@@ -1324,6 +1332,17 @@ pub struct McpServicesPolicy {
     pub maker: Option<McpMakerServicePolicy>,
     pub config: Option<McpReadOnlyServicePolicy>,
     pub harness: Option<McpHarnessServicePolicy>,
+    #[serde(flatten, default)]
+    pub extra: BTreeMap<String, McpGenericServicePolicy>,
+}
+
+/// Generic per-service MCP policy for open-world drop-in components (`genericServicePolicy`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpGenericServicePolicy {
+    pub mode: PolicyTier,
+    #[serde(default = "default_true")]
+    pub require_approval_for_writes: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1448,7 +1467,6 @@ pub struct McpProfilePolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
 pub struct McpProfileServices {
     pub control: Option<PolicyTier>,
     pub mux: Option<PolicyTier>,
@@ -1459,6 +1477,8 @@ pub struct McpProfileServices {
     pub maker: Option<PolicyTier>,
     pub config: Option<PolicyTier>,
     pub harness: Option<PolicyTier>,
+    #[serde(flatten, default)]
+    pub extra: BTreeMap<String, PolicyTier>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

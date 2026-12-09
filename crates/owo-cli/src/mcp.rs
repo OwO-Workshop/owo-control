@@ -12,9 +12,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use owo_config::{
     ConfigFile, ConfigStore, ConfigWatcher, EffectiveConfig, HELPER_ACTIONS_FILENAME,
     HELPER_HOTKEYS_FILENAME, HelperActionsWriteOutcome, LkgConfigStore, MuxAppPreset, PolicyTier,
-    ensure_secure_dir, expand_config_path, get_effective_key, parse_and_validate_helper_actions,
-    parse_and_validate_helper_hotkeys, read_helper_actions, read_helper_hotkeys,
-    resolve_owo_home_env, set_config_key, try_write_helper_actions_if_ungated,
+    discover_config_files_in_dir, ensure_secure_dir, expand_config_path, get_effective_key,
+    parse_and_validate_helper_actions, parse_and_validate_helper_hotkeys, read_helper_actions,
+    read_helper_hotkeys, resolve_owo_home_env, set_config_key, try_write_helper_actions_if_ungated,
     validate_no_traversal, write_helper_hotkeys,
 };
 use owo_ctl::{
@@ -33,8 +33,8 @@ use crate::install::{InstallPaths, RealSystemOps};
 use crate::setup::{UpdateOptions, build_setup_status, lookup_persona_suite, run_update};
 use crate::status::build_status_report;
 use crate::ui_approvals::{
-    ALLOWED_COMPONENTS, ALLOWED_POLICY_MODES, ALLOWED_POLICY_SERVICES, ApprovalCard, ApprovalKind,
-    ApprovalStore, summarize_service_args,
+    ALLOWED_POLICY_MODES, ApprovalCard, ApprovalKind, ApprovalStore, allowed_components,
+    allowed_policy_services, summarize_service_args,
 };
 use crate::ui_assets::{CANONICAL_THEME_PRESETS, normalize_theme_preset};
 use crate::ui_guard::UiSurface;
@@ -799,13 +799,13 @@ impl McpGateway {
             "list_services" => {
                 let sockets =
                     collect_service_sockets(&self.opts.config_dir, &self.opts.runtime_dir, &[]);
-                let services: Vec<Value> = ALLOWED_POLICY_SERVICES
-                    .iter()
+                let services: Vec<Value> = allowed_policy_services()
+                    .into_iter()
                     .map(|svc| {
                         let eff_tier = effective
                             .mcp_policy
-                            .effective_tier(svc, self.opts.profile.as_deref());
-                        let socket = sockets.get(*svc).map(|(p, src)| {
+                            .effective_tier(&svc, self.opts.profile.as_deref());
+                        let socket = sockets.get(&svc).map(|(p, src)| {
                             json!({
                                 "path": p,
                                 "source": src,
@@ -904,7 +904,7 @@ impl McpGateway {
                 if matches!(tier, PolicyTier::Allow) {
                     set_config_key(
                         &self.opts.config_dir,
-                        ConfigFile::Owo,
+                        &ConfigFile::owo(),
                         "theme.preset",
                         preset,
                     )
@@ -1171,8 +1171,7 @@ impl McpGateway {
             }
             "list_mux_apps" => {
                 let apps = effective
-                    .mux
-                    .as_ref()
+                    .mux()
                     .map(|m| m.apps().clone())
                     .unwrap_or_default();
                 let text = serde_json::to_string_pretty(&json!({ "apps": apps }))
@@ -1246,9 +1245,9 @@ impl McpGateway {
                 let store = ConfigStore::new(&self.opts.config_dir);
                 let mut valid_files = Vec::new();
                 let mut errors = Vec::new();
-                for f in ConfigFile::ALL {
-                    match store.load_file_json(f) {
-                        Ok(Some(_)) => valid_files.push(f.filename().to_string()),
+                for f in discover_config_files_in_dir(&self.opts.config_dir) {
+                    match store.load_file_json(&f) {
+                        Ok(Some(_)) => valid_files.push(f.filename()),
                         Ok(None) => {}
                         Err(e) => {
                             errors.push(json!({"file": f.filename(), "error": e.to_string()}))
@@ -1957,7 +1956,7 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
                     "properties": {
                         "component": {
                             "type": "string",
-                            "enum": ALLOWED_COMPONENTS
+                            "enum": allowed_components()
                         },
                         "online": {
                             "type": "boolean",
@@ -1998,6 +1997,10 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
                 tier,
             },
         });
+        let comp_enum = allowed_components();
+        let mut uninstall_enum = comp_enum.clone();
+        uninstall_enum.push("all".to_string());
+        let policy_svc_enum = allowed_policy_services();
         tools.push(ResolvedTool {
             wire_name: "owo_control_install_component".into(),
             service: "control".into(),
@@ -2009,7 +2012,7 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
                     "properties": {
                         "component": {
                             "type": "string",
-                            "enum": ALLOWED_COMPONENTS
+                            "enum": comp_enum
                         }
                     },
                     "required": ["component"],
@@ -2032,7 +2035,7 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
                     "properties": {
                         "component": {
                             "type": "string",
-                            "enum": ALLOWED_COMPONENTS
+                            "enum": comp_enum
                         },
                         "version": { "type": "string" },
                         "from_file": { "type": "string" },
@@ -2059,18 +2062,7 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
                     "properties": {
                         "component": {
                             "type": "string",
-                            "enum": [
-                                "owo-mux",
-                                "owo-speak",
-                                "owo-hardware",
-                                "owo-macros",
-                                "owo-print",
-                                "owo-maker",
-                                "owo-harness",
-                                "owo-control",
-                                "owo-mcp",
-                                "all"
-                            ]
+                            "enum": uninstall_enum
                         },
                         "purge_data": {
                             "type": "boolean",
@@ -2097,7 +2089,7 @@ fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
                     "properties": {
                         "service": {
                             "type": "string",
-                            "enum": ALLOWED_POLICY_SERVICES
+                            "enum": policy_svc_enum
                         },
                         "mode": {
                             "type": "string",

@@ -7,7 +7,7 @@ use owo_config::{
 use serde::Serialize;
 
 use crate::discovery::{SocketProbe, collect_service_sockets, probe_socket};
-use crate::ui_approvals::ALLOWED_POLICY_SERVICES;
+use crate::ui_approvals::allowed_policy_services;
 
 /// Read-only status of a single known third-party agent config file (ADR-0004: never modified).
 #[derive(Debug, Serialize)]
@@ -59,7 +59,7 @@ pub fn run_doctor(config_dir: &Path, runtime_dir: &Path) -> DoctorReport {
         false
     };
 
-    let policy_path = ConfigFile::McpPolicy.path_in(config_dir);
+    let policy_path = ConfigFile::mcp_policy().path_in(config_dir);
     let store = ConfigStore::new(config_dir);
     let (policy, policy_valid, diag) = store.load_mcp_policy_fail_closed();
     let policy_error = diag.map(|d| d.message);
@@ -70,15 +70,15 @@ pub fn run_doctor(config_dir: &Path, runtime_dir: &Path) -> DoctorReport {
         ));
     }
 
-    let service_tiers: Vec<(String, String)> = ALLOWED_POLICY_SERVICES
-        .iter()
+    let service_tiers: Vec<(String, String)> = allowed_policy_services()
+        .into_iter()
         .map(|s| {
             let tier = if policy_valid {
-                policy.effective_tier(s, None)
+                policy.effective_tier(&s, None)
             } else {
                 PolicyTier::Off
             };
-            ((*s).to_string(), tier.as_str().to_string())
+            (s, tier.as_str().to_string())
         })
         .collect();
 

@@ -66,7 +66,7 @@ mcp_profile = "coding"
 [profiles.focus.theme]
 preset = "midnight"
 "##;
-    write_atomic_secure(&ConfigFile::Owo.path_in(&tmp.path), owo_toml.as_bytes())?;
+    write_atomic_secure(&ConfigFile::owo().path_in(&tmp.path), owo_toml.as_bytes())?;
 
     let store = ConfigStore::new(&tmp.path);
     let (eff, _) = store.load_strict(None)?;
@@ -76,10 +76,10 @@ preset = "midnight"
     assert_eq!(eff.theme.font_size_pt, 14.0);
     assert_eq!(eff.resolved_mcp_profile.as_deref(), Some("coding"));
     // Single-product install: absent overlays stay None (zero dead sections).
-    assert!(eff.mux.is_none());
-    assert!(eff.speak.is_none());
-    assert!(eff.hardware.is_none());
-    assert!(eff.harness.is_none());
+    assert!(eff.mux().is_none());
+    assert!(eff.speak().is_none());
+    assert!(eff.hardware().is_none());
+    assert!(eff.harness().is_none());
     // Missing mcp-policy.toml fails closed to off.
     assert!(!eff.mcp_policy_valid);
     assert_eq!(eff.mcp_policy.effective_tier("mux", None), PolicyTier::Off);
@@ -98,43 +98,43 @@ preset = "midnight"
 fn validates_all_six_schemas_and_rejects_violations() -> Result<(), Box<dyn Error>> {
     // Valid overlays
     parse_and_validate_toml(
-        ConfigFile::Mux,
+        &ConfigFile::Component("mux".into()),
         "schema_version = 1\n[local]\nscrollback_lines = 5000\n",
     )?;
     parse_and_validate_toml(
-        ConfigFile::Speak,
+        &ConfigFile::Component("speak".into()),
         "schema_version = 1\n[cleanup]\nanti_chatbot_guard = true\n",
     )?;
     parse_and_validate_toml(
-        ConfigFile::Hardware,
+        &ConfigFile::Component("hardware".into()),
         "schema_version = 1\n[terminal]\nusb_vid = \"0x303A\"\n[pad]\nrgb_brightness_cap = 85\n",
     )?;
     parse_and_validate_toml(
-        ConfigFile::Harness,
+        &ConfigFile::Component("harness".into()),
         "schema_version = 1\n[workspace]\nbranch_handle = \"owo\"\nauto_execute_in_zone_b = false\n",
     )?;
     parse_and_validate_toml(
-        ConfigFile::McpPolicy,
+        &ConfigFile::mcp_policy(),
         "schema_version = 1\ndefault_action = \"off\"\n[services.config]\nmode = \"read-only\"\n",
     )?;
 
     // Reject /tmp in ssh_control_dir (not constraint)
     let bad_ssh = parse_and_validate_toml(
-        ConfigFile::Owo,
+        &ConfigFile::owo(),
         "schema_version = 1\n[security]\nssh_control_dir = \"/tmp/owo-ssh\"\n",
     );
     assert!(matches!(bad_ssh, Err(ConfigError::SchemaViolation { .. })));
 
     // Reject unknown property (additionalProperties: false)
     let bad_prop = parse_and_validate_toml(
-        ConfigFile::Owo,
+        &ConfigFile::owo(),
         "schema_version = 1\nunknown_field = true\n",
     );
     assert!(matches!(bad_prop, Err(ConfigError::SchemaViolation { .. })));
 
     // Reject hardware.toml pad brightness exceeding power budget cap (maximum: 85)
     let bad_pad_cap = parse_and_validate_toml(
-        ConfigFile::Hardware,
+        &ConfigFile::Component("hardware".into()),
         "schema_version = 1\n[pad]\nrgb_brightness_cap = 120\n",
     );
     assert!(matches!(
@@ -144,7 +144,7 @@ fn validates_all_six_schemas_and_rejects_violations() -> Result<(), Box<dyn Erro
 
     // Reject removed [helper] table in hardware.toml (moved to macros.schema.json)
     let bad_helper = parse_and_validate_toml(
-        ConfigFile::Hardware,
+        &ConfigFile::Component("hardware".into()),
         "schema_version = 1\n[helper.macros.f16]\nlabel = \"Ping\"\ntype = \"hello\"\n",
     );
     assert!(matches!(
@@ -154,14 +154,14 @@ fn validates_all_six_schemas_and_rejects_violations() -> Result<(), Box<dyn Erro
 
     // Reject mcp-policy config.allow_writes = true (strictly const: false)
     let bad_mcp = parse_and_validate_toml(
-        ConfigFile::McpPolicy,
+        &ConfigFile::mcp_policy(),
         "schema_version = 1\ndefault_action = \"off\"\n[services.config]\nmode = \"read-only\"\nallow_writes = true\n",
     );
     assert!(matches!(bad_mcp, Err(ConfigError::SchemaViolation { .. })));
 
     // Valid mcp-policy with services.control
     parse_and_validate_toml(
-        ConfigFile::McpPolicy,
+        &ConfigFile::mcp_policy(),
         "schema_version = 1\ndefault_action = \"off\"\n[services.control]\nmode = \"prompt-user\"\nrequire_approval_for_writes = true\n",
     )?;
 
@@ -177,7 +177,7 @@ fn rejects_secret_patterns_in_values_and_comments() -> Result<(), Box<dyn Error>
     let t1 = format!(
         "schema_version = 1\n[agents.claude]\nbinary = \"claude\"\nlabel = \"{ant_secret}\"\n"
     );
-    let err1 = parse_and_validate_toml(ConfigFile::Owo, &t1);
+    let err1 = parse_and_validate_toml(&ConfigFile::owo(), &t1);
     assert!(matches!(err1, Err(ConfigError::SecretDetected { .. })));
     // Error message must NOT leak the secret value itself.
     if let Err(e) = err1 {
@@ -186,13 +186,13 @@ fn rejects_secret_patterns_in_values_and_comments() -> Result<(), Box<dyn Error>
 
     let t2 = format!("schema_version = 1\n# accidental token: {gh_secret}\n");
     assert!(matches!(
-        parse_and_validate_toml(ConfigFile::Owo, &t2),
+        parse_and_validate_toml(&ConfigFile::owo(), &t2),
         Err(ConfigError::SecretDetected { .. })
     ));
 
     let t3 = format!("schema_version = 1\npublic_glossary = [\"{pem_secret}\"]\n");
     assert!(matches!(
-        parse_and_validate_toml(ConfigFile::Speak, &t3),
+        parse_and_validate_toml(&ConfigFile::Component("speak".into()), &t3),
         Err(ConfigError::SecretDetected { .. })
     ));
 
@@ -202,7 +202,7 @@ fn rejects_secret_patterns_in_values_and_comments() -> Result<(), Box<dyn Error>
 #[test]
 fn enforces_0700_0600_and_rejects_symlinks() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new("perm")?;
-    let owo_path = ConfigFile::Owo.path_in(&tmp.path);
+    let owo_path = ConfigFile::owo().path_in(&tmp.path);
     write_atomic_secure(&owo_path, b"schema_version = 1\n")?;
 
     // Group/world-readable file (0644) must be rejected.
@@ -224,7 +224,7 @@ fn enforces_0700_0600_and_rejects_symlinks() -> Result<(), Box<dyn Error>> {
     // Symlink config file must be refused via O_NOFOLLOW.
     let target_file = tmp.path.join("real.toml");
     write_atomic_secure(&target_file, b"schema_version = 1\n")?;
-    let mux_path = ConfigFile::Mux.path_in(&tmp.path);
+    let mux_path = ConfigFile::Component("mux".into()).path_in(&tmp.path);
     symlink(&target_file, &mux_path)?;
     let res_sym = store.load_strict(None);
     assert!(matches!(res_sym, Err(ConfigError::SymlinkRefused(_))));
@@ -236,11 +236,11 @@ fn enforces_0700_0600_and_rejects_symlinks() -> Result<(), Box<dyn Error>> {
 fn atomic_flock_write_preserves_comments_and_formatting() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new("edit")?;
     let initial = "# Top header comment\nschema_version = 1\n\n[theme]\n# Keep this comment!\npreset = \"owo_brass\"\nfont_size_pt = 13\n";
-    let owo_path = ConfigFile::Owo.path_in(&tmp.path);
+    let owo_path = ConfigFile::owo().path_in(&tmp.path);
     write_atomic_secure(&owo_path, initial.as_bytes())?;
 
-    set_config_key(&tmp.path, ConfigFile::Owo, "theme.preset", "midnight")?;
-    set_config_key(&tmp.path, ConfigFile::Owo, "theme.font_size_pt", "16")?;
+    set_config_key(&tmp.path, &ConfigFile::owo(), "theme.preset", "midnight")?;
+    set_config_key(&tmp.path, &ConfigFile::owo(), "theme.font_size_pt", "16")?;
 
     let updated = fs::read_to_string(&owo_path)?;
     assert!(updated.contains("# Top header comment"));
@@ -253,7 +253,12 @@ fn atomic_flock_write_preserves_comments_and_formatting() -> Result<(), Box<dyn 
     assert_eq!(mode, 0o600);
 
     // Invalid schema edit must fail BEFORE touching disk.
-    let bad = set_config_key(&tmp.path, ConfigFile::Owo, "theme.preset", "not-a-preset");
+    let bad = set_config_key(
+        &tmp.path,
+        &ConfigFile::owo(),
+        "theme.preset",
+        "not-a-preset",
+    );
     assert!(matches!(bad, Err(ConfigError::SchemaViolation { .. })));
     let after_bad = fs::read_to_string(&owo_path)?;
     assert_eq!(after_bad, updated);
@@ -265,8 +270,8 @@ fn atomic_flock_write_preserves_comments_and_formatting() -> Result<(), Box<dyn 
 fn lkg_retains_good_config_on_corrupt_toml_and_fails_closed_on_policy_tamper()
 -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new("lkg")?;
-    let owo_path = ConfigFile::Owo.path_in(&tmp.path);
-    let policy_path = ConfigFile::McpPolicy.path_in(&tmp.path);
+    let owo_path = ConfigFile::owo().path_in(&tmp.path);
+    let policy_path = ConfigFile::mcp_policy().path_in(&tmp.path);
 
     write_atomic_secure(
         &owo_path,
@@ -309,7 +314,7 @@ fn lkg_retains_good_config_on_corrupt_toml_and_fails_closed_on_policy_tamper()
 #[test]
 fn kqueue_watcher_reloads_live_on_atomic_update() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new("kq")?;
-    let owo_path = ConfigFile::Owo.path_in(&tmp.path);
+    let owo_path = ConfigFile::owo().path_in(&tmp.path);
     write_atomic_secure(
         &owo_path,
         b"schema_version = 1\n[theme]\npreset = \"owo_brass\"\n",
@@ -325,7 +330,7 @@ fn kqueue_watcher_reloads_live_on_atomic_update() -> Result<(), Box<dyn Error>> 
     })?;
 
     // Trigger an atomic config change.
-    set_config_key(&tmp.path, ConfigFile::Owo, "theme.preset", "tokyo_night")?;
+    set_config_key(&tmp.path, &ConfigFile::owo(), "theme.preset", "tokyo_night")?;
 
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
@@ -354,7 +359,7 @@ extends = "b"
 [profiles.b]
 extends = "a"
 "#;
-    write_atomic_secure(&ConfigFile::Owo.path_in(&tmp.path), cyclic.as_bytes())?;
+    write_atomic_secure(&ConfigFile::owo().path_in(&tmp.path), cyclic.as_bytes())?;
     let store = ConfigStore::new(&tmp.path);
     let err = store.load_strict(None);
     assert!(matches!(err, Err(ConfigError::ProfileCycle(_))));
@@ -445,7 +450,7 @@ allow_public_ip_connections = false
 print = "read-only"
 "#;
     write_atomic_secure(
-        &ConfigFile::McpPolicy.path_in(&tmp.path),
+        &ConfigFile::mcp_policy().path_in(&tmp.path),
         policy_toml.as_bytes(),
     )?;
 
@@ -484,7 +489,7 @@ print = "read-only"
         let toml = format!(
             "schema_version = 1\ndefault_action = \"off\"\n[services.print]\nmode = \"prompt-user\"\n{bad_line}\n"
         );
-        let res = parse_and_validate_toml(ConfigFile::McpPolicy, &toml);
+        let res = parse_and_validate_toml(&ConfigFile::mcp_policy(), &toml);
         assert!(
             matches!(res, Err(ConfigError::SchemaViolation { .. })),
             "expected SchemaViolation for {bad_line}"
@@ -517,12 +522,15 @@ title = "Log Viewer"
 command = "~/bin/log-viewer"
 dock = false
 "#;
-    parse_and_validate_toml(ConfigFile::Mux, mux_toml)?;
-    write_atomic_secure(&ConfigFile::Mux.path_in(&tmp.path), mux_toml.as_bytes())?;
+    parse_and_validate_toml(&ConfigFile::Component("mux".into()), mux_toml)?;
+    write_atomic_secure(
+        &ConfigFile::Component("mux".into()).path_in(&tmp.path),
+        mux_toml.as_bytes(),
+    )?;
 
     let store = ConfigStore::new(&tmp.path);
     let (eff, _) = store.load_strict(None)?;
-    let mux = eff.mux.as_ref().ok_or("expected mux config")?;
+    let mux = eff.mux().ok_or("expected mux config")?;
     assert_eq!(mux.apps().len(), 2);
 
     let editor = mux.apps().get("editor").ok_or("missing editor preset")?;
@@ -542,7 +550,7 @@ dock = false
 
     let lkg = LkgConfigStore::new(&tmp.path, None);
     let snap = lkg.current()?;
-    assert_eq!(snap.mux.as_ref().map(|m| m.apps().len()), Some(2));
+    assert_eq!(snap.mux().as_ref().map(|m| m.apps().len()), Some(2));
     Ok(())
 }
 
@@ -593,7 +601,7 @@ fn mux_apps_rejects_shell_invocations_metacharacters_traversal_and_invalid_ids()
             "schema_version = 1\n[mux.apps.bad]\ntitle = \"Bad\"\ncommand = \"{bad_cmd}\"\n"
         );
         assert!(
-            parse_and_validate_toml(ConfigFile::Mux, &toml).is_err(),
+            parse_and_validate_toml(&ConfigFile::Component("mux".into()), &toml).is_err(),
             "expected command rejection for {bad_cmd}"
         );
     }
@@ -610,7 +618,7 @@ fn mux_apps_rejects_shell_invocations_metacharacters_traversal_and_invalid_ids()
             "schema_version = 1\n[mux.apps.ok]\ntitle = \"Ok\"\ncommand = \"/usr/local/bin/tool\"\nargs = [\"{ok_arg}\"]\n"
         );
         assert!(
-            parse_and_validate_toml(ConfigFile::Mux, &toml).is_ok(),
+            parse_and_validate_toml(&ConfigFile::Component("mux".into()), &toml).is_ok(),
             "expected argv arg acceptance for {ok_arg}"
         );
     }
@@ -658,7 +666,7 @@ fn mux_apps_rejects_shell_invocations_metacharacters_traversal_and_invalid_ids()
 
     let unknown_field = "schema_version = 1\n[mux.apps.ok]\ntitle = \"Ok\"\ncommand = \"/usr/local/bin/tool\"\nextra = true\n";
     assert!(matches!(
-        parse_and_validate_toml(ConfigFile::Mux, unknown_field),
+        parse_and_validate_toml(&ConfigFile::Component("mux".into()), unknown_field),
         Err(ConfigError::SchemaViolation { .. })
     ));
 }
@@ -667,7 +675,7 @@ fn mux_apps_rejects_shell_invocations_metacharacters_traversal_and_invalid_ids()
 fn mux_apps_atomic_upsert_and_remove_preserves_comments_and_siblings() -> Result<(), Box<dyn Error>>
 {
     let tmp = TempDir::new("muxedit")?;
-    let mux_path = ConfigFile::Mux.path_in(&tmp.path);
+    let mux_path = ConfigFile::Component("mux".into()).path_in(&tmp.path);
     let initial = "# Mux config header\nschema_version = 1\n\n[local]\n# Keep local comment\nscrollback_lines = 8000\n";
     write_atomic_secure(&mux_path, initial.as_bytes())?;
 
@@ -717,11 +725,13 @@ fn mux_apps_atomic_upsert_and_remove_preserves_comments_and_siblings() -> Result
     upsert_mux_app(&tmp.path, "inspector", &updated)?;
     let (eff, _) = ConfigStore::new(&tmp.path).load_strict(None)?;
     let loaded = eff
-        .mux
-        .as_ref()
-        .and_then(|m| m.apps().get("inspector"))
+        .mux()
+        .ok_or("expected mux config")?
+        .apps()
+        .get("inspector")
+        .cloned()
         .ok_or("expected updated inspector preset")?;
-    assert_eq!(loaded, &updated);
+    assert_eq!(loaded, updated);
 
     // Remove preset and confirm siblings + comments survive
     remove_mux_app(&tmp.path, "inspector")?;
@@ -746,7 +756,7 @@ fn mux_apps_atomic_upsert_and_remove_preserves_comments_and_siblings() -> Result
 #[test]
 fn concurrent_mux_writes_preserve_all_presets_and_keys() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new("muxrace")?;
-    let mux_path = ConfigFile::Mux.path_in(&tmp.path);
+    let mux_path = ConfigFile::Component("mux".into()).path_in(&tmp.path);
     write_atomic_secure(&mux_path, b"schema_version = 1\n")?;
 
     let preset_count = 12usize;
@@ -778,7 +788,12 @@ fn concurrent_mux_writes_preserve_all_presets_and_keys() -> Result<(), Box<dyn E
         let barrier = Arc::clone(&barrier);
         handles.push(thread::spawn(move || -> Result<(), ConfigError> {
             barrier.wait();
-            set_config_key(&dir, ConfigFile::Mux, "local.scrollback_lines", "12000")?;
+            set_config_key(
+                &dir,
+                &ConfigFile::Component("mux".into()),
+                "local.scrollback_lines",
+                "12000",
+            )?;
             Ok(())
         }));
     }
@@ -787,7 +802,12 @@ fn concurrent_mux_writes_preserve_all_presets_and_keys() -> Result<(), Box<dyn E
         let barrier = Arc::clone(&barrier);
         handles.push(thread::spawn(move || -> Result<(), ConfigError> {
             barrier.wait();
-            set_config_key(&dir, ConfigFile::Mux, "ui.sidebar_width_px", "300")?;
+            set_config_key(
+                &dir,
+                &ConfigFile::Component("mux".into()),
+                "ui.sidebar_width_px",
+                "300",
+            )?;
             Ok(())
         }));
     }
@@ -800,7 +820,7 @@ fn concurrent_mux_writes_preserve_all_presets_and_keys() -> Result<(), Box<dyn E
     }
 
     let (eff, _) = ConfigStore::new(&tmp.path).load_strict(None)?;
-    let mux = eff.mux.as_ref().ok_or("expected mux config")?;
+    let mux = eff.mux().ok_or("expected mux config")?;
     for i in 0..preset_count {
         let id = format!("app-{i}");
         assert!(
@@ -860,10 +880,7 @@ fn concurrent_mux_writes_preserve_all_presets_and_keys() -> Result<(), Box<dyn E
     }
 
     let (eff2, _) = ConfigStore::new(&tmp.path).load_strict(None)?;
-    let mux2 = eff2
-        .mux
-        .as_ref()
-        .ok_or("expected mux config after wave 2")?;
+    let mux2 = eff2.mux().ok_or("expected mux config after wave 2")?;
     for i in 0..remove_count {
         assert!(!mux2.apps().contains_key(&format!("app-{i}")));
     }
@@ -880,7 +897,7 @@ fn concurrent_mux_writes_preserve_all_presets_and_keys() -> Result<(), Box<dyn E
 fn mux_toml_64kib_cap_enforced_on_all_write_paths() -> Result<(), Box<dyn Error>> {
     const MAX_MUX_BYTES: usize = 64 * 1024;
     let tmp = TempDir::new("muxcap")?;
-    let mux_path = ConfigFile::Mux.path_in(&tmp.path);
+    let mux_path = ConfigFile::Component("mux".into()).path_in(&tmp.path);
 
     let base = "schema_version = 1\n[local]\nscrollback_lines = 8000\n[mux.apps.seed]\ntitle = \"Seed\"\ncommand = \"/usr/local/bin/seed\"\ndock = true\n";
     let pad_len = MAX_MUX_BYTES - base.len() - 16;
@@ -888,10 +905,10 @@ fn mux_toml_64kib_cap_enforced_on_all_write_paths() -> Result<(), Box<dyn Error>
     assert!(near_limit.len() < MAX_MUX_BYTES);
     write_atomic_secure(&mux_path, near_limit.as_bytes())?;
 
-    // set_config_key on ConfigFile::Mux must enforce the 64 KiB cap before touching disk.
+    // set_config_key on ConfigFile::Component("mux".into()) must enforce the 64 KiB cap before touching disk.
     let set_err = set_config_key(
         &tmp.path,
-        ConfigFile::Mux,
+        &ConfigFile::Component("mux".into()),
         "local.default_cwd",
         "/opt/example/this/path/pushes/mux/toml/past/64kib",
     );
@@ -950,13 +967,13 @@ fn mux_toml_64kib_cap_enforced_on_all_write_paths() -> Result<(), Box<dyn Error>
     assert_eq!(fs::read_to_string(&mux_path)?, oversized);
 
     // Non-mux config files (e.g. owo.toml) remain governed by MAX_CONFIG_FILE_BYTES (1 MiB), not 64 KiB.
-    let owo_path = ConfigFile::Owo.path_in(&tmp.path);
+    let owo_path = ConfigFile::owo().path_in(&tmp.path);
     let large_owo = format!(
         "# {}\nschema_version = 1\n",
         "c".repeat(MAX_MUX_BYTES + 1024)
     );
     write_atomic_secure(&owo_path, large_owo.as_bytes())?;
-    set_config_key(&tmp.path, ConfigFile::Owo, "theme.preset", "midnight")?;
+    set_config_key(&tmp.path, &ConfigFile::owo(), "theme.preset", "midnight")?;
     Ok(())
 }
 
@@ -1051,26 +1068,34 @@ fn validates_maker_toml_schema_and_loads_effective_and_lkg() -> Result<(), Box<d
     let tmp = TempDir::new("maker-cfg")?;
 
     // ConfigFile::from_name and metadata recognize maker.toml.
-    assert_eq!(ConfigFile::from_name("maker"), Some(ConfigFile::Maker));
-    assert_eq!(ConfigFile::from_name("maker.toml"), Some(ConfigFile::Maker));
-    assert_eq!(ConfigFile::Maker.filename(), "maker.toml");
-    assert_eq!(ConfigFile::Maker.short_name(), "maker");
-    assert!(ConfigFile::ALL.contains(&ConfigFile::Maker));
+    assert_eq!(
+        ConfigFile::from_name("maker"),
+        Some(ConfigFile::Component("maker".into()))
+    );
+    assert_eq!(
+        ConfigFile::from_name("maker.toml"),
+        Some(ConfigFile::Component("maker".into()))
+    );
+    assert_eq!(
+        ConfigFile::Component("maker".into()).filename(),
+        "maker.toml"
+    );
+    assert_eq!(ConfigFile::Component("maker".into()).short_name(), "maker");
+    assert!(owo_config::has_schema_for(&ConfigFile::Component(
+        "maker".into()
+    )));
 
     // Absent maker.toml leaves EffectiveConfig.maker = None.
     let store = ConfigStore::new(&tmp.path);
     let (eff_absent, _) = store.load_strict(None)?;
-    assert!(eff_absent.maker.is_none());
+    assert!(eff_absent.maker().is_none());
 
     // Minimal valid maker.toml populates ADR-0014 defaults.
     let minimal_toml = "schema_version = 1\n";
-    let maker_path = ConfigFile::Maker.path_in(&tmp.path);
+    let maker_path = ConfigFile::Component("maker".into()).path_in(&tmp.path);
     write_atomic_secure(&maker_path, minimal_toml.as_bytes())?;
     let (eff_min, _) = store.load_strict(None)?;
-    let maker_min = eff_min
-        .maker
-        .as_ref()
-        .ok_or("expected maker config loaded")?;
+    let maker_min = eff_min.maker().ok_or("expected maker config loaded")?;
     assert_eq!(maker_min.schema_version, 1);
     assert!(maker_min.local_only);
     assert_eq!(
@@ -1112,7 +1137,7 @@ allow_cloud_upload = false
     write_atomic_secure(&maker_path, full_toml.as_bytes())?;
     let lkg = LkgConfigStore::new(&tmp.path, None);
     let snap = lkg.current()?;
-    let maker_full = snap.maker.as_ref().ok_or("expected LKG maker config")?;
+    let maker_full = snap.maker().ok_or("expected LKG maker config")?;
     assert_eq!(
         maker_full.control_socket_path,
         "/tmp/owo-maker-test/control.sock"
@@ -1124,7 +1149,7 @@ allow_cloud_upload = false
     write_atomic_secure(&maker_path, b"schema_version = 1\nlocal_only = false\n")?;
     let _ = lkg.reload()?;
     let after_bad = lkg.current()?;
-    assert_eq!(after_bad.maker.as_ref(), Some(maker_full));
+    assert_eq!(after_bad.maker(), Some(maker_full));
     assert!(lkg.diagnostics()?.iter().any(|d| d.file == "maker.toml"));
 
     // Reject schema violations: ADR-0014 consts, path traversal/double-slash/trailing-slash,
@@ -1167,7 +1192,7 @@ allow_cloud_upload = false
             "schema_version = 1\ncloud_endpoint = \"https://example.invalid\"\n",
         ),
     ] {
-        let res = parse_and_validate_toml(ConfigFile::Maker, bad_toml);
+        let res = parse_and_validate_toml(&ConfigFile::Component("maker".into()), bad_toml);
         assert!(
             matches!(res, Err(ConfigError::SchemaViolation { .. })),
             "expected SchemaViolation for {label}, got {res:?}"
@@ -1194,7 +1219,7 @@ maker = "prompt-user"
 print = "read-only"
 "#;
     write_atomic_secure(
-        &ConfigFile::McpPolicy.path_in(&tmp.path),
+        &ConfigFile::mcp_policy().path_in(&tmp.path),
         policy_toml.as_bytes(),
     )?;
 
@@ -1229,7 +1254,7 @@ print = "read-only"
         let toml = format!(
             "schema_version = 1\ndefault_action = \"off\"\n[services.maker]\nmode = \"read-only\"\n{bad_line}\n"
         );
-        let res = parse_and_validate_toml(ConfigFile::McpPolicy, &toml);
+        let res = parse_and_validate_toml(&ConfigFile::mcp_policy(), &toml);
         assert!(
             matches!(res, Err(ConfigError::SchemaViolation { .. })),
             "expected SchemaViolation for {bad_line}"
@@ -1244,29 +1269,37 @@ fn validates_macros_toml_schema_and_loads_effective_and_lkg() -> Result<(), Box<
     let tmp = TempDir::new("macros-cfg")?;
 
     // ConfigFile::from_name and metadata recognize macros.toml.
-    assert_eq!(ConfigFile::from_name("macros"), Some(ConfigFile::Macros));
+    assert_eq!(
+        ConfigFile::from_name("macros"),
+        Some(ConfigFile::Component("macros".into()))
+    );
     assert_eq!(
         ConfigFile::from_name("macros.toml"),
-        Some(ConfigFile::Macros)
+        Some(ConfigFile::Component("macros".into()))
     );
-    assert_eq!(ConfigFile::Macros.filename(), "macros.toml");
-    assert_eq!(ConfigFile::Macros.short_name(), "macros");
-    assert!(ConfigFile::ALL.contains(&ConfigFile::Macros));
+    assert_eq!(
+        ConfigFile::Component("macros".into()).filename(),
+        "macros.toml"
+    );
+    assert_eq!(
+        ConfigFile::Component("macros".into()).short_name(),
+        "macros"
+    );
+    assert!(owo_config::has_schema_for(&ConfigFile::Component(
+        "macros".into()
+    )));
 
     // Absent macros.toml leaves EffectiveConfig.macros = None.
     let store = ConfigStore::new(&tmp.path);
     let (eff_absent, _) = store.load_strict(None)?;
-    assert!(eff_absent.macros.is_none());
+    assert!(eff_absent.macros().is_none());
 
     // Minimal valid macros.toml populates schema defaults.
     let minimal_toml = "schema_version = 1\n";
-    let macros_path = ConfigFile::Macros.path_in(&tmp.path);
+    let macros_path = ConfigFile::Component("macros".into()).path_in(&tmp.path);
     write_atomic_secure(&macros_path, minimal_toml.as_bytes())?;
     let (eff_min, _) = store.load_strict(None)?;
-    let macros_min = eff_min
-        .macros
-        .as_ref()
-        .ok_or("expected macros config loaded")?;
+    let macros_min = eff_min.macros().ok_or("expected macros config loaded")?;
     assert_eq!(macros_min.schema_version, 1);
     assert!(macros_min.macros.enabled);
     assert_eq!(macros_min.macros.keypad_profile, "owo-pad");
@@ -1305,7 +1338,7 @@ script = "~/bin/my-macro.sh"
     write_atomic_secure(&macros_path, full_toml.as_bytes())?;
     let lkg = LkgConfigStore::new(&tmp.path, None);
     let snap = lkg.current()?;
-    let macros_full = snap.macros.as_ref().ok_or("expected LKG macros config")?;
+    let macros_full = snap.macros().ok_or("expected LKG macros config")?;
     assert_eq!(macros_full.macros.keypad_profile, "wooting-uwu");
     assert_eq!(macros_full.macros.hop_hotkey, "F14");
     assert_eq!(macros_full.macros.mux_probe_timeout_ms, 250);
@@ -1338,7 +1371,7 @@ script = "~/bin/my-macro.sh"
     )?;
     let _ = lkg.reload()?;
     let after_bad = lkg.current()?;
-    assert_eq!(after_bad.macros.as_ref(), Some(macros_full));
+    assert_eq!(after_bad.macros(), Some(macros_full));
     assert!(lkg.diagnostics()?.iter().any(|d| d.file == "macros.toml"));
 
     // Reject schema violations: invalid keypad_profile, out-of-range timeout, duplicate fallback,
@@ -1373,7 +1406,7 @@ script = "~/bin/my-macro.sh"
             "schema_version = 1\n[macros]\nextra_flag = true\n",
         ),
     ] {
-        let res = parse_and_validate_toml(ConfigFile::Macros, bad_toml);
+        let res = parse_and_validate_toml(&ConfigFile::Component("macros".into()), bad_toml);
         assert!(
             matches!(res, Err(ConfigError::SchemaViolation { .. })),
             "expected SchemaViolation for {label}, got {res:?}"
@@ -1388,26 +1421,34 @@ fn validates_print_toml_schema_and_loads_effective_and_lkg() -> Result<(), Box<d
     let tmp = TempDir::new("print-cfg")?;
 
     // ConfigFile::from_name and metadata recognize print.toml.
-    assert_eq!(ConfigFile::from_name("print"), Some(ConfigFile::Print));
-    assert_eq!(ConfigFile::from_name("print.toml"), Some(ConfigFile::Print));
-    assert_eq!(ConfigFile::Print.filename(), "print.toml");
-    assert_eq!(ConfigFile::Print.short_name(), "print");
-    assert!(ConfigFile::ALL.contains(&ConfigFile::Print));
+    assert_eq!(
+        ConfigFile::from_name("print"),
+        Some(ConfigFile::Component("print".into()))
+    );
+    assert_eq!(
+        ConfigFile::from_name("print.toml"),
+        Some(ConfigFile::Component("print".into()))
+    );
+    assert_eq!(
+        ConfigFile::Component("print".into()).filename(),
+        "print.toml"
+    );
+    assert_eq!(ConfigFile::Component("print".into()).short_name(), "print");
+    assert!(owo_config::has_schema_for(&ConfigFile::Component(
+        "print".into()
+    )));
 
     // Absent print.toml leaves EffectiveConfig.print = None.
     let store = ConfigStore::new(&tmp.path);
     let (eff_absent, _) = store.load_strict(None)?;
-    assert!(eff_absent.print.is_none());
+    assert!(eff_absent.print().is_none());
 
     // Minimal valid print.toml populates schema defaults.
     let minimal_toml = "schema_version = 1\n";
-    let print_path = ConfigFile::Print.path_in(&tmp.path);
+    let print_path = ConfigFile::Component("print".into()).path_in(&tmp.path);
     write_atomic_secure(&print_path, minimal_toml.as_bytes())?;
     let (eff_min, _) = store.load_strict(None)?;
-    let print_min = eff_min
-        .print
-        .as_ref()
-        .ok_or("expected print config loaded")?;
+    let print_min = eff_min.print().ok_or("expected print config loaded")?;
     assert_eq!(print_min.schema_version, 1);
     assert!(print_min.safety.lan_only);
     assert!(!print_min.safety.allow_public_ips);
@@ -1471,7 +1512,7 @@ keychain_account = "h2c_desk"
     write_atomic_secure(&print_path, full_toml.as_bytes())?;
     let lkg = LkgConfigStore::new(&tmp.path, None);
     let snap = lkg.current()?;
-    let print_full = snap.print.as_ref().ok_or("expected LKG print config")?;
+    let print_full = snap.print().ok_or("expected LKG print config")?;
     assert_eq!(print_full.default_printer.as_deref(), Some("h2c_desk"));
     assert!(print_full.mux_bridge.enabled);
     assert_eq!(print_full.mux_bridge.mode, "fleet");
@@ -1491,7 +1532,7 @@ keychain_account = "h2c_desk"
     )?;
     let _ = lkg.reload()?;
     let after_bad = lkg.current()?;
-    assert_eq!(after_bad.print.as_ref(), Some(print_full));
+    assert_eq!(after_bad.print(), Some(print_full));
     assert!(lkg.diagnostics()?.iter().any(|d| d.file == "print.toml"));
 
     // Reject schema violations: LAN/approval const invariants, public IP, cloud metadata IP,
@@ -1530,7 +1571,7 @@ keychain_account = "h2c_desk"
             "schema_version = 1\n[printers.p1]\nlan_ip = \"10.0.0.5\"\nserial = \"ABCD1234\"\nmodel = \"bambu-h2c\"\nbackend = \"bambu-lan\"\naccess_code = \"12345678\"\n",
         ),
     ] {
-        let res = parse_and_validate_toml(ConfigFile::Print, bad_toml);
+        let res = parse_and_validate_toml(&ConfigFile::Component("print".into()), bad_toml);
         assert!(
             matches!(res, Err(ConfigError::SchemaViolation { .. })),
             "expected SchemaViolation for {label}, got {res:?}"
@@ -1556,7 +1597,7 @@ allow_unapproved_exec = false
 macros = "prompt-user"
 "#;
     write_atomic_secure(
-        &ConfigFile::McpPolicy.path_in(&tmp.path),
+        &ConfigFile::mcp_policy().path_in(&tmp.path),
         policy_toml.as_bytes(),
     )?;
 
@@ -1591,7 +1632,7 @@ macros = "prompt-user"
         let toml = format!(
             "schema_version = 1\ndefault_action = \"off\"\n[services.macros]\nmode = \"read-only\"\n{bad_line}\n"
         );
-        let res = parse_and_validate_toml(ConfigFile::McpPolicy, &toml);
+        let res = parse_and_validate_toml(&ConfigFile::mcp_policy(), &toml);
         assert!(
             matches!(res, Err(ConfigError::SchemaViolation { .. })),
             "expected SchemaViolation for {bad_line}"
@@ -1634,7 +1675,7 @@ mode = "prompt-user"
 mode = "allow"
 "#;
     write_atomic_secure(
-        &ConfigFile::McpPolicy.path_in(&tmp.path),
+        &ConfigFile::mcp_policy().path_in(&tmp.path),
         policy_toml.as_bytes(),
     )?;
 
@@ -1752,7 +1793,7 @@ control = "off"
 config = "allow"
 "#;
     write_atomic_secure(
-        &ConfigFile::McpPolicy.path_in(&tmp.path),
+        &ConfigFile::mcp_policy().path_in(&tmp.path),
         override_toml.as_bytes(),
     )?;
     let (eff2, _) = store.load_strict(None)?;
@@ -1789,7 +1830,7 @@ fn owo_toml_updates_defaults_off_and_validates_strictly() -> Result<(), Box<dyn 
     assert!(!eff_default.owo.updates.auto_apply);
 
     // Explicit opt-in via set_config_key round-trips cleanly.
-    set_config_key(&tmp.path, ConfigFile::Owo, "updates.auto_check", "true")?;
+    set_config_key(&tmp.path, &ConfigFile::owo(), "updates.auto_check", "true")?;
     let (eff_opt_in, _) = store.load_strict(None)?;
     assert!(eff_opt_in.owo.updates.auto_check);
     assert!(!eff_opt_in.owo.updates.auto_apply);
@@ -1797,14 +1838,14 @@ fn owo_toml_updates_defaults_off_and_validates_strictly() -> Result<(), Box<dyn 
     // Unknown key or non-boolean value in [updates] fails closed.
     assert!(matches!(
         parse_and_validate_toml(
-            ConfigFile::Owo,
+            &ConfigFile::owo(),
             "schema_version = 1\n[updates]\nauto_check = \"yes\"\n"
         ),
         Err(ConfigError::SchemaViolation { .. })
     ));
     assert!(matches!(
         parse_and_validate_toml(
-            ConfigFile::Owo,
+            &ConfigFile::owo(),
             "schema_version = 1\n[updates]\nchannel = \"nightly\"\n"
         ),
         Err(ConfigError::SchemaViolation { .. })
@@ -1832,25 +1873,31 @@ mux_control_socket_enabled = true
 [meetings]
 control_socket_enabled = true
 "#;
-    write_atomic_secure(&ConfigFile::Mux.path_in(&tmp.path), mux_toml.as_bytes())?;
-    write_atomic_secure(&ConfigFile::Speak.path_in(&tmp.path), speak_toml.as_bytes())?;
+    write_atomic_secure(
+        &ConfigFile::Component("mux".into()).path_in(&tmp.path),
+        mux_toml.as_bytes(),
+    )?;
+    write_atomic_secure(
+        &ConfigFile::Component("speak".into()).path_in(&tmp.path),
+        speak_toml.as_bytes(),
+    )?;
 
     let store = ConfigStore::new(&tmp.path);
     let (eff, _) = store.load_strict(None)?;
-    let mux = eff.mux.as_ref().ok_or("expected mux config")?;
+    let mux = eff.mux().ok_or("expected mux config")?;
     assert_eq!(mux.dispatch["default_host"], "local");
     assert_eq!(mux.dispatch["default_agent"], "claude");
     assert_eq!(mux.dispatch["helper_agent"], "claude");
     assert_eq!(mux.dispatch["helper_model"], "sonnet");
 
-    let speak = eff.speak.as_ref().ok_or("expected speak config")?;
+    let speak = eff.speak().ok_or("expected speak config")?;
     assert_eq!(speak.mux_control_socket_enabled, Some(true));
 
     let lkg = LkgConfigStore::new(&tmp.path, None);
     let snap = lkg.current()?;
     assert!(lkg.diagnostics()?.is_empty());
-    assert!(snap.mux.is_some());
-    assert!(snap.speak.is_some());
+    assert!(snap.mux().is_some());
+    assert!(snap.speak().is_some());
     Ok(())
 }
 
@@ -1863,7 +1910,7 @@ fn bootstrap_ui_config_dir_bootstraps_policy_tightens_0644_migrates_schema_and_r
     let fresh = TempDir::new("ui-boot-fresh")?;
     let report = bootstrap_ui_config_dir(&fresh.path)?;
     assert!(report.created_mcp_policy);
-    let policy_path = ConfigFile::McpPolicy.path_in(&fresh.path);
+    let policy_path = ConfigFile::mcp_policy().path_in(&fresh.path);
     let mode = fs::symlink_metadata(&policy_path)?.permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 
@@ -1894,14 +1941,14 @@ fn bootstrap_ui_config_dir_bootstraps_policy_tightens_0644_migrates_schema_and_r
     // 2. Legacy 0755 dir + 0644 owo.toml missing schema_version + symlinked speak.toml.
     let legacy = TempDir::new("ui-boot-legacy")?;
     fs::set_permissions(&legacy.path, fs::Permissions::from_mode(0o755))?;
-    let owo_path = ConfigFile::Owo.path_in(&legacy.path);
+    let owo_path = ConfigFile::owo().path_in(&legacy.path);
     fs::write(&owo_path, "# user comment\n[theme]\npreset = \"nord\"\n")?;
     fs::set_permissions(&owo_path, fs::Permissions::from_mode(0o644))?;
 
     let outside = legacy.path.join("outside.toml");
     fs::write(&outside, "schema_version = 1\n")?;
     fs::set_permissions(&outside, fs::Permissions::from_mode(0o644))?;
-    let speak_link = ConfigFile::Speak.path_in(&legacy.path);
+    let speak_link = ConfigFile::Component("speak".into()).path_in(&legacy.path);
     std::os::unix::fs::symlink(&outside, &speak_link)?;
 
     let leg_report = bootstrap_ui_config_dir(&legacy.path)?;

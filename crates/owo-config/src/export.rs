@@ -61,7 +61,7 @@ pub fn build_env_map(effective: &EffectiveConfig) -> BTreeMap<String, String> {
     if let Some(ref mp) = effective.resolved_mcp_profile {
         vars.insert("OWO_MCP_PROFILE".into(), mp.clone());
     }
-    if let Some(ref harness) = effective.harness {
+    if let Some(ref harness) = effective.harness() {
         vars.insert(
             "OWO_HARNESS_MERGE_LEVEL".into(),
             harness.workspace.default_merge_level.clone(),

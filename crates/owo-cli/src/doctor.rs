@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use owo_config::{ConfigFile, ConfigStore, verify_dir_permissions};
+use owo_config::{ConfigStore, discover_config_files_in_dir, verify_dir_permissions};
 use serde::Serialize;
 
 use crate::discovery::{DiscoverySnapshot, discover_system};
@@ -89,14 +89,14 @@ pub fn run_system_doctor(
 
     if config_dir_ok {
         let store = ConfigStore::new(config_dir);
-        for file in ConfigFile::ALL {
-            match store.load_file_json(file) {
-                Ok(Some(_)) => validated_files.push(file.filename().to_string()),
+        for file in discover_config_files_in_dir(config_dir) {
+            match store.load_file_json(&file) {
+                Ok(Some(_)) => validated_files.push(file.filename()),
                 Ok(None) => {}
                 Err(e) => {
                     recommendations.push(format!("Fix config file {}: {e}", file.filename()));
                     config_errors.push(ConfigCheckError {
-                        file: file.filename().to_string(),
+                        file: file.filename(),
                         error: e.to_string(),
                     });
                 }

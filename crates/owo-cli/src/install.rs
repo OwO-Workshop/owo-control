@@ -10,15 +10,19 @@
 //!   on disk), then removes component runtime state + optional per-product overlay TOML, and
 //!   resets component TCC grants via `tccutil reset All <bundle-id>`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use owo_config::{ensure_secure_dir, validate_no_traversal};
+use owo_config::{
+    DiscoveredManifest, ManifestSourceKind, discover_component_manifests, ensure_secure_dir,
+    validate_no_traversal,
+};
 use serde::Serialize;
 
-use crate::ui_approvals::ALLOWED_COMPONENTS;
+use crate::ui_approvals::allowed_components;
 
 /// Maximum number of Keychain items drained per service during Tier-2 crypto-shred.
 const MAX_KEYCHAIN_DRAIN_ITERATIONS: usize = 64;
@@ -26,138 +30,241 @@ const MAX_KEYCHAIN_DRAIN_ITERATIONS: usize = 64;
 /// macOS `security delete-generic-password` exit code for `errSecItemNotFound`.
 const SECURITY_EXIT_ITEM_NOT_FOUND: i32 = 44;
 
-/// Static metadata for an allowlisted OwO component.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Resolved metadata for an installable / uninstallable OwO component.
+/// Populated dynamically from validated drop-in manifests (`owo-component.json`), with built-in
+/// metadata for `owo-control` and offline install fallback before a product manifest is on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComponentSpec {
-    pub id: &'static str,
-    pub app_bundle_name: Option<&'static str>,
-    pub binary_names: &'static [&'static str],
-    pub bundle_id: &'static str,
-    pub launchd_label: Option<&'static str>,
-    pub overlay_toml: Option<&'static str>,
-    pub runtime_subdir: &'static str,
-    pub runtime_sockets: &'static [&'static str],
-    pub keychain_services: &'static [&'static str],
+    pub id: String,
+    pub app_bundle_name: Option<String>,
+    pub binary_names: Vec<String>,
+    pub bundle_id: String,
+    pub launchd_label: Option<String>,
+    pub overlay_toml: Option<String>,
+    pub runtime_subdir: String,
+    pub runtime_sockets: Vec<String>,
+    pub keychain_services: Vec<String>,
 }
 
-/// Canonical component catalog matching [`ALLOWED_COMPONENTS`].
-pub const COMPONENT_SPECS: [ComponentSpec; 9] = [
-    ComponentSpec {
-        id: "owo-mux",
-        app_bundle_name: Some("OwO Mux.app"),
-        binary_names: &[],
-        bundle_id: "dev.constdecimalserrno.owo-mux",
-        launchd_label: None,
-        overlay_toml: Some("mux.toml"),
-        runtime_subdir: "mux",
-        runtime_sockets: &["control.sock"],
-        keychain_services: &["dev.constdecimalserrno.owo-mux", "owo-mux"],
-    },
-    ComponentSpec {
-        id: "owo-speak",
-        app_bundle_name: Some("OwO Speak.app"),
-        binary_names: &[],
-        bundle_id: "dev.constdecimalserrno.owo-speak",
-        launchd_label: Some("dev.constdecimalserrno.owo-speak"),
-        overlay_toml: Some("speak.toml"),
-        runtime_subdir: "speak",
-        runtime_sockets: &["control.sock"],
-        keychain_services: &["dev.constdecimalserrno.owo-speak", "owo-speak"],
-    },
-    ComponentSpec {
-        id: "owo-hardware",
-        app_bundle_name: None,
-        binary_names: &["owo-hw-broker"],
-        bundle_id: "dev.constdecimalserrno.owo-hw-broker",
-        launchd_label: Some("dev.constdecimalserrno.owo-hw-broker"),
-        overlay_toml: Some("hardware.toml"),
-        runtime_subdir: "hardware",
-        runtime_sockets: &["broker.sock", "control.sock"],
-        keychain_services: &[
-            "dev.constdecimalserrno.owo-hw-broker",
-            "dev.constdecimalserrno.owo-hardware",
-            "owo-hardware",
-        ],
-    },
-    ComponentSpec {
-        id: "owo-macros",
-        app_bundle_name: Some("OwO Macros.app"),
-        binary_names: &[],
-        bundle_id: "dev.constdecimalserrno.owo-macros",
-        launchd_label: Some("dev.constdecimalserrno.owo-macros"),
-        overlay_toml: Some("macros.toml"),
-        runtime_subdir: "macros",
-        runtime_sockets: &["control.sock"],
-        keychain_services: &["dev.constdecimalserrno.owo-macros", "owo-macros"],
-    },
-    ComponentSpec {
-        id: "owo-print",
-        app_bundle_name: None,
-        binary_names: &["owo-print"],
-        bundle_id: "dev.constdecimalserrno.owo-print",
-        launchd_label: Some("dev.constdecimalserrno.owo-print"),
-        overlay_toml: Some("print.toml"),
-        runtime_subdir: "print",
-        runtime_sockets: &["control.sock"],
-        keychain_services: &["dev.constdecimalserrno.owo-print", "owo-print"],
-    },
-    ComponentSpec {
-        id: "owo-maker",
-        app_bundle_name: None,
-        binary_names: &["owo-maker"],
-        bundle_id: "dev.constdecimalserrno.owo-maker",
-        launchd_label: Some("dev.constdecimalserrno.owo-maker"),
-        overlay_toml: Some("maker.toml"),
-        runtime_subdir: "maker",
-        runtime_sockets: &["control.sock"],
-        keychain_services: &["dev.constdecimalserrno.owo-maker", "owo-maker"],
-    },
-    ComponentSpec {
-        id: "owo-harness",
-        app_bundle_name: None,
-        binary_names: &["owo-harness"],
-        bundle_id: "dev.constdecimalserrno.owo-harness",
-        launchd_label: None,
-        overlay_toml: Some("harness.toml"),
-        runtime_subdir: "harness",
-        runtime_sockets: &["control.sock"],
-        keychain_services: &["dev.constdecimalserrno.owo-harness", "owo-harness"],
-    },
-    ComponentSpec {
-        id: "owo-control",
-        app_bundle_name: None,
-        binary_names: &["owo", "owo-hw-broker", "owo-fetch"],
-        bundle_id: "dev.constdecimalserrno.owo-control",
-        launchd_label: Some("dev.constdecimalserrno.owo-hw-broker"),
-        overlay_toml: Some("owo.toml"),
-        runtime_subdir: "control",
-        runtime_sockets: &["control.sock"],
-        keychain_services: &[
-            "dev.constdecimalserrno.owo-control",
-            "dev.constdecimalserrno.owo",
-            "owo-control",
-        ],
-    },
-    ComponentSpec {
-        id: "owo-mcp",
-        app_bundle_name: None,
-        binary_names: &["owo-mcp"],
-        bundle_id: "dev.constdecimalserrno.owo-mcp",
-        launchd_label: None,
-        overlay_toml: None,
-        runtime_subdir: "mcp",
-        runtime_sockets: &[],
-        keychain_services: &["dev.constdecimalserrno.owo-mcp", "owo-mcp"],
-    },
-];
+impl ComponentSpec {
+    /// Builds a [`ComponentSpec`] dynamically from a validated drop-in [`DiscoveredManifest`].
+    #[must_use]
+    pub fn from_manifest(discovered: &DiscoveredManifest) -> Self {
+        let m = &discovered.manifest;
+        let id = if m.service_id.starts_with("owo-") {
+            m.service_id.clone()
+        } else {
+            format!("owo-{}", m.service_id)
+        };
+        let app_bundle_name = if discovered.source_kind == ManifestSourceKind::AppBundle {
+            discovered
+                .manifest_path
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .and_then(Path::file_name)
+                .map(|n| n.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        let mut binary_names = Vec::new();
+        if app_bundle_name.is_none()
+            && let Some(bin_name) = Path::new(&m.binary_path).file_name()
+        {
+            binary_names.push(bin_name.to_string_lossy().into_owned());
+        }
+        let bundle_id = m
+            .purge_metadata
+            .bundle_id
+            .clone()
+            .unwrap_or_else(|| format!("dev.constdecimalserrno.{id}"));
+        let launchd_label = m.cold_start.as_ref().and_then(|cs| cs.label.clone());
+        let mut runtime_sockets = vec!["control.sock".to_string()];
+        if let Some(ref sock) = m.direct_socket
+            && let Some(sock_name) = Path::new(sock).file_name()
+        {
+            let name = sock_name.to_string_lossy().into_owned();
+            if !runtime_sockets.contains(&name) {
+                runtime_sockets.push(name);
+            }
+        }
+        let mut keychain_services = vec![bundle_id.clone(), id.clone()];
+        if let Some(ref kc) = m.purge_metadata.keychain_service
+            && !keychain_services.contains(kc)
+        {
+            keychain_services.push(kc.clone());
+        }
+        Self {
+            id,
+            app_bundle_name,
+            binary_names,
+            bundle_id,
+            launchd_label,
+            overlay_toml: m.config_file.clone(),
+            runtime_subdir: m.purge_metadata.runtime_dir.clone(),
+            runtime_sockets,
+            keychain_services,
+        }
+    }
+}
 
-/// Looks up an allowlisted component by name (fail-closed against [`ALLOWED_COMPONENTS`]).
+fn builtin_component_specs() -> Vec<ComponentSpec> {
+    let spec = |id: &str,
+                app: Option<&str>,
+                bins: &[&str],
+                bundle_id: &str,
+                launchd: Option<&str>,
+                overlay: Option<&str>,
+                rt_sub: &str,
+                socks: &[&str],
+                kc: &[&str]| ComponentSpec {
+        id: id.into(),
+        app_bundle_name: app.map(str::to_owned),
+        binary_names: bins.iter().map(|s| (*s).to_owned()).collect(),
+        bundle_id: bundle_id.into(),
+        launchd_label: launchd.map(str::to_owned),
+        overlay_toml: overlay.map(str::to_owned),
+        runtime_subdir: rt_sub.into(),
+        runtime_sockets: socks.iter().map(|s| (*s).to_owned()).collect(),
+        keychain_services: kc.iter().map(|s| (*s).to_owned()).collect(),
+    };
+
+    vec![
+        spec(
+            "owo-mux",
+            Some("OwO Mux.app"),
+            &[],
+            "dev.constdecimalserrno.owo-mux",
+            None,
+            Some("mux.toml"),
+            "mux",
+            &["control.sock"],
+            &["dev.constdecimalserrno.owo-mux", "owo-mux"],
+        ),
+        spec(
+            "owo-speak",
+            Some("OwO Speak.app"),
+            &[],
+            "dev.constdecimalserrno.owo-speak",
+            Some("dev.constdecimalserrno.owo-speak"),
+            Some("speak.toml"),
+            "speak",
+            &["control.sock"],
+            &["dev.constdecimalserrno.owo-speak", "owo-speak"],
+        ),
+        spec(
+            "owo-hardware",
+            None,
+            &["owo-hw-broker"],
+            "dev.constdecimalserrno.owo-hw-broker",
+            Some("dev.constdecimalserrno.owo-hw-broker"),
+            Some("hardware.toml"),
+            "hardware",
+            &["broker.sock", "control.sock"],
+            &[
+                "dev.constdecimalserrno.owo-hw-broker",
+                "dev.constdecimalserrno.owo-hardware",
+                "owo-hardware",
+            ],
+        ),
+        spec(
+            "owo-macros",
+            Some("OwO Macros.app"),
+            &[],
+            "dev.constdecimalserrno.owo-macros",
+            Some("dev.constdecimalserrno.owo-macros"),
+            Some("macros.toml"),
+            "macros",
+            &["control.sock"],
+            &["dev.constdecimalserrno.owo-macros", "owo-macros"],
+        ),
+        spec(
+            "owo-print",
+            None,
+            &["owo-print"],
+            "dev.constdecimalserrno.owo-print",
+            Some("dev.constdecimalserrno.owo-print"),
+            Some("print.toml"),
+            "print",
+            &["control.sock"],
+            &["dev.constdecimalserrno.owo-print", "owo-print"],
+        ),
+        spec(
+            "owo-maker",
+            None,
+            &["owo-maker"],
+            "dev.constdecimalserrno.owo-maker",
+            Some("dev.constdecimalserrno.owo-maker"),
+            Some("maker.toml"),
+            "maker",
+            &["control.sock"],
+            &["dev.constdecimalserrno.owo-maker", "owo-maker"],
+        ),
+        spec(
+            "owo-harness",
+            None,
+            &["owo-harness"],
+            "dev.constdecimalserrno.owo-harness",
+            None,
+            Some("harness.toml"),
+            "harness",
+            &["control.sock"],
+            &["dev.constdecimalserrno.owo-harness", "owo-harness"],
+        ),
+        spec(
+            "owo-control",
+            None,
+            &["owo", "owo-hw-broker", "owo-fetch"],
+            "dev.constdecimalserrno.owo-control",
+            Some("dev.constdecimalserrno.owo-hw-broker"),
+            Some("owo.toml"),
+            "control",
+            &["control.sock"],
+            &[
+                "dev.constdecimalserrno.owo-control",
+                "dev.constdecimalserrno.owo",
+                "owo-control",
+            ],
+        ),
+        spec(
+            "owo-mcp",
+            None,
+            &["owo-mcp"],
+            "dev.constdecimalserrno.owo-mcp",
+            None,
+            None,
+            "mcp",
+            &[],
+            &["dev.constdecimalserrno.owo-mcp", "owo-mcp"],
+        ),
+    ]
+}
+
+/// Returns all known component specs: built-in `owo-control` + offline install fallbacks,
+/// overlaid with any dynamically discovered signed drop-in manifests (manifests win).
 #[must_use]
-pub fn lookup_component(name: &str) -> Option<&'static ComponentSpec> {
-    if !ALLOWED_COMPONENTS.contains(&name) {
+pub fn known_component_specs() -> Vec<ComponentSpec> {
+    let mut by_id: BTreeMap<String, ComponentSpec> = builtin_component_specs()
+        .into_iter()
+        .map(|s| (s.id.clone(), s))
+        .collect();
+    for discovered in discover_component_manifests(true) {
+        let spec = ComponentSpec::from_manifest(&discovered);
+        by_id.insert(spec.id.clone(), spec);
+    }
+    by_id.into_values().collect()
+}
+
+/// Looks up a component by name (either `owo-<service_id>` or `<service_id>` for drop-in manifests).
+#[must_use]
+pub fn lookup_component(name: &str) -> Option<ComponentSpec> {
+    if name.is_empty() || name.contains('/') || name.contains("..") {
         return None;
     }
-    COMPONENT_SPECS.iter().find(|spec| spec.id == name)
+    let specs = known_component_specs();
+    specs
+        .into_iter()
+        .find(|spec| spec.id == name || spec.id.strip_prefix("owo-") == Some(name))
 }
 
 /// Filesystem roots used by `owo install` and `owo uninstall`.
@@ -479,7 +586,7 @@ pub fn run_install(
         format!(
             "unknown or disallowed component '{}'; allowed: {}",
             opts.component,
-            ALLOWED_COMPONENTS.join(", ")
+            allowed_components().join(", ")
         )
     })?;
 
@@ -508,7 +615,7 @@ pub fn run_install(
 
     let dest = match &opts.output_path {
         Some(p) => p.clone(),
-        None => default_install_destination(spec, paths),
+        None => default_install_destination(&spec, paths),
     };
     validate_safe_target_path(&dest, &paths.home_dir)?;
     refuse_if_symlink(&dest)?;
@@ -627,7 +734,7 @@ fn default_install_destination(spec: &ComponentSpec, paths: &InstallPaths) -> Pa
             .unwrap_or_else(|| paths.home_dir.join(".local").join("bin"));
         return bin_dir.join(bin);
     }
-    if let Some(app_name) = spec.app_bundle_name {
+    if let Some(ref app_name) = spec.app_bundle_name {
         let app_dir = paths
             .app_dirs
             .last()
@@ -635,7 +742,7 @@ fn default_install_destination(spec: &ComponentSpec, paths: &InstallPaths) -> Pa
             .unwrap_or_else(|| paths.home_dir.join("Applications"));
         return app_dir.join(app_name);
     }
-    paths.home_dir.join(".local").join("bin").join(spec.id)
+    paths.home_dir.join(".local").join("bin").join(&spec.id)
 }
 
 /// Executes Tier-1 or Tier-2 (`--purge-data`) clean uninstall for an allowlisted component.
@@ -648,16 +755,17 @@ pub fn run_uninstall(
         format!(
             "unknown or disallowed component '{}'; allowed: {}",
             opts.component,
-            ALLOWED_COMPONENTS.join(", ")
+            allowed_components().join(", ")
         )
     })?;
 
     let plist_path = spec
         .launchd_label
+        .as_deref()
         .map(|label| paths.launch_agents_dir.join(format!("{label}.plist")));
 
     let mut app_targets: Vec<PathBuf> = Vec::new();
-    if let Some(app_name) = spec.app_bundle_name {
+    if let Some(ref app_name) = spec.app_bundle_name {
         for dir in &paths.app_dirs {
             app_targets.push(dir.join(app_name));
         }
@@ -665,7 +773,7 @@ pub fn run_uninstall(
 
     let mut bin_targets: Vec<PathBuf> = Vec::new();
     for dir in &paths.bin_dirs {
-        for bin in spec.binary_names {
+        for bin in &spec.binary_names {
             bin_targets.push(dir.join(bin));
         }
     }
@@ -726,16 +834,16 @@ pub fn run_uninstall(
 
     // Tier-2 crypto-shred MUST run strictly FIRST before any file or directory is unlinked.
     if opts.purge_data {
-        for &svc in spec.keychain_services {
+        for svc in &spec.keychain_services {
             if !opts.dry_run {
                 let _ = ops.delete_keychain_service(svc)?;
             }
-            keychain_shredded.push(svc.to_string());
+            keychain_shredded.push(svc.clone());
         }
     }
 
     // Tier-1 removal: unload LaunchAgent, remove plist, .app bundles, binaries, runtime sockets.
-    if let Some(label) = spec.launchd_label
+    if let Some(ref label) = spec.launchd_label
         && !opts.dry_run
     {
         ops.bootout_launch_agent(ops.current_uid(), label)?;
@@ -793,7 +901,7 @@ pub fn run_uninstall(
             }
         }
         if !opts.dry_run {
-            ops.reset_tcc(spec.bundle_id)?;
+            ops.reset_tcc(&spec.bundle_id)?;
         }
         tcc_reset_bundle_id = Some(spec.bundle_id.to_string());
     }
@@ -817,15 +925,15 @@ fn path_exists_nofollow(path: &Path) -> bool {
 /// (`/opt/homebrew/Cellar` or `/opt/homebrew/Caskroom`). Strictly read-only, zero network.
 #[must_use]
 pub fn is_homebrew_managed(spec: &ComponentSpec) -> bool {
-    let cask_dir = Path::new("/opt/homebrew/Caskroom").join(spec.id);
+    let cask_dir = Path::new("/opt/homebrew/Caskroom").join(&spec.id);
     if cask_dir.is_dir() {
         return true;
     }
-    let cellar_dir = Path::new("/opt/homebrew/Cellar").join(spec.id);
+    let cellar_dir = Path::new("/opt/homebrew/Cellar").join(&spec.id);
     if cellar_dir.is_dir() {
         return true;
     }
-    for bin in spec.binary_names {
+    for bin in &spec.binary_names {
         let brew_bin = Path::new("/opt/homebrew/bin").join(bin);
         if let Ok(target) = fs::read_link(&brew_bin)
             && target.to_string_lossy().contains("Cellar/")
@@ -836,18 +944,19 @@ pub fn is_homebrew_managed(spec: &ComponentSpec) -> bool {
     false
 }
 
-/// Executes Tier-1 or Tier-2 (`--purge-data`) clean uninstall across every component in
-/// [`COMPONENT_SPECS`], removing `owo-control` last.
+/// Executes Tier-1 or Tier-2 (`--purge-data`) clean uninstall across every known component,
+/// removing `owo-control` last.
 pub fn run_uninstall_all(
     purge_data: bool,
     dry_run: bool,
     paths: &InstallPaths,
     ops: &dyn SystemOps,
 ) -> Result<Vec<UninstallReport>, String> {
-    let mut reports = Vec::with_capacity(COMPONENT_SPECS.len());
-    for spec in COMPONENT_SPECS.iter().filter(|s| s.id != "owo-control") {
+    let specs = known_component_specs();
+    let mut reports = Vec::with_capacity(specs.len());
+    for spec in specs.iter().filter(|s| s.id != "owo-control") {
         let opts = UninstallOptions {
-            component: spec.id.to_string(),
+            component: spec.id.clone(),
             purge_data,
             dry_run,
             assume_yes: true,
@@ -1074,7 +1183,7 @@ pub fn run_uninstall_command(
         return Err(format!(
             "unknown or disallowed component '{}'; allowed: {}",
             opts.component,
-            ALLOWED_COMPONENTS.join(", ")
+            allowed_components().join(", ")
         ));
     }
 

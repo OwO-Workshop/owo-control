@@ -1,8 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::ConfigError;
 use crate::fs_sec::{FileFingerprint, read_secure_string, verify_dir_permissions};
@@ -14,20 +16,21 @@ use crate::model::{
     HardwareConfig, HarnessConfig, HotkeysConfig, MacrosConfig, MakerConfig, McpPolicyConfig,
     MuxConfig, OwoConfig, PrintConfig, ProfileOverlay, SpeakConfig, ThemeConfig,
 };
-use crate::paths::ConfigFile;
+use crate::paths::{ConfigFile, discover_config_files_in_dir};
 use crate::schema::parse_and_validate_toml;
 
-/// Non-fatal diagnostic emitted when a file fails validation during reload and LKG is retained.
+/// Non-fatal diagnostic emitted when a file fails validation during reload (LKG retained)
+/// or when a deprecated legacy file triggers a migration warning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigDiagnostic {
     pub file: String,
     pub message: String,
 }
 
-/// Resolved, effective configuration across the shared hub and any installed product overlays.
+/// Resolved, effective configuration across the shared hub and any discovered component overlays.
 ///
-/// Optional overlays (`mux`, `speak`, `hardware`, `macros`, `print`, `maker`, `harness`) remain `None` when their TOML files
-/// are absent so single-product installations have zero dead config sections.
+/// Open-world component overlays (`<id>.toml`) are stored in [`EffectiveConfig::components`]
+/// (flattened in JSON serialization so `effective.<component>` remains directly addressable).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EffectiveConfig {
     pub active_profile: String,
@@ -35,20 +38,8 @@ pub struct EffectiveConfig {
     pub owo: OwoConfig,
     pub theme: ThemeConfig,
     pub hotkeys: HotkeysConfig,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mux: Option<MuxConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub speak: Option<SpeakConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hardware: Option<HardwareConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub macros: Option<MacrosConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub print: Option<PrintConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub maker: Option<MakerConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub harness: Option<HarnessConfig>,
+    #[serde(flatten, default)]
+    pub components: BTreeMap<String, Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub helper_hotkeys: Option<HelperHotkeysConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -67,19 +58,70 @@ impl Default for EffectiveConfig {
             theme: owo.theme.clone(),
             hotkeys: owo.hotkeys.clone(),
             owo,
-            mux: None,
-            speak: None,
-            hardware: None,
-            macros: None,
-            print: None,
-            maker: None,
-            harness: None,
+            components: BTreeMap::new(),
             helper_hotkeys: None,
             helper_actions: None,
             mcp_policy: McpPolicyConfig::fail_closed_all_off(),
             mcp_policy_valid: false,
             loaded_files: Vec::new(),
         }
+    }
+}
+
+impl EffectiveConfig {
+    /// Returns the raw schema-validated JSON value for a component overlay (`<id>.toml`).
+    #[must_use]
+    pub fn component_value(&self, id: &str) -> Option<&Value> {
+        self.components.get(id)
+    }
+
+    /// Deserializes a component overlay (`<id>.toml`) into a caller-chosen typed struct.
+    #[must_use]
+    pub fn component<T: DeserializeOwned>(&self, id: &str) -> Option<T> {
+        let val = self.components.get(id)?;
+        serde_json::from_value(val.clone()).ok()
+    }
+
+    /// Typed helper for `mux.toml` when present.
+    #[must_use]
+    pub fn mux(&self) -> Option<MuxConfig> {
+        self.component("mux")
+    }
+
+    /// Typed helper for `speak.toml` when present.
+    #[must_use]
+    pub fn speak(&self) -> Option<SpeakConfig> {
+        self.component("speak")
+    }
+
+    /// Typed helper for `hardware.toml` when present.
+    #[must_use]
+    pub fn hardware(&self) -> Option<HardwareConfig> {
+        self.component("hardware")
+    }
+
+    /// Typed helper for `macros.toml` when present.
+    #[must_use]
+    pub fn macros(&self) -> Option<MacrosConfig> {
+        self.component("macros")
+    }
+
+    /// Typed helper for `print.toml` when present.
+    #[must_use]
+    pub fn print(&self) -> Option<PrintConfig> {
+        self.component("print")
+    }
+
+    /// Typed helper for `maker.toml` when present.
+    #[must_use]
+    pub fn maker(&self) -> Option<MakerConfig> {
+        self.component("maker")
+    }
+
+    /// Typed helper for `harness.toml` when present.
+    #[must_use]
+    pub fn harness(&self) -> Option<HarnessConfig> {
+        self.component("harness")
     }
 }
 
@@ -183,8 +225,8 @@ impl ConfigStore {
     /// Strictly loads and validates one config file. Returns `Ok(None)` if absent.
     pub fn load_file_json(
         &self,
-        file: ConfigFile,
-    ) -> Result<Option<(serde_json::Value, FileFingerprint)>, ConfigError> {
+        file: &ConfigFile,
+    ) -> Result<Option<(Value, FileFingerprint)>, ConfigError> {
         let path = file.path_in(&self.dir);
         if !self.dir.exists() {
             return Ok(None);
@@ -202,7 +244,8 @@ impl ConfigStore {
         Ok(Some((json_val, fp)))
     }
 
-    /// Strictly loads all present files in `self.dir` and resolves `EffectiveConfig`.
+    /// Strictly loads all present files in `self.dir` (core + open-world `<component>.toml`)
+    /// and resolves `EffectiveConfig`.
     /// Fails on the first invalid file, permission error, symlink, or secret leak.
     pub fn load_strict(
         &self,
@@ -210,17 +253,19 @@ impl ConfigStore {
     ) -> Result<(EffectiveConfig, HashMap<ConfigFile, FileFingerprint>), ConfigError> {
         let mut fingerprints = HashMap::new();
         let mut loaded_files = Vec::new();
+        let mut components = BTreeMap::new();
 
         if self.dir.exists() {
             verify_dir_permissions(&self.dir)?;
         }
 
-        let owo: OwoConfig = match self.load_file_json(ConfigFile::Owo)? {
+        let owo_file = ConfigFile::owo();
+        let owo: OwoConfig = match self.load_file_json(&owo_file)? {
             Some((val, fp)) => {
-                fingerprints.insert(ConfigFile::Owo, fp);
-                loaded_files.push(ConfigFile::Owo.filename().to_string());
+                fingerprints.insert(owo_file.clone(), fp);
+                loaded_files.push(owo_file.filename());
                 serde_json::from_value(val).map_err(|e| ConfigError::Decode {
-                    file: ConfigFile::Owo.filename().into(),
+                    file: owo_file.filename(),
                     message: e.to_string(),
                 })?
             }
@@ -230,111 +275,26 @@ impl ConfigStore {
         let (active_profile, theme, hotkeys, resolved_mcp_profile) =
             resolve_profile(&owo, profile_override)?;
 
-        let mux: Option<MuxConfig> = match self.load_file_json(ConfigFile::Mux)? {
-            Some((val, fp)) => {
-                fingerprints.insert(ConfigFile::Mux, fp);
-                loaded_files.push(ConfigFile::Mux.filename().to_string());
-                Some(
-                    serde_json::from_value(val).map_err(|e| ConfigError::Decode {
-                        file: ConfigFile::Mux.filename().into(),
-                        message: e.to_string(),
-                    })?,
-                )
+        // Open-world component overlay discovery: load every `<id>.toml` in `self.dir`.
+        for file in discover_config_files_in_dir(&self.dir) {
+            let Some(comp_id) = file.component_id() else {
+                continue;
+            };
+            if let Some((val, fp)) = self.load_file_json(&file)? {
+                fingerprints.insert(file.clone(), fp);
+                loaded_files.push(file.filename());
+                components.insert(comp_id.to_string(), val);
             }
-            None => None,
-        };
+        }
 
-        let speak: Option<SpeakConfig> = match self.load_file_json(ConfigFile::Speak)? {
+        let policy_file = ConfigFile::mcp_policy();
+        let (mcp_policy, mcp_policy_valid) = match self.load_file_json(&policy_file)? {
             Some((val, fp)) => {
-                fingerprints.insert(ConfigFile::Speak, fp);
-                loaded_files.push(ConfigFile::Speak.filename().to_string());
-                Some(
-                    serde_json::from_value(val).map_err(|e| ConfigError::Decode {
-                        file: ConfigFile::Speak.filename().into(),
-                        message: e.to_string(),
-                    })?,
-                )
-            }
-            None => None,
-        };
-
-        let hardware: Option<HardwareConfig> = match self.load_file_json(ConfigFile::Hardware)? {
-            Some((val, fp)) => {
-                fingerprints.insert(ConfigFile::Hardware, fp);
-                loaded_files.push(ConfigFile::Hardware.filename().to_string());
-                Some(
-                    serde_json::from_value(val).map_err(|e| ConfigError::Decode {
-                        file: ConfigFile::Hardware.filename().into(),
-                        message: e.to_string(),
-                    })?,
-                )
-            }
-            None => None,
-        };
-
-        let macros: Option<MacrosConfig> = match self.load_file_json(ConfigFile::Macros)? {
-            Some((val, fp)) => {
-                fingerprints.insert(ConfigFile::Macros, fp);
-                loaded_files.push(ConfigFile::Macros.filename().to_string());
-                Some(
-                    serde_json::from_value(val).map_err(|e| ConfigError::Decode {
-                        file: ConfigFile::Macros.filename().into(),
-                        message: e.to_string(),
-                    })?,
-                )
-            }
-            None => None,
-        };
-
-        let print: Option<PrintConfig> = match self.load_file_json(ConfigFile::Print)? {
-            Some((val, fp)) => {
-                fingerprints.insert(ConfigFile::Print, fp);
-                loaded_files.push(ConfigFile::Print.filename().to_string());
-                Some(
-                    serde_json::from_value(val).map_err(|e| ConfigError::Decode {
-                        file: ConfigFile::Print.filename().into(),
-                        message: e.to_string(),
-                    })?,
-                )
-            }
-            None => None,
-        };
-
-        let maker: Option<MakerConfig> = match self.load_file_json(ConfigFile::Maker)? {
-            Some((val, fp)) => {
-                fingerprints.insert(ConfigFile::Maker, fp);
-                loaded_files.push(ConfigFile::Maker.filename().to_string());
-                Some(
-                    serde_json::from_value(val).map_err(|e| ConfigError::Decode {
-                        file: ConfigFile::Maker.filename().into(),
-                        message: e.to_string(),
-                    })?,
-                )
-            }
-            None => None,
-        };
-
-        let harness: Option<HarnessConfig> = match self.load_file_json(ConfigFile::Harness)? {
-            Some((val, fp)) => {
-                fingerprints.insert(ConfigFile::Harness, fp);
-                loaded_files.push(ConfigFile::Harness.filename().to_string());
-                Some(
-                    serde_json::from_value(val).map_err(|e| ConfigError::Decode {
-                        file: ConfigFile::Harness.filename().into(),
-                        message: e.to_string(),
-                    })?,
-                )
-            }
-            None => None,
-        };
-
-        let (mcp_policy, mcp_policy_valid) = match self.load_file_json(ConfigFile::McpPolicy)? {
-            Some((val, fp)) => {
-                fingerprints.insert(ConfigFile::McpPolicy, fp);
-                loaded_files.push(ConfigFile::McpPolicy.filename().to_string());
+                fingerprints.insert(policy_file.clone(), fp);
+                loaded_files.push(policy_file.filename());
                 let parsed: McpPolicyConfig =
                     serde_json::from_value(val).map_err(|e| ConfigError::Decode {
-                        file: ConfigFile::McpPolicy.filename().into(),
+                        file: policy_file.filename(),
                         message: e.to_string(),
                     })?;
                 (parsed, true)
@@ -365,13 +325,7 @@ impl ConfigStore {
                 owo,
                 theme,
                 hotkeys,
-                mux,
-                speak,
-                hardware,
-                macros,
-                print,
-                maker,
-                harness,
+                components,
                 helper_hotkeys,
                 helper_actions,
                 mcp_policy,
@@ -383,17 +337,18 @@ impl ConfigStore {
     }
 
     /// Loads `mcp-policy.toml` fail-closed: any missing, malformed, symlinked, or insecure-mode
-    /// file returns `(McpPolicyConfig::fail_closed_all_off(), Some(diagnostic))`.
+    /// file returns `(McpPolicyConfig::fail_closed_all_off(), false, Some(diagnostic))`.
     #[must_use]
     pub fn load_mcp_policy_fail_closed(&self) -> (McpPolicyConfig, bool, Option<ConfigDiagnostic>) {
-        match self.load_file_json(ConfigFile::McpPolicy) {
+        let policy_file = ConfigFile::mcp_policy();
+        match self.load_file_json(&policy_file) {
             Ok(Some((val, _fp))) => match serde_json::from_value::<McpPolicyConfig>(val) {
                 Ok(policy) => (policy, true, None),
                 Err(err) => (
                     McpPolicyConfig::fail_closed_all_off(),
                     false,
                     Some(ConfigDiagnostic {
-                        file: ConfigFile::McpPolicy.filename().into(),
+                        file: policy_file.filename(),
                         message: format!("fail-closed to off: decode error: {err}"),
                     }),
                 ),
@@ -402,7 +357,7 @@ impl ConfigStore {
                 McpPolicyConfig::fail_closed_all_off(),
                 false,
                 Some(ConfigDiagnostic {
-                    file: ConfigFile::McpPolicy.filename().into(),
+                    file: policy_file.filename(),
                     message: "mcp-policy.toml missing; failing closed to off".into(),
                 }),
             ),
@@ -410,7 +365,7 @@ impl ConfigStore {
                 McpPolicyConfig::fail_closed_all_off(),
                 false,
                 Some(ConfigDiagnostic {
-                    file: ConfigFile::McpPolicy.filename().into(),
+                    file: policy_file.filename(),
                     message: format!("fail-closed to off: {err}"),
                 }),
             ),
@@ -430,7 +385,7 @@ struct LkgState {
 /// Thread-safe Last-Known-Good `EffectiveConfig` store with fail-closed rollback.
 ///
 /// - On valid reload, swaps in the new `Arc<EffectiveConfig>`.
-/// - On corrupt/invalid TOML in `owo.toml` or product overlays, retains the Last-Known-Good
+/// - On corrupt/invalid TOML in `owo.toml` or component overlays, retains the Last-Known-Good
 ///   `Arc<EffectiveConfig>` and records a non-fatal diagnostic banner.
 /// - On missing, corrupt, symlinked, or insecure-mode `mcp-policy.toml`, immediately degrades
 ///   `mcp_policy` to `McpPolicyConfig::fail_closed_all_off()` so tampered policies can never stay active.
@@ -524,10 +479,11 @@ impl LkgConfigStore {
         }
 
         // Reload owo.toml (LKG retained on error).
-        match self.store.load_file_json(ConfigFile::Owo) {
+        let owo_file = ConfigFile::owo();
+        match self.store.load_file_json(&owo_file) {
             Ok(Some((val, fp))) => {
-                new_fps.insert(ConfigFile::Owo, fp);
-                loaded_files.push(ConfigFile::Owo.filename().to_string());
+                new_fps.insert(owo_file.clone(), fp);
+                loaded_files.push(owo_file.filename());
                 match serde_json::from_value::<OwoConfig>(val) {
                     Ok(owo) => match resolve_profile(&owo, profile_override.as_deref()) {
                         Ok((active_profile, theme, hotkeys, resolved_mcp_profile)) => {
@@ -538,12 +494,12 @@ impl LkgConfigStore {
                             next.owo = owo;
                         }
                         Err(err) => diagnostics.push(ConfigDiagnostic {
-                            file: ConfigFile::Owo.filename().into(),
+                            file: owo_file.filename(),
                             message: format!("retaining LKG: {err}"),
                         }),
                     },
                     Err(err) => diagnostics.push(ConfigDiagnostic {
-                        file: ConfigFile::Owo.filename().into(),
+                        file: owo_file.filename(),
                         message: format!("retaining LKG: {err}"),
                     }),
                 }
@@ -558,151 +514,54 @@ impl LkgConfigStore {
             }
             Err(err) => {
                 diagnostics.push(ConfigDiagnostic {
-                    file: ConfigFile::Owo.filename().into(),
+                    file: owo_file.filename(),
                     message: format!("retaining LKG: {err}"),
                 });
             }
         }
 
-        // Reload optional overlays (LKG retained on error; None when absent).
-        match self.store.load_file_json(ConfigFile::Mux) {
-            Ok(Some((val, fp))) => {
-                new_fps.insert(ConfigFile::Mux, fp);
-                loaded_files.push(ConfigFile::Mux.filename().to_string());
-                match serde_json::from_value::<MuxConfig>(val) {
-                    Ok(cfg) => next.mux = Some(cfg),
-                    Err(err) => diagnostics.push(ConfigDiagnostic {
-                        file: ConfigFile::Mux.filename().into(),
-                        message: format!("retaining LKG: {err}"),
-                    }),
-                }
+        // Reload all open-world component overlays (present on disk or previously loaded).
+        let mut candidate_ids: BTreeSet<String> = next.components.keys().cloned().collect();
+        for file in discover_config_files_in_dir(self.store.dir()) {
+            if let Some(id) = file.component_id() {
+                candidate_ids.insert(id.to_string());
             }
-            Ok(None) => next.mux = None,
-            Err(err) => diagnostics.push(ConfigDiagnostic {
-                file: ConfigFile::Mux.filename().into(),
-                message: format!("retaining LKG: {err}"),
-            }),
         }
 
-        match self.store.load_file_json(ConfigFile::Speak) {
-            Ok(Some((val, fp))) => {
-                new_fps.insert(ConfigFile::Speak, fp);
-                loaded_files.push(ConfigFile::Speak.filename().to_string());
-                match serde_json::from_value::<SpeakConfig>(val) {
-                    Ok(cfg) => next.speak = Some(cfg),
-                    Err(err) => diagnostics.push(ConfigDiagnostic {
-                        file: ConfigFile::Speak.filename().into(),
+        for id in candidate_ids {
+            let Some(file) = ConfigFile::component(id.clone()) else {
+                continue;
+            };
+            match self.store.load_file_json(&file) {
+                Ok(Some((val, fp))) => {
+                    new_fps.insert(file.clone(), fp);
+                    loaded_files.push(file.filename());
+                    next.components.insert(id, val);
+                }
+                Ok(None) => {
+                    next.components.remove(&id);
+                }
+                Err(err) => {
+                    if let Some(prev_fp) = prev_fps.get(&file) {
+                        new_fps.insert(file.clone(), prev_fp.clone());
+                    }
+                    if next.components.contains_key(&id) {
+                        loaded_files.push(file.filename());
+                    }
+                    diagnostics.push(ConfigDiagnostic {
+                        file: file.filename(),
                         message: format!("retaining LKG: {err}"),
-                    }),
+                    });
                 }
             }
-            Ok(None) => next.speak = None,
-            Err(err) => diagnostics.push(ConfigDiagnostic {
-                file: ConfigFile::Speak.filename().into(),
-                message: format!("retaining LKG: {err}"),
-            }),
-        }
-
-        match self.store.load_file_json(ConfigFile::Hardware) {
-            Ok(Some((val, fp))) => {
-                new_fps.insert(ConfigFile::Hardware, fp);
-                loaded_files.push(ConfigFile::Hardware.filename().to_string());
-                match serde_json::from_value::<HardwareConfig>(val) {
-                    Ok(cfg) => next.hardware = Some(cfg),
-                    Err(err) => diagnostics.push(ConfigDiagnostic {
-                        file: ConfigFile::Hardware.filename().into(),
-                        message: format!("retaining LKG: {err}"),
-                    }),
-                }
-            }
-            Ok(None) => next.hardware = None,
-            Err(err) => diagnostics.push(ConfigDiagnostic {
-                file: ConfigFile::Hardware.filename().into(),
-                message: format!("retaining LKG: {err}"),
-            }),
-        }
-
-        match self.store.load_file_json(ConfigFile::Macros) {
-            Ok(Some((val, fp))) => {
-                new_fps.insert(ConfigFile::Macros, fp);
-                loaded_files.push(ConfigFile::Macros.filename().to_string());
-                match serde_json::from_value::<MacrosConfig>(val) {
-                    Ok(cfg) => next.macros = Some(cfg),
-                    Err(err) => diagnostics.push(ConfigDiagnostic {
-                        file: ConfigFile::Macros.filename().into(),
-                        message: format!("retaining LKG: {err}"),
-                    }),
-                }
-            }
-            Ok(None) => next.macros = None,
-            Err(err) => diagnostics.push(ConfigDiagnostic {
-                file: ConfigFile::Macros.filename().into(),
-                message: format!("retaining LKG: {err}"),
-            }),
-        }
-
-        match self.store.load_file_json(ConfigFile::Print) {
-            Ok(Some((val, fp))) => {
-                new_fps.insert(ConfigFile::Print, fp);
-                loaded_files.push(ConfigFile::Print.filename().to_string());
-                match serde_json::from_value::<PrintConfig>(val) {
-                    Ok(cfg) => next.print = Some(cfg),
-                    Err(err) => diagnostics.push(ConfigDiagnostic {
-                        file: ConfigFile::Print.filename().into(),
-                        message: format!("retaining LKG: {err}"),
-                    }),
-                }
-            }
-            Ok(None) => next.print = None,
-            Err(err) => diagnostics.push(ConfigDiagnostic {
-                file: ConfigFile::Print.filename().into(),
-                message: format!("retaining LKG: {err}"),
-            }),
-        }
-
-        match self.store.load_file_json(ConfigFile::Maker) {
-            Ok(Some((val, fp))) => {
-                new_fps.insert(ConfigFile::Maker, fp);
-                loaded_files.push(ConfigFile::Maker.filename().to_string());
-                match serde_json::from_value::<MakerConfig>(val) {
-                    Ok(cfg) => next.maker = Some(cfg),
-                    Err(err) => diagnostics.push(ConfigDiagnostic {
-                        file: ConfigFile::Maker.filename().into(),
-                        message: format!("retaining LKG: {err}"),
-                    }),
-                }
-            }
-            Ok(None) => next.maker = None,
-            Err(err) => diagnostics.push(ConfigDiagnostic {
-                file: ConfigFile::Maker.filename().into(),
-                message: format!("retaining LKG: {err}"),
-            }),
-        }
-
-        match self.store.load_file_json(ConfigFile::Harness) {
-            Ok(Some((val, fp))) => {
-                new_fps.insert(ConfigFile::Harness, fp);
-                loaded_files.push(ConfigFile::Harness.filename().to_string());
-                match serde_json::from_value::<HarnessConfig>(val) {
-                    Ok(cfg) => next.harness = Some(cfg),
-                    Err(err) => diagnostics.push(ConfigDiagnostic {
-                        file: ConfigFile::Harness.filename().into(),
-                        message: format!("retaining LKG: {err}"),
-                    }),
-                }
-            }
-            Ok(None) => next.harness = None,
-            Err(err) => diagnostics.push(ConfigDiagnostic {
-                file: ConfigFile::Harness.filename().into(),
-                message: format!("retaining LKG: {err}"),
-            }),
         }
 
         // Reload mcp-policy.toml strictly FAIL-CLOSED (never retains permissive policy if invalid/tampered).
-        match self.store.load_file_json(ConfigFile::McpPolicy) {
+        let policy_file = ConfigFile::mcp_policy();
+        match self.store.load_file_json(&policy_file) {
             Ok(Some((val, fp))) => {
-                new_fps.insert(ConfigFile::McpPolicy, fp);
-                loaded_files.push(ConfigFile::McpPolicy.filename().to_string());
+                new_fps.insert(policy_file.clone(), fp);
+                loaded_files.push(policy_file.filename());
                 match serde_json::from_value::<McpPolicyConfig>(val) {
                     Ok(policy) => {
                         next.mcp_policy = policy;
@@ -712,7 +571,7 @@ impl LkgConfigStore {
                         next.mcp_policy = McpPolicyConfig::fail_closed_all_off();
                         next.mcp_policy_valid = false;
                         diagnostics.push(ConfigDiagnostic {
-                            file: ConfigFile::McpPolicy.filename().into(),
+                            file: policy_file.filename(),
                             message: format!("fail-closed to off: {err}"),
                         });
                     }
@@ -726,18 +585,22 @@ impl LkgConfigStore {
                 next.mcp_policy = McpPolicyConfig::fail_closed_all_off();
                 next.mcp_policy_valid = false;
                 diagnostics.push(ConfigDiagnostic {
-                    file: ConfigFile::McpPolicy.filename().into(),
+                    file: policy_file.filename(),
                     message: format!("fail-closed to off: {err}"),
                 });
             }
         }
 
-        // Reload OwO Helper JSON files (LKG retained on error; None when absent).
+        // Reload legacy OwO Helper JSON files (read-only 1-release fallback + migration warning).
         match read_helper_hotkeys(self.store.dir()) {
             Ok(Some((cfg, fp))) => {
                 new_helper_hotkeys_fp = Some(fp);
                 loaded_files.push(HELPER_HOTKEYS_FILENAME.to_string());
                 next.helper_hotkeys = Some(cfg);
+                diagnostics.push(ConfigDiagnostic {
+                    file: HELPER_HOTKEYS_FILENAME.into(),
+                    message: "deprecated legacy JSON file loaded read-only; migrate bindings to macros.toml / owo.toml".into(),
+                });
             }
             Ok(None) => next.helper_hotkeys = None,
             Err(err) => {
@@ -757,6 +620,10 @@ impl LkgConfigStore {
                 new_helper_actions_fp = Some(fp);
                 loaded_files.push(HELPER_ACTIONS_FILENAME.to_string());
                 next.helper_actions = Some(entries);
+                diagnostics.push(ConfigDiagnostic {
+                    file: HELPER_ACTIONS_FILENAME.into(),
+                    message: "deprecated legacy JSON file loaded read-only; migrate actions to macros.toml".into(),
+                });
             }
             Ok(None) => next.helper_actions = None,
             Err(err) => {

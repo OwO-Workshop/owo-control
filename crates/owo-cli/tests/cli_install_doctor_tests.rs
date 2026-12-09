@@ -9,7 +9,7 @@ use owo_cli::install::{
     InstallOptions, InstallPaths, SystemOps, UninstallOptions, lookup_component, run_install,
     run_uninstall,
 };
-use owo_cli::ui_approvals::ALLOWED_COMPONENTS;
+use owo_cli::ui_approvals::allowed_components;
 
 fn make_temp_root(tag: &str) -> PathBuf {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -156,9 +156,9 @@ impl SystemOps for RecordingOps {
 
 #[test]
 fn component_catalog_covers_all_allowed_components_and_rejects_unknown() {
-    for name in ALLOWED_COMPONENTS {
+    for name in allowed_components() {
         assert!(
-            lookup_component(name).is_some(),
+            lookup_component(&name).is_some(),
             "missing component spec for {name}"
         );
     }

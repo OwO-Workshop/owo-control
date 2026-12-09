@@ -66,7 +66,7 @@ impl SpeakTestEnv {
 
     fn write_mcp_policy(&self, toml_body: &str) -> Result<(), Box<dyn Error>> {
         write_atomic_secure(
-            &ConfigFile::McpPolicy.path_in(&self.config_dir),
+            &ConfigFile::mcp_policy().path_in(&self.config_dir),
             toml_body.as_bytes(),
         )?;
         Ok(())
@@ -271,7 +271,7 @@ fn speak_config_set_canonical_v1_keys_writes_0600_toml_and_surfaces_in_get_confi
         assert_eq!(status, 200, "set {key}={value} failed: {body}");
     }
 
-    let speak_toml_path = ConfigFile::Speak.path_in(&env.config_dir);
+    let speak_toml_path = ConfigFile::Component("speak".into()).path_in(&env.config_dir);
     let mode = fs::metadata(&speak_toml_path)?.permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "speak.toml must be written with 0600 mode");
 

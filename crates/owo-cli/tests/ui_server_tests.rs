@@ -530,7 +530,7 @@ fn loopback_server_enforces_auth_origin_host_csp_and_roundtrips_api_and_approval
     assert_eq!(r_confirm.json()?["approval"]["status"], json!("approved"));
 
     // Verify mcp-policy.toml was atomically written at 0600!
-    let pol_path = ConfigFile::McpPolicy.path_in(&env.config_dir);
+    let pol_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     assert!(pol_path.is_file());
     let mode = fs::symlink_metadata(&pol_path)?.permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
@@ -553,7 +553,7 @@ fn loopback_server_enforces_auth_origin_host_csp_and_roundtrips_api_and_approval
 fn unix_socket_server_serves_0600_getpeereid_with_zero_tcp_ports() -> Result<(), Box<dyn Error>> {
     let env = ShortEnv::new("ux")?;
     write_atomic_secure(
-        &ConfigFile::Owo.path_in(&env.config_dir),
+        &ConfigFile::owo().path_in(&env.config_dir),
         b"schema_version = 1\n[theme]\npreset = \"tokyo_night\"\n",
     )?;
     let sock_path = env.runtime_dir.join("ui.sock");
@@ -748,7 +748,7 @@ fn spawn_fake_mux(
 
 fn point_mux_toml_at(env: &ShortEnv, sock: &Path) -> Result<(), Box<dyn Error>> {
     write_atomic_secure(
-        &ConfigFile::Mux.path_in(&env.config_dir),
+        &ConfigFile::Component("mux".into()).path_in(&env.config_dir),
         format!("[mcp]\nsocket_path = \"{}\"\n", sock.display()).as_bytes(),
     )?;
     Ok(())
@@ -1610,7 +1610,11 @@ fn mux_apps_api_crud_round_trip_over_loopback_and_unix_with_strict_csp()
         ),
     )?;
     assert_eq!(r_bad.status, 400);
-    assert!(!ConfigFile::Mux.path_in(&env.config_dir).exists());
+    assert!(
+        !ConfigFile::Component("mux".into())
+            .path_in(&env.config_dir)
+            .exists()
+    );
 
     // Valid POST /api/mux/apps/set writes 0600 mux.toml
     let set_body = serde_json::to_string(&json!({
@@ -1631,7 +1635,7 @@ fn mux_apps_api_crud_round_trip_over_loopback_and_unix_with_strict_csp()
         ),
     )?;
     assert_eq!(r_set.status, 200);
-    let mux_path = ConfigFile::Mux.path_in(&env.config_dir);
+    let mux_path = ConfigFile::Component("mux".into()).path_in(&env.config_dir);
     assert_eq!(
         fs::symlink_metadata(&mux_path)?.permissions().mode() & 0o777,
         0o600
@@ -1825,7 +1829,7 @@ impl ServiceHandler for FakeSpeakService {
 
 fn write_test_mcp_policy(env: &ShortEnv, toml_body: &str) -> Result<(), Box<dyn Error>> {
     write_atomic_secure(
-        &ConfigFile::McpPolicy.path_in(&env.config_dir),
+        &ConfigFile::mcp_policy().path_in(&env.config_dir),
         toml_body.as_bytes(),
     )?;
     Ok(())
@@ -2352,7 +2356,7 @@ fn mux_apps_approval_stage_via_ui_api_shows_replaced_and_removed_command()
 -> Result<(), Box<dyn Error>> {
     let env = ShortEnv::new("mr")?;
     write_atomic_secure(
-        &ConfigFile::Mux.path_in(&env.config_dir),
+        &ConfigFile::Component("mux".into()).path_in(&env.config_dir),
         br#"schema_version = 1
 
 [mux.apps.editor]
@@ -2775,7 +2779,7 @@ fn workspace_presets_save_and_launch_forward_to_mux_control_socket() -> Result<(
     let env = ShortEnv::new("wsrpc")?;
     let sock = env.runtime_dir.join("mux-control.sock");
     write_atomic_secure(
-        &ConfigFile::Mux.path_in(&env.config_dir),
+        &ConfigFile::Component("mux".into()).path_in(&env.config_dir),
         format!("[mcp]\nsocket_path = \"{}\"\n", sock.display()).as_bytes(),
     )?;
     let state = env.ui_state();
@@ -2887,7 +2891,7 @@ fn console_api_enforces_ui_guard_policy_rule036_redaction_and_pillar5_approvals(
 -> Result<(), Box<dyn Error>> {
     let env = ShortEnv::new("conapi")?;
     write_atomic_secure(
-        &ConfigFile::McpPolicy.path_in(&env.config_dir),
+        &ConfigFile::mcp_policy().path_in(&env.config_dir),
         br#"
 schema_version = 1
 default_action = "off"
