@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, CommandInvokeParams, CommandInvokeResult, CommandSpec,
-    FleetHealthStatus, HealthGetParams, HealthGetResult, ProductAbilitiesRecord,
-    is_valid_approval_id, is_valid_command_name, is_valid_service_id,
+    HealthGetParams, ProductAbilitiesRecord, is_valid_approval_id, is_valid_command_name,
+    is_valid_service_id,
 };
 use serde_json::{Map, Value};
 
@@ -449,7 +449,14 @@ fn current_uid() -> u32 {
 
 fn format_invoke_output(res: &CommandInvokeResult, as_json: bool) -> Result<String, String> {
     if as_json {
-        let text = serde_json::to_string_pretty(res).map_err(|e| e.to_string())?;
+        let mut obj = Map::new();
+        obj.insert("command".into(), Value::String(res.command.clone()));
+        obj.insert("service_id".into(), Value::String(res.service_id.clone()));
+        if let Some(ms) = res.duration_ms {
+            obj.insert("duration_ms".into(), Value::from(ms));
+        }
+        obj.insert("output".into(), Value::Object(res.output.clone()));
+        let text = serde_json::to_string_pretty(&obj).map_err(|e| e.to_string())?;
         return Ok(format!("{text}\n"));
     }
 
@@ -498,32 +505,41 @@ fn render_abilities_text(res: &AbilitiesGetResult) -> String {
     out
 }
 
-fn render_health_text(res: &HealthGetResult) -> String {
+fn render_health_text(res: &Map<String, Value>) -> String {
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "owod: {:?} (uptime {}s)",
-        res.daemon_status, res.daemon_uptime_secs
-    );
-    if res.services.is_empty() {
+    let daemon_status = res
+        .get("daemon_status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let daemon_uptime = res
+        .get("daemon_uptime_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let _ = writeln!(out, "owod: {daemon_status} (uptime {daemon_uptime}s)");
+    let services = res
+        .get("services")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if services.is_empty() {
         let _ = writeln!(out, "services: (none)");
         return out;
     }
-    for svc in &res.services {
-        let st = match svc.status {
-            FleetHealthStatus::Starting => "starting",
-            FleetHealthStatus::Healthy => "healthy",
-            FleetHealthStatus::Degraded => "degraded",
-            FleetHealthStatus::Error => "error",
-            FleetHealthStatus::Stopping => "stopping",
-            FleetHealthStatus::Offline => "offline",
-            _ => "unknown",
-        };
-        let _ = writeln!(
-            out,
-            "  {:<12} {:<10} v{} (uptime {}s)",
-            svc.service_id, st, svc.version, svc.uptime_secs
-        );
+    for svc in services {
+        let id = svc
+            .get("service_id")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let st = svc
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let ver = svc
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let up = svc.get("uptime_secs").and_then(Value::as_u64).unwrap_or(0);
+        let _ = writeln!(out, "  {id:<12} {st:<10} v{ver} (uptime {up}s)");
     }
     out
 }

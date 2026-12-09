@@ -385,11 +385,12 @@ pub fn parse_action_args(
         }
     };
 
-    // RULE-036: scan final JSON arguments for secrets before IPC.
-    if let Err(secret_err) =
-        scan_json_for_secrets("cli.arguments", &Value::Object(arguments.clone()))
-    {
-        return Err(format!("SECRET_REJECTED: {secret_err}"));
+    // RULE-036: scan final JSON arguments for secrets before IPC (never echo matched text).
+    if scan_json_for_secrets("cli.arguments", &Value::Object(arguments.clone())).is_err() {
+        return Err(
+            "SECRET_REJECTED: arguments contain a disallowed secret or credential pattern. Remove sensitive values before retrying."
+                .into(),
+        );
     }
 
     Ok(ParsedActionArgs::Invoke { arguments, options })
@@ -678,15 +679,6 @@ fn validate_string_constraints(
         return Err(format!(
             "{label} length {char_len} exceeds maxLength {max_len}"
         ));
-    }
-    if let Some(pat) = schema.get("pattern").and_then(Value::as_str) {
-        let re = regex_lite::Regex::new(pat)
-            .map_err(|e| format!("{label} schema has invalid regex pattern '{pat}': {e}"))?;
-        if !re.is_match(val) {
-            return Err(format!(
-                "{label} value '{val}' does not match pattern '{pat}'"
-            ));
-        }
     }
     Ok(())
 }

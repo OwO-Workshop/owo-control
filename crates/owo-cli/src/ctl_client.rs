@@ -15,13 +15,12 @@ use owo_config::{
 };
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, AbilityManifest, ClientIdentity, CommandInvokeParams,
-    CommandInvokeResult, CommandSpec, CtlClient, CtlError, ErrorCode, FleetHealthEntry,
-    FleetHealthStatus, HealthGetParams, HealthGetResult, HelloParams, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, ProductAbilitiesRecord, RiskTier,
-    ServiceHealthStatus, UpdateDrainParams, is_valid_service_id, resolve_socket_path,
+    CommandInvokeResult, CommandSpec, CtlClient, CtlError, ErrorCode, HealthGetParams, HelloParams,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, ProductAbilitiesRecord, RiskTier,
+    is_valid_service_id, resolve_socket_path,
 };
 use owo_ipc::{HealthStatus, RpcClient, ServiceDescribeResult, ServiceToolDef};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::discovery::{
     SOCKET_PROBE_TIMEOUT, collect_service_sockets, discover_app_bundles, probe_socket,
@@ -160,15 +159,16 @@ pub fn connect_owod(cfg: &OwodClientConfig) -> OwodOutcome<CtlClient<UnixStream>
 
     if hello_res.daemon_version != cfg.expected_version {
         // Version mismatch self-heal (`OWOD.md` §4.3 rule 5): send `update.drain` and retry once.
-        let drain = UpdateDrainParams {
-            target_version: cfg.expected_version.clone(),
-            deadline_ms: Some(VERSION_HEAL_DRAIN_DEADLINE_MS),
-            timeout_ms: None,
-            force: None,
-        };
-        if let Ok(Value::Object(params)) = serde_json::to_value(&drain) {
-            let _ = client.call("update.drain", params);
-        }
+        let mut params = Map::new();
+        params.insert(
+            "target_version".into(),
+            Value::String(cfg.expected_version.clone()),
+        );
+        params.insert(
+            "deadline_ms".into(),
+            Value::from(VERSION_HEAL_DRAIN_DEADLINE_MS),
+        );
+        let _ = client.call("update.drain", params);
         drop(client);
         if !cfg.version_heal_retry_delay.is_zero() {
             thread::sleep(cfg.version_heal_retry_delay);
@@ -210,14 +210,13 @@ pub fn owod_abilities_get(
         OwodOutcome::Fallback(r) => return OwodOutcome::Fallback(r),
         OwodOutcome::FailClosed(e) => return OwodOutcome::FailClosed(e),
     };
-    let Value::Object(map) = (match serde_json::to_value(params) {
-        Ok(v) => v,
-        Err(e) => return OwodOutcome::FailClosed(CtlError::InvalidParams(e.to_string())),
-    }) else {
-        return OwodOutcome::FailClosed(CtlError::InvalidParams(
-            "abilities.get params did not serialize to object".into(),
-        ));
-    };
+    let mut map = Map::new();
+    if let Some(ref sid) = params.service_id {
+        map.insert("service_id".into(), Value::String(sid.clone()));
+    }
+    if params.include_offline {
+        map.insert("include_offline".into(), Value::Bool(true));
+    }
     match client.call("abilities.get", map) {
         Ok(res_map) => match serde_json::from_value::<AbilitiesGetResult>(Value::Object(res_map)) {
             Ok(parsed) => OwodOutcome::Ok(parsed),
@@ -229,31 +228,25 @@ pub fn owod_abilities_get(
     }
 }
 
-/// Calls `health.get` on `owod.sock`.
+/// Calls `health.get` on `owod.sock`, returning the wire JSON object directly.
 pub fn owod_health_get(
     cfg: &OwodClientConfig,
     params: &HealthGetParams,
-) -> OwodOutcome<HealthGetResult> {
+) -> OwodOutcome<Map<String, Value>> {
     let mut client = match connect_owod(cfg) {
         OwodOutcome::Ok(c) => c,
         OwodOutcome::Fallback(r) => return OwodOutcome::Fallback(r),
         OwodOutcome::FailClosed(e) => return OwodOutcome::FailClosed(e),
     };
-    let Value::Object(map) = (match serde_json::to_value(params) {
-        Ok(v) => v,
-        Err(e) => return OwodOutcome::FailClosed(CtlError::InvalidParams(e.to_string())),
-    }) else {
-        return OwodOutcome::FailClosed(CtlError::InvalidParams(
-            "health.get params did not serialize to object".into(),
-        ));
-    };
+    let mut map = Map::new();
+    if let Some(ref sid) = params.service_id {
+        map.insert("service_id".into(), Value::String(sid.clone()));
+    }
+    if params.probe_live {
+        map.insert("probe_live".into(), Value::Bool(true));
+    }
     match client.call("health.get", map) {
-        Ok(res_map) => match serde_json::from_value::<HealthGetResult>(Value::Object(res_map)) {
-            Ok(parsed) => OwodOutcome::Ok(parsed),
-            Err(e) => OwodOutcome::FailClosed(CtlError::InvalidFrame(format!(
-                "invalid health.get result: {e}"
-            ))),
-        },
+        Ok(res_map) => OwodOutcome::Ok(res_map),
         Err(err) => classify_ctl_error(err),
     }
 }
@@ -271,22 +264,38 @@ pub fn owod_command_invoke(
         OwodOutcome::Fallback(r) => return OwodOutcome::Fallback(r),
         OwodOutcome::FailClosed(e) => return OwodOutcome::FailClosed(e),
     };
-    let Value::Object(map) = (match serde_json::to_value(params) {
-        Ok(v) => v,
-        Err(e) => return OwodOutcome::FailClosed(CtlError::InvalidParams(e.to_string())),
-    }) else {
-        return OwodOutcome::FailClosed(CtlError::InvalidParams(
-            "command.invoke params did not serialize to object".into(),
-        ));
-    };
+    let mut map = Map::new();
+    map.insert("command".into(), Value::String(params.command.clone()));
+    map.insert("arguments".into(), Value::Object(params.arguments.clone()));
+    if let Some(ms) = params.timeout_ms {
+        map.insert("timeout_ms".into(), Value::from(ms));
+    }
+    if let Some(ref tok) = params.approval_token {
+        map.insert("approval_token".into(), Value::String(tok.clone()));
+    }
     match client.call("command.invoke", map) {
-        Ok(res_map) => {
-            match serde_json::from_value::<CommandInvokeResult>(Value::Object(res_map)) {
-                Ok(parsed) => OwodOutcome::Ok(parsed),
-                Err(e) => OwodOutcome::FailClosed(CtlError::InvalidFrame(format!(
-                    "invalid command.invoke result: {e}"
-                ))),
-            }
+        Ok(mut res_map) => {
+            let command = res_map
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or(&params.command)
+                .to_string();
+            let service_id = res_map
+                .get("service_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let duration_ms = res_map.get("duration_ms").and_then(Value::as_u64);
+            let output = match res_map.remove("output") {
+                Some(Value::Object(obj)) => obj,
+                _ => Map::new(),
+            };
+            OwodOutcome::Ok(CommandInvokeResult {
+                command,
+                service_id,
+                duration_ms,
+                output,
+            })
         }
         Err(err) => classify_ctl_error(err),
     }
@@ -304,7 +313,8 @@ pub fn read_cached_ability(runtime_dir: &Path, service_id: &str) -> Option<Produ
         .join("abilities")
         .join(format!("{service_id}.json"));
     let (raw, _fp) = read_secure_string(&path).ok()?;
-    let mut record: ProductAbilitiesRecord = serde_json::from_str(&raw).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let mut record: ProductAbilitiesRecord = serde_json::from_value(val).ok()?;
     if record.service_id != service_id {
         return None;
     }
@@ -330,7 +340,10 @@ pub fn read_all_cached_abilities(runtime_dir: &Path) -> Vec<ProductAbilitiesReco
         let Ok((raw, _fp)) = read_secure_string(&path) else {
             continue;
         };
-        let Ok(mut record) = serde_json::from_str::<ProductAbilitiesRecord>(&raw) else {
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Ok(mut record) = serde_json::from_value::<ProductAbilitiesRecord>(val) else {
             continue;
         };
         record.online = false;
@@ -461,7 +474,7 @@ pub fn fallback_health(
     runtime_dir: &Path,
     app_dirs: &[PathBuf],
     service_filter: Option<&str>,
-) -> HealthGetResult {
+) -> Map<String, Value> {
     let apps = discover_app_bundles(app_dirs);
     let sockets = collect_service_sockets(config_dir, runtime_dir, &apps);
     let cached_ids: std::collections::BTreeSet<String> = read_all_cached_abilities(runtime_dir)
@@ -482,33 +495,30 @@ pub fn fallback_health(
         }
         let (status, version, uptime_secs) = if let Some(h) = probe.health {
             let st = match h.status {
-                HealthStatus::Ok => FleetHealthStatus::Healthy,
-                HealthStatus::Degraded => FleetHealthStatus::Degraded,
-                HealthStatus::Error => FleetHealthStatus::Error,
+                HealthStatus::Ok => "healthy",
+                HealthStatus::Degraded => "degraded",
+                HealthStatus::Error => "error",
             };
             (st, h.version, h.uptime_secs)
         } else if let Some(p) = probe.ping {
-            (FleetHealthStatus::Healthy, p.version, 0)
+            ("healthy", p.version, 0)
         } else {
-            (FleetHealthStatus::Offline, "unknown".to_string(), 0)
+            ("offline", "unknown".to_string(), 0)
         };
-        services.push(FleetHealthEntry {
-            service_id: svc,
-            status,
-            version,
-            uptime_secs,
-            heartbeat_age_ms: None,
-            ui_hang_count: None,
-            subsystems: Vec::new(),
-            last_error: None,
-        });
+        services.push(json!({
+            "service_id": svc,
+            "status": status,
+            "version": version,
+            "uptime_secs": uptime_secs,
+            "subsystems": [],
+        }));
     }
 
-    HealthGetResult {
-        daemon_status: ServiceHealthStatus::Stopping,
-        daemon_uptime_secs: 0,
-        services,
-    }
+    let mut out = Map::new();
+    out.insert("daemon_status".into(), Value::String("stopping".into()));
+    out.insert("daemon_uptime_secs".into(), Value::from(0u64));
+    out.insert("services".into(), Value::Array(services));
+    out
 }
 
 /// Pillar 1 standalone fallback for `command.invoke` over direct `0600` `control.sock`,
@@ -526,10 +536,11 @@ pub fn fallback_invoke(
     timeout: Duration,
 ) -> Result<CommandInvokeResult, String> {
     let args_val = Value::Object(arguments.clone());
-    if let Err(secret_err) = scan_json_for_secrets("command.invoke.arguments", &args_val) {
-        return Err(format!(
-            "SECRET_REJECTED: {secret_err}\nRemove credentials or secret tokens from arguments before retrying."
-        ));
+    if scan_json_for_secrets("command.invoke.arguments", &args_val).is_err() {
+        return Err(
+            "SECRET_REJECTED: arguments contain a disallowed secret or credential pattern.\nRemove credentials or secret tokens from arguments before retrying."
+                .into(),
+        );
     }
 
     let apps = discover_app_bundles(app_dirs);
@@ -668,13 +679,12 @@ pub fn fallback_invoke(
         output.insert("content".into(), Value::Array(texts));
     }
 
-    // RULE-036: scan response before returning.
-    if let Err(secret_err) =
-        scan_json_for_secrets("command.invoke.output", &Value::Object(output.clone()))
-    {
-        return Err(format!(
-            "SECRET_REJECTED: response contained secret ({secret_err})"
-        ));
+    // RULE-036: scan response before returning (never echo matched text).
+    if scan_json_for_secrets("command.invoke.output", &Value::Object(output.clone())).is_err() {
+        return Err(
+            "SECRET_REJECTED: service response contained a disallowed secret or credential pattern."
+                .into(),
+        );
     }
 
     Ok(CommandInvokeResult {

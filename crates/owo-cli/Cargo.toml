@@ -20,7 +20,6 @@ libc.workspace = true
 owo-config.workspace = true
 owo-ctl.workspace = true
 owo-ipc.workspace = true
-regex-lite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

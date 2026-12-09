@@ -109,7 +109,6 @@ dependencies = [
  "owo-config",
  "owo-ctl",
  "owo-ipc",
- "regex-lite",
  "serde",
  "serde_json",
  "thiserror",
