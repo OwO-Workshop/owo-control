@@ -2,6 +2,7 @@ use std::io::{self, BufReader};
 use std::process::ExitCode;
 
 use owo_cli::config_cmd::run_config_command;
+use owo_cli::ctl_client::OwodClientConfig;
 use owo_cli::daemon::run_daemon_command;
 use owo_cli::discovery::default_app_search_dirs;
 use owo_cli::doctor::run_doctor_command;
@@ -17,6 +18,7 @@ use owo_cli::one_cli::{
 use owo_cli::setup::{
     parse_setup_options, render_setup_text, run_setup, run_update_command, setup_usage,
 };
+use owo_cli::state_cmd::run_state_command;
 use owo_cli::status::{build_status_report, render_status_text};
 use owo_cli::ui_http::run_ui_command;
 use owo_config::{default_app_support_dir, default_config_dir};
@@ -41,6 +43,7 @@ Usage:\n\
   owo run <service>.<command> [--args '<json>'] [--approval-token <apr_...>] [--timeout-ms <n>] [--json]\n\
   owo daemon <install|uninstall|status|restart|drain> [options...]\n\
   owo monitor [args...]\n\
+  owo state <get|list|watch|query> [args...]\n\
   owo status [--json]\n\
   owo config <get|set|profile|validate|export-env> [args...]\n\
   owo ui [<surface>[/<path>]] [--detach] [--json] [--browser] [--no-open] [--idle-timeout-secs <n>]\n\
@@ -183,6 +186,12 @@ fn run() -> Result<(), String> {
         "monitor" => run_monitor_command(rest),
         "daemon" => {
             let out = run_daemon_command(rest)?;
+            print!("{out}");
+            Ok(())
+        }
+        "state" => {
+            let cfg = OwodClientConfig::from_defaults()?;
+            let out = run_state_command(&cfg, rest)?;
             print!("{out}");
             Ok(())
         }

@@ -17,8 +17,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use owo_config::{
-    ColdStartKind, DiscoveredManifest, ManifestSourceKind, discover_component_manifests,
-    ensure_secure_dir, validate_no_traversal,
+    ColdStartKind, DiscoveredManifest, ManifestSourceKind, default_component_share_dirs,
+    discover_component_manifests, discover_component_manifests_in_dirs, ensure_secure_dir,
+    validate_no_traversal,
 };
 use serde::Serialize;
 
@@ -249,6 +250,25 @@ fn builtin_component_specs() -> Vec<ComponentSpec> {
     ]
 }
 
+/// Returns all known component specs discovered from explicit manifest share/app directories,
+/// overlaid on top of built-in `owo-control` + offline install fallbacks (manifests win).
+#[must_use]
+pub fn known_component_specs_in(
+    share_dirs: &[PathBuf],
+    app_dirs: &[PathBuf],
+    require_signed: bool,
+) -> Vec<ComponentSpec> {
+    let mut by_id: BTreeMap<String, ComponentSpec> = builtin_component_specs()
+        .into_iter()
+        .map(|s| (s.id.clone(), s))
+        .collect();
+    for discovered in discover_component_manifests_in_dirs(share_dirs, app_dirs, require_signed) {
+        let spec = ComponentSpec::from_manifest(&discovered);
+        by_id.insert(spec.id.clone(), spec);
+    }
+    by_id.into_values().collect()
+}
+
 /// Returns all known component specs: built-in `owo-control` + offline install fallbacks,
 /// overlaid with any dynamically discovered signed drop-in manifests (manifests win).
 #[must_use]
@@ -262,6 +282,22 @@ pub fn known_component_specs() -> Vec<ComponentSpec> {
         by_id.insert(spec.id.clone(), spec);
     }
     by_id.into_values().collect()
+}
+
+/// Looks up a component by name (`owo-<service_id>` or `<service_id>`) using explicit manifest dirs.
+#[must_use]
+pub fn lookup_component_in(
+    name: &str,
+    share_dirs: &[PathBuf],
+    app_dirs: &[PathBuf],
+    require_signed: bool,
+) -> Option<ComponentSpec> {
+    if name.is_empty() || name.contains('/') || name.contains("..") {
+        return None;
+    }
+    known_component_specs_in(share_dirs, app_dirs, require_signed)
+        .into_iter()
+        .find(|spec| spec.id == name || spec.id.strip_prefix("owo-") == Some(name))
 }
 
 /// Looks up a component by name (either `owo-<service_id>` or `<service_id>` for drop-in manifests).
@@ -777,13 +813,42 @@ pub fn run_uninstall(
     paths: &InstallPaths,
     ops: &dyn SystemOps,
 ) -> Result<UninstallReport, String> {
-    let spec = lookup_component(&opts.component).ok_or_else(|| {
+    let share_dirs = default_component_share_dirs();
+    run_uninstall_with_manifests(opts, paths, &share_dirs, true, ops)
+}
+
+/// Executes Tier-1 or Tier-2 (`--purge-data`) clean uninstall resolving drop-in component manifests
+/// from `manifest_share_dirs` and `paths.app_dirs`.
+pub fn run_uninstall_with_manifests(
+    opts: &UninstallOptions,
+    paths: &InstallPaths,
+    manifest_share_dirs: &[PathBuf],
+    require_signed: bool,
+    ops: &dyn SystemOps,
+) -> Result<UninstallReport, String> {
+    let spec = lookup_component_in(
+        &opts.component,
+        manifest_share_dirs,
+        &paths.app_dirs,
+        require_signed,
+    )
+    .ok_or_else(|| {
         format!(
             "unknown or disallowed component '{}'; allowed: {}",
             opts.component,
             allowed_components().join(", ")
         )
     })?;
+
+    if spec.runtime_subdir.is_empty()
+        || Path::new(&spec.runtime_subdir).is_absolute()
+        || validate_no_traversal(Path::new(&spec.runtime_subdir)).is_err()
+    {
+        return Err(format!(
+            "refusing unsafe purge_metadata.runtime_dir '{}'",
+            spec.runtime_subdir
+        ));
+    }
 
     let mut launchd_labels: Vec<String> = spec.launchd_label.into_iter().collect();
     if spec.id == "owo-control"
