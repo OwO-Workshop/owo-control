@@ -2,12 +2,16 @@
 //! for **The OwO Line**.
 
 pub mod config_cmd;
+pub mod ctl_client;
 pub mod discovery;
 pub mod doctor;
 pub mod install;
 pub mod mcp;
 pub mod mcp_doctor;
 pub mod mcp_print;
+pub mod monitor;
+pub mod one_cli;
+pub mod schema_cli;
 pub mod setup;
 pub mod status;
 pub mod touch_id;

@@ -107,7 +107,9 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "owo-config",
+ "owo-ctl",
  "owo-ipc",
+ "regex-lite",
  "serde",
  "serde_json",
  "thiserror",

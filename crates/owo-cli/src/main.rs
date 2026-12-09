@@ -8,6 +8,11 @@ use owo_cli::install::{InstallPaths, RealSystemOps, run_install_command, run_uni
 use owo_cli::mcp::{McpGateway, McpOptions};
 use owo_cli::mcp_doctor::{render_doctor_text, run_doctor};
 use owo_cli::mcp_print::render_mcp_print;
+use owo_cli::monitor::run_monitor_command;
+use owo_cli::one_cli::{
+    OneCliContext, run_abilities_command, run_dynamic_service_command, run_health_command,
+    run_invoke_command,
+};
 use owo_cli::setup::{
     parse_setup_options, render_setup_text, run_setup, run_update_command, setup_usage,
 };
@@ -28,6 +33,13 @@ fn main() -> ExitCode {
 fn usage() -> &'static str {
     "owo — Unified local-only control CLI, local WebView UI & modular MCP gateway for The OwO Line\n\n\
 Usage:\n\
+  owo <service> <action> [--flag val ...] [--args '<json>'] [--approval-token <apr_...>] [--timeout-ms <n>] [--no-start] [--json]\n\
+  owo <service> --help | owo <service> <action> --help\n\
+  owo abilities [--service <id>] [--offline] [--json]\n\
+  owo health [--service <id>] [--probe-live] [--json]\n\
+  owo run <service>.<command> [--args '<json>'] [--approval-token <apr_...>] [--timeout-ms <n>] [--json]\n\
+  owo daemon <install|uninstall|status|restart|drain> [options...]\n\
+  owo monitor [args...]\n\
   owo status [--json]\n\
   owo config <get|set|profile|validate|export-env> [args...]\n\
   owo ui [config|mux|speak|hardware|macros|maker|harness|install|setup|approve|print][/<path>] [--detach] [--json] [--browser] [--no-open] [--idle-timeout-secs <n>]\n\
@@ -149,8 +161,42 @@ fn run() -> Result<(), String> {
             print!("{out}");
             Ok(())
         }
-        other => Err(format!("unknown command '{other}'\n\n{}", usage())),
+        "abilities" => {
+            let ctx = default_one_cli_context()?;
+            let out = run_abilities_command(&ctx, rest)?;
+            print!("{out}");
+            Ok(())
+        }
+        "health" => {
+            let ctx = default_one_cli_context()?;
+            let out = run_health_command(&ctx, rest)?;
+            print!("{out}");
+            Ok(())
+        }
+        "run" => {
+            let ctx = default_one_cli_context()?;
+            let out = run_invoke_command(&ctx, rest)?;
+            print!("{out}");
+            Ok(())
+        }
+        "monitor" => run_monitor_command(rest),
+        "daemon" => Err(
+            "`owo daemon` lifecycle commands are not yet installed in this build (reserved built-in)"
+                .into(),
+        ),
+        other => {
+            let ctx = default_one_cli_context()?;
+            let out = run_dynamic_service_command(&ctx, other, rest)?;
+            print!("{out}");
+            Ok(())
+        }
     }
+}
+
+fn default_one_cli_context() -> Result<OneCliContext, String> {
+    let config_dir = default_config_dir().map_err(|e| e.to_string())?;
+    let runtime_dir = default_app_support_dir().map_err(|e| e.to_string())?;
+    OneCliContext::from_defaults(config_dir, runtime_dir, default_app_search_dirs())
 }
 
 fn run_mcp_subcommand(args: &[String]) -> Result<(), String> {
