@@ -8,6 +8,8 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -113,6 +115,48 @@ impl UiLoopbackServer {
             url.push_str(p);
         }
         url
+    }
+
+    /// Raw file descriptor of the non-blocking loopback listener for `kqueue` integration.
+    #[must_use]
+    pub fn listener_raw_fd(&self) -> RawFd {
+        self.listener.as_raw_fd()
+    }
+
+    /// Accepts and handles at most one pending loopback HTTP/1.1 connection without blocking.
+    ///
+    /// Returns `Ok(Some(true))` if `/api/bye` requested shutdown, `Ok(Some(false))` if a normal
+    /// request was served, or `Ok(None)` if no connection was ready (`WouldBlock`).
+    pub fn try_accept_one(&self) -> Result<Option<bool>, String> {
+        let mode = TransportMode::Loopback {
+            port: self.port,
+            token: &self.token,
+        };
+        match self.listener.accept() {
+            Ok((mut stream, peer)) => {
+                if !peer.ip().is_loopback() {
+                    return Ok(Some(false));
+                }
+                let _ = stream.set_nonblocking(false);
+                let deadline = Instant::now() + CONNECTION_TOTAL_DEADLINE;
+                let _ = stream.set_read_timeout(Some(CONNECTION_READ_SLICE));
+                let _ = stream.set_write_timeout(Some(CONNECTION_TOTAL_DEADLINE));
+                let should_close = matches!(
+                    handle_http_stream(
+                        &mut stream,
+                        mode,
+                        &self.state,
+                        &self.hardware_bundle,
+                        deadline,
+                        true,
+                    ),
+                    Ok(true)
+                );
+                Ok(Some(should_close))
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(err) => Err(format!("loopback accept failed: {err}")),
+        }
     }
 
     /// Serves requests until `/api/bye` or `idle_timeout` elapses.
@@ -249,6 +293,31 @@ impl UiUnixServer {
             }
         }
     }
+}
+
+/// Serves one already-authenticated `AF_UNIX` HTTP/1.1 request stream (`ui.sock`).
+///
+/// `peer_is_orchestrator` MUST be verified by the caller via `registered_mux_pid` +
+/// `LOCAL_PEERTOKEN` + offline `Security.framework` + `is_pid_descendant_of()` (`OWOD.md` §4.2).
+/// Returns `Ok(true)` if `/api/bye` requested shutdown.
+pub fn serve_unix_http_stream(
+    stream: &mut UnixStream,
+    state: &UiAppState,
+    hardware_bundle: &HardwareBundleLoad,
+    peer_is_orchestrator: bool,
+) -> Result<bool, String> {
+    let _ = stream.set_nonblocking(false);
+    let deadline = Instant::now() + CONNECTION_TOTAL_DEADLINE;
+    let _ = stream.set_read_timeout(Some(CONNECTION_READ_SLICE));
+    let _ = stream.set_write_timeout(Some(CONNECTION_TOTAL_DEADLINE));
+    handle_http_stream(
+        stream,
+        TransportMode::UnixSocket,
+        state,
+        hardware_bundle,
+        deadline,
+        peer_is_orchestrator,
+    )
 }
 
 /// Resolves `owo-mux` from explicit known local install locations (avoids untrusted `$PATH` hijack).

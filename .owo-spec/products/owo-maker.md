@@ -11,7 +11,7 @@
 - **ECAD (`KiCad 10` native `arm64` + headless `kicad-cli`):** Headless ERC/DRC, Jobsets, Gerbers, Excellon drills, BOM, CPL, and native 3D PCB `.step` export directly into `build123d`.
 - **Visuals & Digital Twin (`Blender 5.2.1 LTS` Metal GPU):** Headless BVH clearance audits, 4K Apple Silicon Metal renders, and `.glb` Digital Twin exports.
 - **Offline DFM Checks (PCBWay / JLCPCB / OSH Park / Generic):** Local rule-based wall-thickness, clearance, drill, and Gerber sanity verification with **zero cloud fab uploads**.
-- **3-Surface UI & Mandatory MCP (`CHARTER.md` Pillar 5):** Exposes local `0600` `AF_UNIX` Service RPC v1 (`owo_maker_*`, standalone and via `owo mcp --service maker` / `owo mcp --profile maker`), on-demand local WebView (`owo ui maker`), and `OwO Mux` webview session (`--surface maker`).
+- **3-Surface UI, One-CLI & Mandatory MCP (`CHARTER.md` Pillar 5):** Exposes local `0600` `AF_UNIX` `owo-ctl/v1` / Service RPC v1 (`owo_maker_*`, routed via `owo mcp --service maker` / `owo mcp --profile maker`, with direct `control.sock` fallback when `owod` is absent), unified CLI (`owo maker <action>`), on-demand local WebView (`owo ui maker`), and `OwO Mux` webview session (`--surface maker`).
 
 ### Who It Is For
 - Apple Silicon hardware engineers, industrial designers, and makers who want agent-inspectable, deterministic, 100% local FOSS CAD/ECAD/Blender/DFM pipelines that pair cleanly with [**OwO Print**](owo-print.md) and **Figma's official MCP** (used directly, with no OwO wrapper) in the **OwO Maker** persona suite.
@@ -28,13 +28,13 @@
 
 | Attribute | Value |
 |---|---|
-| **GitHub Repo** | `OwO-Workshop/owo-maker` *(future target — Layer 2 Maker / Fabrication)* |
+| **GitHub Repo** | `OwO-Workshop/owo-maker` (Layer 2 Maker / Fabrication) |
 | **Persona Suite** | **OwO Maker** (`owo-maker`, `owo-print`, + official Figma MCP; `owo mcp --profile maker`) |
-| **CLI / Daemon** | `owo-maker` (CLI + `owo-maker mcp` stdio bridge, `aarch64-apple-darwin`) |
+| **CLI & Daemon** | CLI: `owo maker <action>` (via `bin/owo`) · Daemon (off `$PATH`): `libexec/owo-maker` (`aarch64-apple-darwin`) |
 | **WebView Surface** | `owo ui maker` (via `owo-control`, `.owo-spec/ui-kit/` + `.owo-spec/themes/`, `OwO Mux` `--surface maker` or ephemeral `127.0.0.1` loopback tab) |
 | **Config (non-secret)** | `~/.config/owo/maker.toml` (`0600`, validated against `schemas/v1/maker.schema.json`) |
 | **Control Socket** | `~/Library/Application Support/owo/maker/control.sock` (`0600`, `getpeereid()` + `LOCAL_PEERTOKEN`) |
-| **MCP Wire Prefix** | `owo_maker_*` (`services.maker` in `~/.config/owo/mcp-policy.toml`, default `read-only`) |
+| **MCP Wire Prefix** | `owo_maker_*` (via `owo mcp --service maker` / `owo mcp --profile maker` with direct `control.sock` fallback when `owod` is absent; `services.maker` in `~/.config/owo/mcp-policy.toml`, default `read-only`) |
 | **Homebrew Dependency** | `depends_on "owo"` (Mandatory Shared Runtime Core Rule); zero forced sibling product installs (`owo-print`, `owo-mux`, etc. remain 100% optional) |
 | **License** | Apache-2.0 |
 
@@ -66,7 +66,7 @@ Per [`policies/security.md`](../policies/security.md) and [`schemas/v1/maker.sch
 ## 5. Interfaces & Integration Points
 
 - **With OwO Spec:** Syncs `.owo-spec/` via `scripts/sync-spec.sh` and validates `~/.config/owo/maker.toml` against `schemas/v1/maker.schema.json`.
-- **With OwO Control (`depends_on "owo"`):** Uses `owo-control` as the lightweight shared runtime core for `owo ui maker`, `owo config`, `owo mcp --service maker` / `owo mcp --profile maker`, and Pillar 5 Micro-Approval Cards; still runs standalone as a CLI if a user hand-edits `~/.config/owo/maker.toml`.
+- **With OwO Control (`depends_on "owo"`):** Uses `owo-control` as the lightweight shared runtime core for `owo maker <action>`, `owo ui maker`, `owo config`, `owo mcp --service maker` / `owo mcp --profile maker`, and Pillar 5 Micro-Approval Cards; `libexec/owo-maker` still runs standalone over its direct `control.sock` if `owod` is absent or a user hand-edits `~/.config/owo/maker.toml`.
 - **With OwO Print (`OwO-Workshop/owo-print`):** Exports local `build123d` `.step` / `.stl` / `.3mf` artifacts straight into `OwO Print`'s headless `OrcaSlicer`/`BambuStudio` pipeline and human-approved LAN prints.
 - **With OwO Hardware (`OwO-Workshop/owo-hardware`):** Provides the local CAD/ECAD/Blender/DFM build and verification pipeline used to design and manufacture `OwO Terminal` and `OwO Pad`.
 - **With Official Figma MCP:** Composes cleanly alongside Figma's official MCP (zero wrapper) inside the **OwO Maker** persona suite.

@@ -65,8 +65,8 @@ echo "==> Checking scripts/uninstall.sh (Bash 3.2 syntax + dry-run + tests)"
 /bin/bash -n scripts/test-uninstall.sh
 /bin/bash ./scripts/test-uninstall.sh
 
-echo "==> Running cargo fmt --all -- --check"
-cargo fmt --all -- --check
+echo "==> Running cargo fmt --check across workspace crates (excluding vendored .owo-spec)"
+cargo fmt -p owo-config -p owo-ipc -p owo-cli -p owo-fetch -p owo-hw-broker -p owod -- --check
 
 echo "==> Running cargo clippy --workspace --all-targets -- -D warnings"
 cargo clippy --workspace --all-targets -- -D warnings

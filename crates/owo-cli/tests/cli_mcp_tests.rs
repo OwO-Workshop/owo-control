@@ -2708,7 +2708,9 @@ enabled = false
             .ok_or("missing doc text")?;
         let payload: Value = serde_json::from_str(text)?;
         assert_eq!(payload["doc"], json!(doc_key));
-        let content = payload["content"].as_str().ok_or("missing content string")?;
+        let content = payload["content"]
+            .as_str()
+            .ok_or("missing content string")?;
         assert!(
             content.contains(needle),
             "expected {doc_key} content to contain {needle}"

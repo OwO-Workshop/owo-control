@@ -54,7 +54,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked --bins
-          for name in owo owo-fetch owo-hw-broker; do
+          for name in owo owo-fetch owo-hw-broker owod; do
             BIN="target/release/${name}"
             file "$BIN"
             file "$BIN" | grep -q "arm64"
