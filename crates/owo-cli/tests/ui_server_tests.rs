@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use owo_cli::ui_api::UiAppState;
+use owo_cli::ui_api::{UiAppState, validate_workspace_slug};
 use owo_cli::ui_approvals::{ApprovalDecision, ApprovalKind, ApprovalStatus, ApprovalStore};
 use owo_cli::ui_assets::{embedded_asset, render_index_html};
 use owo_cli::ui_guard::{
@@ -2569,5 +2569,315 @@ fn service_proxy_forces_high_risk_approval_for_hardware_factory_wipe_and_espflas
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     let _ = server.join();
+    Ok(())
+}
+
+#[test]
+fn workspace_preset_slug_validation_strict() {
+    assert!(validate_workspace_slug("a").is_ok());
+    assert!(validate_workspace_slug("daily-ops").is_ok());
+    assert!(validate_workspace_slug("work_123-abc").is_ok());
+    assert!(validate_workspace_slug(&"a".repeat(64)).is_ok());
+
+    for bad in [
+        "",
+        &"a".repeat(65),
+        "-leading-dash",
+        "_leading_underscore",
+        "Upper",
+        "../escape",
+        "a/b",
+        "a\\b",
+        "a..b",
+        ".hidden",
+        "has space",
+        "slug.toml",
+    ] {
+        assert!(
+            validate_workspace_slug(bad).is_err(),
+            "expected slug '{bad}' to be rejected"
+        );
+    }
+}
+
+#[test]
+fn workspace_presets_routes_and_list_delete_security() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::symlink;
+
+    let env = ShortEnv::new("wsp")?;
+    let state = env.ui_state();
+
+    // 1. Guard routing checks.
+    let mode = TransportMode::UnixSocket;
+    let list_route = route(
+        &Request {
+            method: Method::Get,
+            target: "/api/mux/workspaces",
+            host_header: None,
+            origin_header: None,
+            token_header: None,
+            content_length_header: None,
+            has_transfer_encoding: false,
+        },
+        mode,
+    );
+    assert_eq!(
+        list_route,
+        Ok(Route::Api {
+            endpoint: ApiEndpoint::MuxWorkspacesList,
+            body_length: 0,
+        })
+    );
+    for (path, expected) in [
+        ("/api/mux/workspaces/save", ApiEndpoint::MuxWorkspacesSave),
+        (
+            "/api/mux/workspaces/launch",
+            ApiEndpoint::MuxWorkspacesLaunch,
+        ),
+        (
+            "/api/mux/workspaces/delete",
+            ApiEndpoint::MuxWorkspacesDelete,
+        ),
+    ] {
+        let routed = route(
+            &Request {
+                method: Method::Post,
+                target: path,
+                host_header: None,
+                origin_header: None,
+                token_header: None,
+                content_length_header: Some("2"),
+                has_transfer_encoding: false,
+            },
+            mode,
+        );
+        assert_eq!(
+            routed,
+            Ok(Route::Api {
+                endpoint: expected,
+                body_length: 2,
+            })
+        );
+    }
+
+    // 2. Missing workspaces dir returns empty list.
+    let empty = state.dispatch_api(ApiEndpoint::MuxWorkspacesList, b"");
+    assert_eq!(empty.status, 200, "{}", empty.body);
+    assert_eq!(empty.body["presets"], json!([]));
+
+    // 3. Populate 0700 workspaces dir with valid 0600 presets + a symlink + a 0644 file.
+    let ws_dir = env.config_dir.join("workspaces");
+    ensure_secure_dir(&ws_dir)?;
+
+    let ops_toml = r#"
+schema_version = 1
+label = "Daily Ops"
+include = ["base-tools"]
+
+[[sessions]]
+title = "Backend"
+host = "mini"
+
+[[sessions]]
+title = "Worker"
+host = "mini"
+
+[[sessions]]
+title = "Logs"
+host = "mini"
+
+[[sessions]]
+title = "Scratch"
+"#;
+    write_atomic_secure(&ws_dir.join("daily-ops.toml"), ops_toml.as_bytes())?;
+    write_atomic_secure(
+        &ws_dir.join("alpha.toml"),
+        b"schema_version = 1\nlabel = \"Alpha\"\n",
+    )?;
+
+    // Symlink and loose-mode file must be ignored during list and refused on delete.
+    let outside = env.root.join("outside.toml");
+    write_atomic_secure(&outside, b"label = \"Outside\"\n")?;
+    symlink(&outside, ws_dir.join("linked.toml"))?;
+
+    let loose = ws_dir.join("loose.toml");
+    write_atomic_secure(&loose, b"label = \"Loose\"\n")?;
+    fs::set_permissions(&loose, fs::Permissions::from_mode(0o644))?;
+
+    let listed = state.dispatch_api(ApiEndpoint::MuxWorkspacesList, b"");
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    let presets = listed.body["presets"]
+        .as_array()
+        .ok_or("presets not an array")?;
+    assert_eq!(presets.len(), 2, "{}", listed.body);
+    assert_eq!(presets[0]["slug"], json!("alpha"));
+    assert_eq!(presets[0]["label"], json!("Alpha"));
+    assert_eq!(presets[0]["session_count"], json!(0));
+    assert_eq!(presets[0]["host_summary"], json!(""));
+
+    assert_eq!(presets[1]["slug"], json!("daily-ops"));
+    assert_eq!(presets[1]["label"], json!("Daily Ops"));
+    assert_eq!(presets[1]["include"], json!(["base-tools"]));
+    assert_eq!(presets[1]["session_count"], json!(4));
+    assert_eq!(presets[1]["host_summary"], json!("mini (3), local (1)"));
+    assert_eq!(
+        presets[1]["hosts"],
+        json!([
+            { "host": "mini", "count": 3 },
+            { "host": "local", "count": 1 }
+        ])
+    );
+    let warnings = listed.body["warnings"]
+        .as_array()
+        .ok_or("warnings not an array")?;
+    assert_eq!(warnings.len(), 2, "expected symlink + loose warnings");
+
+    // 4. Delete rejects traversal, symlinks, and loose files.
+    let bad_slug = state.dispatch_api(
+        ApiEndpoint::MuxWorkspacesDelete,
+        br#"{"slug":"../outside"}"#,
+    );
+    assert_eq!(bad_slug.status, 400, "{}", bad_slug.body);
+
+    let sym_del = state.dispatch_api(ApiEndpoint::MuxWorkspacesDelete, br#"{"slug":"linked"}"#);
+    assert_eq!(sym_del.status, 400, "{}", sym_del.body);
+    assert!(outside.exists(), "symlink target must not be deleted");
+
+    let loose_del = state.dispatch_api(ApiEndpoint::MuxWorkspacesDelete, br#"{"slug":"loose"}"#);
+    assert_eq!(loose_del.status, 400, "{}", loose_del.body);
+    assert!(loose.exists(), "loose-mode file must not be deleted");
+
+    let missing_del = state.dispatch_api(
+        ApiEndpoint::MuxWorkspacesDelete,
+        br#"{"slug":"nonexistent"}"#,
+    );
+    assert_eq!(missing_del.status, 404, "{}", missing_del.body);
+
+    // 5. Delete succeeds on valid 0600 preset.
+    let ok_del = state.dispatch_api(ApiEndpoint::MuxWorkspacesDelete, br#"{"slug":"alpha"}"#);
+    assert_eq!(ok_del.status, 200, "{}", ok_del.body);
+    assert_eq!(ok_del.body["deleted"], json!(true));
+    assert!(!ws_dir.join("alpha.toml").exists());
+
+    // 6. Loose workspaces directory fails closed.
+    fs::set_permissions(&ws_dir, fs::Permissions::from_mode(0o755))?;
+    let bad_dir = state.dispatch_api(ApiEndpoint::MuxWorkspacesList, b"");
+    assert_eq!(bad_dir.status, 400, "{}", bad_dir.body);
+    fs::set_permissions(&ws_dir, fs::Permissions::from_mode(0o700))?;
+
+    Ok(())
+}
+
+#[test]
+fn workspace_presets_save_and_launch_forward_to_mux_control_socket() -> Result<(), Box<dyn Error>> {
+    use owo_ipc::{RpcRequest, RpcResponse, read_frame_bytes, write_frame};
+
+    let env = ShortEnv::new("wsrpc")?;
+    let sock = env.runtime_dir.join("mux-control.sock");
+    write_atomic_secure(
+        &ConfigFile::Mux.path_in(&env.config_dir),
+        format!("[mcp]\nsocket_path = \"{}\"\n", sock.display()).as_bytes(),
+    )?;
+    let state = env.ui_state();
+
+    // 1. Offline Mux returns 503 with clear message.
+    let offline_save = state.dispatch_api(
+        ApiEndpoint::MuxWorkspacesSave,
+        br#"{"slug":"daily-ops","label":"Daily Ops"}"#,
+    );
+    assert_eq!(offline_save.status, 503, "{}", offline_save.body);
+
+    let offline_launch =
+        state.dispatch_api(ApiEndpoint::MuxWorkspacesLaunch, br#"{"slug":"daily-ops"}"#);
+    assert_eq!(offline_launch.status, 503, "{}", offline_launch.body);
+
+    // 2. Invalid slug rejected with 400 before connecting.
+    let bad_save = state.dispatch_api(ApiEndpoint::MuxWorkspacesSave, br#"{"slug":"../bad"}"#);
+    assert_eq!(bad_save.status, 400, "{}", bad_save.body);
+
+    // 3. Spin up fake Mux control.sock and verify ctl/call payloads for save_preset (with & without label) and launch_preset.
+    let listener = UnixIpcListener::bind(&sock)?;
+    let server = thread::spawn(move || {
+        for _ in 0..3 {
+            if let Ok((mut stream, _peer)) = listener.accept_verified() {
+                let raw = {
+                    let mut reader = BufReader::new(&stream);
+                    read_frame_bytes(&mut reader)
+                };
+                if let Ok(Some(bytes)) = raw
+                    && let Ok(req) = serde_json::from_slice::<RpcRequest>(&bytes)
+                {
+                    let resp = RpcResponse::ok(
+                        req.id,
+                        json!({
+                            "echo_method": req.method,
+                            "echo_params": req.params,
+                        }),
+                    );
+                    let _ = write_frame(&mut stream, &resp);
+                }
+            }
+        }
+    });
+
+    let save_with_label = state.dispatch_api(
+        ApiEndpoint::MuxWorkspacesSave,
+        br#"{"slug":"daily-ops","label":"Daily Ops"}"#,
+    );
+    assert_eq!(save_with_label.status, 200, "{}", save_with_label.body);
+    assert_eq!(save_with_label.body["echo_method"], json!("ctl/call"));
+    assert_eq!(
+        save_with_label.body["echo_params"],
+        json!({
+            "name": "save_preset",
+            "arguments": { "slug": "daily-ops", "label": "Daily Ops" }
+        })
+    );
+
+    // Blank label is omitted so OwO Mux does not reject an empty string.
+    let save_no_label = state.dispatch_api(
+        ApiEndpoint::MuxWorkspacesSave,
+        br#"{"slug":"daily-ops","label":"   "}"#,
+    );
+    assert_eq!(save_no_label.status, 200, "{}", save_no_label.body);
+    assert_eq!(
+        save_no_label.body["echo_params"],
+        json!({
+            "name": "save_preset",
+            "arguments": { "slug": "daily-ops" }
+        })
+    );
+
+    let launch = state.dispatch_api(ApiEndpoint::MuxWorkspacesLaunch, br#"{"slug":"daily-ops"}"#);
+    assert_eq!(launch.status, 200, "{}", launch.body);
+    assert_eq!(
+        launch.body["echo_params"],
+        json!({
+            "name": "launch_preset",
+            "arguments": { "slug": "daily-ops" }
+        })
+    );
+
+    let _ = server.join();
+    Ok(())
+}
+
+#[test]
+fn embedded_ui_includes_workspace_presets_controls() -> Result<(), Box<dyn Error>> {
+    let app_js = embedded_asset("app.js").ok_or("missing embedded app.js")?;
+    let text = std::str::from_utf8(app_js.bytes)?;
+    for needle in [
+        "Workspace Presets",
+        "Save Current Workspace",
+        "/api/mux/workspaces",
+        "/api/mux/workspaces/save",
+        "/api/mux/workspaces/launch",
+        "/api/mux/workspaces/delete",
+    ] {
+        assert!(
+            text.contains(needle),
+            "expected embedded app.js to contain '{needle}'"
+        );
+    }
     Ok(())
 }

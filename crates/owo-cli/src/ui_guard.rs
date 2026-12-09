@@ -247,6 +247,10 @@ pub enum ApiEndpoint {
     MuxAppsList,
     MuxAppsSet,
     MuxAppsRemove,
+    MuxWorkspacesList,
+    MuxWorkspacesSave,
+    MuxWorkspacesLaunch,
+    MuxWorkspacesDelete,
     ThemeGet,
     ThemeSet,
     McpDoctor,
@@ -370,6 +374,14 @@ pub fn route(req: &Request<'_>, mode: TransportMode<'_>) -> Result<Route, Denial
             (Method::Get, "/api/mux/apps") => (ApiEndpoint::MuxAppsList, false),
             (Method::Post, "/api/mux/apps/set") => (ApiEndpoint::MuxAppsSet, true),
             (Method::Post, "/api/mux/apps/remove") => (ApiEndpoint::MuxAppsRemove, true),
+            (Method::Get, "/api/mux/workspaces") => (ApiEndpoint::MuxWorkspacesList, false),
+            (Method::Post, "/api/mux/workspaces/save") => (ApiEndpoint::MuxWorkspacesSave, true),
+            (Method::Post, "/api/mux/workspaces/launch") => {
+                (ApiEndpoint::MuxWorkspacesLaunch, true)
+            }
+            (Method::Post, "/api/mux/workspaces/delete") => {
+                (ApiEndpoint::MuxWorkspacesDelete, true)
+            }
             (Method::Get, "/api/theme") => (ApiEndpoint::ThemeGet, false),
             (Method::Post, "/api/theme") => (ApiEndpoint::ThemeSet, true),
             (Method::Get, "/api/mcp/doctor") => (ApiEndpoint::McpDoctor, false),
