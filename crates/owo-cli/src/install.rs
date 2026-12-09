@@ -250,6 +250,27 @@ fn builtin_component_specs() -> Vec<ComponentSpec> {
     ]
 }
 
+fn overlay_component_specs(discovered: Vec<DiscoveredManifest>) -> Vec<ComponentSpec> {
+    let mut by_id: BTreeMap<String, ComponentSpec> = builtin_component_specs()
+        .into_iter()
+        .map(|s| (s.id.clone(), s))
+        .collect();
+    for manifest in discovered {
+        let spec = ComponentSpec::from_manifest(&manifest);
+        by_id.insert(spec.id.clone(), spec);
+    }
+    by_id.into_values().collect()
+}
+
+fn find_component_by_name(specs: Vec<ComponentSpec>, name: &str) -> Option<ComponentSpec> {
+    if name.is_empty() || name.contains('/') || name.contains("..") {
+        return None;
+    }
+    specs
+        .into_iter()
+        .find(|spec| spec.id == name || spec.id.strip_prefix("owo-") == Some(name))
+}
+
 /// Returns all known component specs discovered from explicit manifest share/app directories,
 /// overlaid on top of built-in `owo-control` + offline install fallbacks (manifests win).
 #[must_use]
@@ -258,30 +279,18 @@ pub fn known_component_specs_in(
     app_dirs: &[PathBuf],
     require_signed: bool,
 ) -> Vec<ComponentSpec> {
-    let mut by_id: BTreeMap<String, ComponentSpec> = builtin_component_specs()
-        .into_iter()
-        .map(|s| (s.id.clone(), s))
-        .collect();
-    for discovered in discover_component_manifests_in_dirs(share_dirs, app_dirs, require_signed) {
-        let spec = ComponentSpec::from_manifest(&discovered);
-        by_id.insert(spec.id.clone(), spec);
-    }
-    by_id.into_values().collect()
+    overlay_component_specs(discover_component_manifests_in_dirs(
+        share_dirs,
+        app_dirs,
+        require_signed,
+    ))
 }
 
 /// Returns all known component specs: built-in `owo-control` + offline install fallbacks,
 /// overlaid with any dynamically discovered signed drop-in manifests (manifests win).
 #[must_use]
 pub fn known_component_specs() -> Vec<ComponentSpec> {
-    let mut by_id: BTreeMap<String, ComponentSpec> = builtin_component_specs()
-        .into_iter()
-        .map(|s| (s.id.clone(), s))
-        .collect();
-    for discovered in discover_component_manifests(true) {
-        let spec = ComponentSpec::from_manifest(&discovered);
-        by_id.insert(spec.id.clone(), spec);
-    }
-    by_id.into_values().collect()
+    overlay_component_specs(discover_component_manifests(true))
 }
 
 /// Looks up a component by name (`owo-<service_id>` or `<service_id>`) using explicit manifest dirs.
@@ -292,24 +301,16 @@ pub fn lookup_component_in(
     app_dirs: &[PathBuf],
     require_signed: bool,
 ) -> Option<ComponentSpec> {
-    if name.is_empty() || name.contains('/') || name.contains("..") {
-        return None;
-    }
-    known_component_specs_in(share_dirs, app_dirs, require_signed)
-        .into_iter()
-        .find(|spec| spec.id == name || spec.id.strip_prefix("owo-") == Some(name))
+    find_component_by_name(
+        known_component_specs_in(share_dirs, app_dirs, require_signed),
+        name,
+    )
 }
 
 /// Looks up a component by name (either `owo-<service_id>` or `<service_id>` for drop-in manifests).
 #[must_use]
 pub fn lookup_component(name: &str) -> Option<ComponentSpec> {
-    if name.is_empty() || name.contains('/') || name.contains("..") {
-        return None;
-    }
-    let specs = known_component_specs();
-    specs
-        .into_iter()
-        .find(|spec| spec.id == name || spec.id.strip_prefix("owo-") == Some(name))
+    find_component_by_name(known_component_specs(), name)
 }
 
 /// Filesystem roots used by `owo install` and `owo uninstall`.
@@ -840,9 +841,12 @@ pub fn run_uninstall_with_manifests(
         )
     })?;
 
-    if spec.runtime_subdir.is_empty()
-        || Path::new(&spec.runtime_subdir).is_absolute()
-        || validate_no_traversal(Path::new(&spec.runtime_subdir)).is_err()
+    let rt_path = Path::new(&spec.runtime_subdir);
+    let mut rt_comps = rt_path.components();
+    if rt_comps.next().is_none()
+        || !rt_path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
     {
         return Err(format!(
             "refusing unsafe purge_metadata.runtime_dir '{}'",

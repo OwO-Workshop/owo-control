@@ -267,18 +267,23 @@ pub fn owod_health_get(
     owod_call(cfg, "health.get", map)
 }
 
+fn state_filter_params(service_id: Option<&str>, key: Option<&str>) -> Map<String, Value> {
+    let mut map = Map::new();
+    if let Some(sid) = service_id {
+        map.insert("service_id".into(), Value::String(sid.to_string()));
+    }
+    if let Some(k) = key {
+        map.insert("key".into(), Value::String(k.to_string()));
+    }
+    map
+}
+
 /// Calls `state.get` on `owod.sock`, returning a typed [`StateGetResult`].
 pub fn owod_state_get(
     cfg: &OwodClientConfig,
     params: &StateGetParams,
 ) -> OwodOutcome<StateGetResult> {
-    let mut map = Map::new();
-    if let Some(ref sid) = params.service_id {
-        map.insert("service_id".into(), Value::String(sid.clone()));
-    }
-    if let Some(ref key) = params.key {
-        map.insert("key".into(), Value::String(key.clone()));
-    }
+    let map = state_filter_params(params.service_id.as_deref(), params.key.as_deref());
     match owod_call(cfg, "state.get", map) {
         OwodOutcome::Ok(res_map) => match serde_json::from_value(Value::Object(res_map)) {
             Ok(parsed) => OwodOutcome::Ok(parsed),
@@ -302,13 +307,7 @@ pub fn owod_state_watch(
         OwodOutcome::Fallback(r) => return OwodOutcome::Fallback(r),
         OwodOutcome::FailClosed(e) => return OwodOutcome::FailClosed(e),
     };
-    let mut map = Map::new();
-    if let Some(ref sid) = params.service_id {
-        map.insert("service_id".into(), Value::String(sid.clone()));
-    }
-    if let Some(ref key) = params.key {
-        map.insert("key".into(), Value::String(key.clone()));
-    }
+    let map = state_filter_params(params.service_id.as_deref(), params.key.as_deref());
     match client.call("state.watch", map) {
         Ok(res_map) => match serde_json::from_value::<StateWatchResult>(Value::Object(res_map)) {
             Ok(parsed) => OwodOutcome::Ok((client, parsed)),

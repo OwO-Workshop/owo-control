@@ -111,14 +111,23 @@ impl ApprovalEngine {
             consumed: false,
         };
 
-        let _ = self.store.stage_owod_command(
-            &card.approval_id,
-            &card.command,
-            &card.args_hash,
-            &card.caller_audit_hash,
-            &summarize_service_args(arguments),
-            card.high_risk,
-        );
+        self.store
+            .stage_owod_command(
+                &card.approval_id,
+                &card.command,
+                &card.args_hash,
+                &card.caller_audit_hash,
+                &summarize_service_args(arguments),
+                card.high_risk,
+            )
+            .map_err(|msg| {
+                let code = if msg.contains("approval queue full") {
+                    ErrorCode::RateLimited
+                } else {
+                    ErrorCode::InternalError
+                };
+                ErrorObject::new(code, format!("Failed to persist approval card: {msg}"))
+            })?;
         self.cards.insert(approval_id, card.clone());
         Ok(card)
     }
@@ -154,11 +163,14 @@ impl ApprovalEngine {
             expires_at: now + APPROVAL_TOKEN_TTL,
             consumed: false,
         };
-        let _ = self.store.record_owod_approved_token(
-            approval_id,
-            &token_str,
-            APPROVAL_TOKEN_TTL.as_secs(),
-        );
+        self.store
+            .record_owod_approved_token(approval_id, &token_str, APPROVAL_TOKEN_TTL.as_secs())
+            .map_err(|msg| {
+                ErrorObject::new(
+                    ErrorCode::Unauthorized,
+                    format!("Approval card could not be approved on disk: {msg}"),
+                )
+            })?;
         self.tokens.insert(token_str, minted.clone());
         Ok(minted)
     }
@@ -189,6 +201,7 @@ impl ApprovalEngine {
         if let Some(entry) = self.tokens.get_mut(token) {
             if entry.consumed || now >= entry.expires_at {
                 entry.consumed = true;
+                let _ = self.store.mark_owod_token_consumed(token);
                 return Err(ErrorObject::new(
                     ErrorCode::Unauthorized,
                     "approval_token expired or already consumed.",
@@ -204,12 +217,9 @@ impl ApprovalEngine {
                 ));
             }
             entry.consumed = true;
-            let _ = self.store.redeem_owod_token(
-                token,
-                command,
-                &expected_args_hash,
-                &expected_caller_hash,
-            );
+            self.store
+                .mark_owod_token_consumed(token)
+                .map_err(|msg| ErrorObject::new(ErrorCode::Unauthorized, msg))?;
             return Ok(());
         }
 
@@ -419,12 +429,11 @@ mod tests {
         let other_caller: AuditToken = [501, 501, 20, 501, 20, 8888, 1, 4];
         let args = json!({ "target": "eeprom", "slot": 1 });
 
-        let card = match engine.stage_card("hardware.vial_write", &args, &caller, true, t0) {
-            Ok(c) => c,
-            Err(_) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                return;
-            }
+        let card_res = engine.stage_card("hardware.vial_write", &args, &caller, true, t0);
+        assert!(card_res.is_ok(), "stage_card failed: {:?}", card_res.err());
+        let Ok(card) = card_res else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
         };
 
         // `owo ui approve` uses the exact same `approvals/` directory and lists the owod-staged card.

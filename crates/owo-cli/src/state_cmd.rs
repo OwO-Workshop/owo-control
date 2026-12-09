@@ -91,6 +91,9 @@ pub fn run_state_command(cfg: &OwodClientConfig, args: &[String]) -> Result<Stri
         "get" => run_state_get(cfg, rest),
         "list" => run_state_list(cfg, rest),
         "watch" => {
+            if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+                return Ok(state_usage().to_string());
+            }
             let (service_id, key, as_json) = parse_watch_args(rest)?;
             WATCH_STOP_FLAG.store(false, Ordering::SeqCst);
             // SAFETY: `handle_sigint` is async-signal-safe (only performs an atomic store).
@@ -270,6 +273,7 @@ pub fn run_state_watch_with_writer<W: Write>(
                 let _ = client.send_pong(ts_ms);
             }
             Ok(_) => {}
+            Err(CtlError::Timeout(ref msg)) if msg.contains("timed out reading frame header") => {}
             Err(CtlError::Io { ref source, .. })
                 if matches!(
                     source.kind(),
@@ -769,7 +773,7 @@ pub fn query_state_entries_in_memory(
     for col in 0..col_count {
         // SAFETY: `col` is in `0..col_count`.
         let name_ptr = unsafe { sqlite3_column_name(stmt.0, col) };
-        let name = if name_ptr.is_null() {
+        let base_name = if name_ptr.is_null() {
             format!("col_{col}")
         } else {
             // SAFETY: `name_ptr` is non-null and NUL-terminated by SQLite.
@@ -777,7 +781,13 @@ pub fn query_state_entries_in_memory(
                 .to_string_lossy()
                 .into_owned()
         };
-        columns.push(name);
+        let mut unique_name = base_name.clone();
+        let mut suffix = 2usize;
+        while columns.contains(&unique_name) {
+            unique_name = format!("{base_name}_{suffix}");
+            suffix = suffix.saturating_add(1);
+        }
+        columns.push(unique_name);
     }
 
     let mut rows = Vec::new();

@@ -1088,9 +1088,9 @@ impl UiAppState {
         }
     }
 
-    /// Routes theme changes through `owod` `theme.set` for `< 5 ms` fan-out, retaining
-    /// `propagate_theme_to_mux` / `propagate_theme_to_speak` strictly for unmigrated products
-    /// or when `owod` is absent (`OWOD.md` §4.2, Wave 4b retirement).
+    /// Routes theme changes through `owod` `theme.set` for `< 5 ms` fan-out, falling back to
+    /// `propagate_theme_to_mux` / `propagate_theme_to_speak` only in Pillar 1 standalone mode
+    /// when `owod` is absent/draining (`OWOD.md` §4.2).
     fn apply_theme_preset(&self, preset: &str) -> Result<(), ApiReply> {
         let preset_enum: Option<ThemePreset> =
             serde_json::from_value(Value::String(preset.to_owned())).ok();

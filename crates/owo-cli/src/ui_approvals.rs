@@ -370,6 +370,37 @@ impl ApprovalStore {
 
     /// Stages a validated privileged action as a `Pending` `0600` Micro-Approval Card.
     pub fn stage(&self, kind: ApprovalKind) -> Result<ApprovalCard, String> {
+        let id = format!("apr_{}", generate_csprng_hex(8));
+        self.stage_with_id(id, kind)
+    }
+
+    /// Stages an `owod` command approval card with a caller-supplied `apr_<hex>` ID under
+    /// exclusive `flock` so `owod` and `owo ui approve` share one canonical `0700`/`0600` store.
+    pub fn stage_owod_command(
+        &self,
+        approval_id: &str,
+        command: &str,
+        args_hash: &str,
+        caller_audit_hash: &str,
+        args_summary: &str,
+        high_risk: bool,
+    ) -> Result<ApprovalCard, String> {
+        if !is_valid_approval_id(approval_id) {
+            return Err(format!("invalid approval id '{approval_id}'"));
+        }
+        self.stage_with_id(
+            approval_id.to_string(),
+            ApprovalKind::OwodCommand {
+                command: command.to_string(),
+                args_hash: args_hash.to_string(),
+                caller_audit_hash: caller_audit_hash.to_string(),
+                args_summary: truncate_utf8(args_summary, MAX_ARGS_SUMMARY_BYTES),
+                high_risk,
+            },
+        )
+    }
+
+    fn stage_with_id(&self, id: String, kind: ApprovalKind) -> Result<ApprovalCard, String> {
         let (title, badge, summary, scope, diff_lines, danger, normalized_kind) =
             validate_and_describe(kind, self.config_dir.as_deref())?;
 
@@ -388,7 +419,6 @@ impl ApprovalStore {
         }
 
         let now = now_secs();
-        let id = format!("apr_{}", generate_csprng_hex(8));
         let card = ApprovalCard {
             id,
             status: ApprovalStatus::Pending,
@@ -411,68 +441,7 @@ impl ApprovalStore {
         Ok(card)
     }
 
-    /// Stages an `owod` command approval card with a caller-supplied `apr_<hex>` ID under
-    /// exclusive `flock` so `owod` and `owo ui approve` share one canonical `0700`/`0600` store.
-    pub fn stage_owod_command(
-        &self,
-        approval_id: &str,
-        command: &str,
-        args_hash: &str,
-        caller_audit_hash: &str,
-        args_summary: &str,
-        high_risk: bool,
-    ) -> Result<ApprovalCard, String> {
-        if !is_valid_approval_id(approval_id) {
-            return Err(format!("invalid approval id '{approval_id}'"));
-        }
-        let kind = ApprovalKind::OwodCommand {
-            command: command.to_string(),
-            args_hash: args_hash.to_string(),
-            caller_audit_hash: caller_audit_hash.to_string(),
-            args_summary: truncate_utf8(args_summary, MAX_ARGS_SUMMARY_BYTES),
-            high_risk,
-        };
-        let (title, badge, summary, scope, diff_lines, danger, normalized_kind) =
-            validate_and_describe(kind, self.config_dir.as_deref())?;
-
-        let _lock = ApprovalsLock::acquire(&self.dir)?;
-        self.prune_old_cards();
-
-        let existing = self.list_unlocked()?;
-        let pending_count = existing
-            .iter()
-            .filter(|c| c.status == ApprovalStatus::Pending)
-            .count();
-        if pending_count >= MAX_PENDING_APPROVALS {
-            return Err(format!(
-                "approval queue full ({MAX_PENDING_APPROVALS} pending cards); resolve existing cards in `owo ui approve`"
-            ));
-        }
-
-        let now = now_secs();
-        let card = ApprovalCard {
-            id: approval_id.to_string(),
-            status: ApprovalStatus::Pending,
-            title,
-            badge,
-            summary,
-            scope,
-            diff_lines,
-            danger,
-            high_risk,
-            action: normalized_kind,
-            created_at_secs: now,
-            expires_at_secs: now.saturating_add(APPROVAL_TTL_SECS),
-            result_message: None,
-            approval_token: None,
-            token_expires_at_secs: None,
-            token_consumed: false,
-        };
-        self.save_card(&card)?;
-        Ok(card)
-    }
-
-    /// Records an `owod`-minted single-use `60 s` token on an existing canonical approval card.
+    /// Records an `owod`-minted single-use `60 s` token on an existing `Pending` canonical card.
     pub fn record_owod_approved_token(
         &self,
         approval_id: &str,
@@ -483,15 +452,37 @@ impl ApprovalStore {
             return Err("invalid approval_id or token".to_string());
         }
         let _lock = ApprovalsLock::acquire(&self.dir)?;
-        let Ok(mut card) = self.load_card_readonly(approval_id) else {
-            return Ok(());
-        };
+        let mut card = self.load_card_readonly(approval_id)?;
+        if card.status != ApprovalStatus::Pending {
+            return Err(format!(
+                "approval '{approval_id}' is no longer pending (status: {:?})",
+                card.status
+            ));
+        }
         card.status = ApprovalStatus::Approved;
         card.approval_token = Some(token.to_string());
         card.token_expires_at_secs = Some(now_secs().saturating_add(ttl_secs));
         card.token_consumed = false;
         card.result_message = Some(format!("approved; single-use {ttl_secs}s token minted"));
         self.save_card(&card)
+    }
+
+    /// Marks an `OwodCommand` token as consumed on disk under exclusive `flock` so evicted
+    /// or expired in-memory tokens can never be replayed from disk after `prune()`.
+    pub fn mark_owod_token_consumed(&self, token: &str) -> Result<(), String> {
+        if !is_valid_approval_id(token) {
+            return Err("malformed approval_token".to_string());
+        }
+        let _lock = ApprovalsLock::acquire(&self.dir)?;
+        let cards = self.list_unlocked()?;
+        for mut card in cards {
+            if card.approval_token.as_deref() == Some(token) && !card.token_consumed {
+                card.token_consumed = true;
+                self.save_card(&card)?;
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     /// Atomically verifies and consumes a single-use `60 s` `apr_<hex>` token minted by
@@ -517,7 +508,7 @@ impl ApprovalStore {
                 return Err("approval_token expired or already consumed".to_string());
             }
             let expires_at = card.token_expires_at_secs.unwrap_or(0);
-            if now > expires_at {
+            if now >= expires_at {
                 card.token_consumed = true;
                 let _ = self.save_card(&card);
                 return Err("approval_token expired".to_string());

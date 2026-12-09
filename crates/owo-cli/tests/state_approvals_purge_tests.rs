@@ -159,6 +159,9 @@ fn spawn_mock_owod(
                                     MAX_FRAME_BYTES,
                                 );
                                 if let Some(Value::Object(delta_map)) = delta_clone.clone() {
+                                    // Sleep > 250 ms (default read timeout) to verify `owo state watch`
+                                    // survives idle read timeouts without aborting.
+                                    thread::sleep(Duration::from_millis(300));
                                     let _ = write_frame(
                                         &mut stream,
                                         &Envelope::Notify {
@@ -682,6 +685,46 @@ fn synthetic_manifest_tier2_purge_shreds_keychain_first_and_fails_closed()
         "symlink preflight must fail before any Keychain or disk op"
     );
     assert!(decoy.exists());
+
+    // 3. Manifest with unsafe `runtime_dir = "."` must fail closed before touching Keychain or disk.
+    let dot_share = home.join("share-dot");
+    ensure_secure_dir(&dot_share)?;
+    let dot_manifest = json!({
+        "schema_version": 1,
+        "service_id": "dotsynth",
+        "display_name": "OwO Dot Synth",
+        "binary_path": synth_bin.to_string_lossy(),
+        "default_policy_tier": "read-only",
+        "purge_metadata": {
+            "runtime_dir": ".",
+            "bundle_id": "dev.constdecimalserrno.owo-dotsynth",
+            "tcc_reset": false
+        }
+    });
+    write_atomic_secure(
+        &dot_share.join("dotsynth.json"),
+        &serde_json::to_vec_pretty(&dot_manifest)?,
+    )?;
+    let dot_opts = UninstallOptions {
+        component: "owo-dotsynth".into(),
+        purge_data: true,
+        dry_run: false,
+        assume_yes: true,
+        as_json: false,
+    };
+    let dot_ops = RecordingOps::new(false);
+    let dot_err = run_uninstall_with_manifests(
+        &dot_opts,
+        &paths,
+        std::slice::from_ref(&dot_share),
+        false,
+        &dot_ops,
+    );
+    assert!(
+        dot_err.is_err(),
+        "runtime_dir='.' must be rejected fail-closed"
+    );
+    assert!(dot_ops.snapshot().is_empty());
 
     // Restore regular overlay TOML and run full Tier-2 purge.
     fs::remove_file(config_dir.join("synth.toml"))?;

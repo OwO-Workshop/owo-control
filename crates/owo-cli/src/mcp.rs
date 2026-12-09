@@ -853,24 +853,6 @@ impl McpGateway {
                     None
                 };
 
-                // Enforce mcp-policy.toml visibility: hide services whose effective tier is `off`.
-                if let Some(ref svc) = service_id
-                    && effective
-                        .mcp_policy
-                        .effective_tier(svc, self.opts.profile.as_deref())
-                        == PolicyTier::Off
-                {
-                    let text = serde_json::to_string_pretty(&json!({
-                        "owod_running": true,
-                        "entries": [],
-                    }))
-                    .map_err(|e| e.to_string())?;
-                    return Ok(ToolCallResult {
-                        content: vec![ToolContent::text(text)],
-                        is_error: false,
-                    });
-                }
-
                 let params = StateGetParams { service_id, key };
                 let owod_res = connect_owod_client(
                     &self.opts.runtime_dir,
