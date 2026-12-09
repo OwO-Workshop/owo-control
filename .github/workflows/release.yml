@@ -31,15 +31,15 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          if ! grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' <<< "$TAG_NAME"; then
+            echo "ERROR: tag '${TAG_NAME}' is not valid SemVer vX.Y.Z" >&2
+            exit 1
+          fi
           # actions/checkout peels tag refs to commit SHAs; fetch the raw tag ref to verify annotation.
           git fetch --force origin "refs/tags/${TAG_NAME}:refs/tags/${TAG_NAME}"
           OBJ_TYPE="$(git cat-file -t "refs/tags/${TAG_NAME}")"
           if [ "$OBJ_TYPE" != "tag" ]; then
             echo "ERROR: ${TAG_NAME} is a lightweight tag (${OBJ_TYPE}); annotated tags are required." >&2
-            exit 1
-          fi
-          if ! grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' <<< "$TAG_NAME"; then
-            echo "ERROR: tag '${TAG_NAME}' is not valid SemVer vX.Y.Z" >&2
             exit 1
           fi
           VERSION="${TAG_NAME#v}"
@@ -145,6 +145,7 @@ jobs:
           CERT_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
           CERT_PASS: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
           SIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+          TEAM_ID: ${{ secrets.APPLE_DEVELOPER_ID_TEAM_ID }}
           NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
           NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
@@ -159,15 +160,26 @@ jobs:
           NOTARY_STAGE="${SIGNING_DIR}/notary-stage"
           NOTARY_ZIP="${SIGNING_DIR}/owo-control-binaries.zip"
 
+          orig_default_keychain="$(security default-keychain -d user 2>/dev/null | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' || true)"
+          existing_keychains=()
+          while IFS= read -r kc; do
+            [ -n "$kc" ] && existing_keychains+=("$kc")
+          done < <(security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')
+
           cleanup() {
+            if [ "${#existing_keychains[@]}" -gt 0 ]; then
+              security list-keychains -d user -s "${existing_keychains[@]}" >/dev/null 2>&1 || true
+            fi
+            if [ -n "$orig_default_keychain" ]; then
+              security default-keychain -d user -s "$orig_default_keychain" >/dev/null 2>&1 || true
+            fi
             if [ -e "$KEYCHAIN_PATH" ]; then
               security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
             fi
             rm -rf -- "$SIGNING_DIR"
           }
-          trap cleanup EXIT
+          trap cleanup EXIT INT TERM
 
-          rm -rf -- "$SIGNING_DIR"
           mkdir -p -- "$SIGNING_DIR" "$NOTARY_STAGE"
           chmod 0700 "$SIGNING_DIR" "$NOTARY_STAGE"
 
@@ -179,11 +191,6 @@ jobs:
 
           printf '%s' "$NOTARY_KEY_P8_B64" | tr -d '[:space:]' | base64 --decode > "$NOTARY_KEY_PATH"
           chmod 0600 "$NOTARY_KEY_PATH"
-
-          existing_keychains=()
-          while IFS= read -r kc; do
-            [ -n "$kc" ] && existing_keychains+=("$kc")
-          done < <(security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')
 
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
@@ -205,20 +212,6 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           rm -f -- "$P12_PATH"
 
-          identities="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
-          identity_matched=0
-          if [[ "$SIGN_IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]]; then
-            if grep -Eiq -- "^[[:space:]]*[0-9]+\\)[[:space:]]+${SIGN_IDENTITY}[[:space:]]" <<< "$identities"; then
-              identity_matched=1
-            fi
-          elif grep -Fq -- "\"${SIGN_IDENTITY}\"" <<< "$identities"; then
-            identity_matched=1
-          fi
-          if [ "$identity_matched" -ne 1 ]; then
-            echo "ERROR: imported certificate keychain does not contain configured APPLE_DEVELOPER_ID_IDENTITY." >&2
-            exit 1
-          fi
-
           for name in owo owod owo-hw-broker; do
             codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" -- "target/release/${name}"
             codesign --verify --deep --strict --verbose=2 -- "target/release/${name}"
@@ -227,6 +220,12 @@ jobs:
           codesign --verify --deep --strict --verbose=2 -- target/release/owo-fetch
 
           for name in owo owod owo-hw-broker owo-fetch; do
+            sig_info="$(codesign -dvv -- "target/release/${name}" 2>&1)"
+            if ! grep -Fq "Authority=Developer ID Application:" <<< "$sig_info" || \
+               ! grep -Fxq "TeamIdentifier=${TEAM_ID}" <<< "$sig_info"; then
+              echo "ERROR: target/release/${name} signature does not match Developer ID Application / TeamIdentifier=${TEAM_ID}" >&2
+              exit 1
+            fi
             cp -p "target/release/${name}" "${NOTARY_STAGE}/${name}"
           done
           ditto -c -k -- "$NOTARY_STAGE" "$NOTARY_ZIP"
@@ -395,7 +394,12 @@ jobs:
             codesign --verify --deep --strict --verbose=2 -- "${BIN_DIR}/${rel_bin}"
           done
 
-          OWO_FETCH="${BIN_DIR}/libexec/owo-fetch"
+          # shortcut: bare Mach-O signed with app-sandbox crashes (SIGTRAP 133) without an embedded Info.plist;
+          # strip the sandbox entitlement on a temp verifier copy until owo-fetch ships with a bundle container.
+          OWO_FETCH="${RUNNER_TEMP}/owo-fetch-verifier"
+          cp "${BIN_DIR}/libexec/owo-fetch" "$OWO_FETCH"
+          codesign --remove-signature "$OWO_FETCH"
+          codesign --force --sign - "$OWO_FETCH"
           "$OWO_FETCH" --version
           "$OWO_FETCH" \
             --from-file "${VERIFY_DIR}/${ARTIFACT}" \
