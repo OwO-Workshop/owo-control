@@ -1,0 +1,296 @@
+//! Peer authentication cache (`30 s` / `64`-entry `Security.framework` cache) and
+//! `CallerOrigin` / PTY-ancestry trust-boundary enforcement (`SPEC.md` §4).
+
+use std::collections::HashMap;
+use std::os::fd::RawFd;
+use std::time::{Duration, Instant};
+
+use owo_ctl::{
+    AuditToken, CallerOrigin, CtlError, MAX_PID_ANCESTRY_HOPS, PeerAuthPolicy,
+    PeerCodeSigningIdentity, PeerRole, VerifiedPeer, is_pid_descendant_of, verify_peer_with_policy,
+};
+
+/// TTL for cached offline `Security.framework` peer verification results (`SPEC.md` §4).
+pub const CODE_SIGNING_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Maximum entries retained in the `audit_token_t` code-signing cache (`SPEC.md` §4).
+pub const CODE_SIGNING_CACHE_MAX_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone)]
+struct CachedSigning {
+    identity: Option<PeerCodeSigningIdentity>,
+    cached_at: Instant,
+}
+
+/// Bounded `30 s` / `64`-entry cache keyed by the full 32-byte Mach `audit_token_t`.
+#[derive(Debug, Default)]
+pub struct PeerAuthCache {
+    entries: HashMap<AuditToken, CachedSigning>,
+}
+
+impl PeerAuthCache {
+    /// Creates an empty cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Looks up a fresh cached code-signing identity for `token`.
+    #[must_use]
+    pub fn get(&self, token: &AuditToken, now: Instant) -> Option<Option<PeerCodeSigningIdentity>> {
+        let entry = self.entries.get(token)?;
+        if now.saturating_duration_since(entry.cached_at) <= CODE_SIGNING_CACHE_TTL {
+            Some(entry.identity.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Inserts a verified identity, evicting expired entries or the oldest entry at capacity.
+    pub fn insert(
+        &mut self,
+        token: AuditToken,
+        identity: Option<PeerCodeSigningIdentity>,
+        now: Instant,
+    ) {
+        self.entries
+            .retain(|_, v| now.saturating_duration_since(v.cached_at) <= CODE_SIGNING_CACHE_TTL);
+        if self.entries.len() >= CODE_SIGNING_CACHE_MAX_ENTRIES
+            && !self.entries.contains_key(&token)
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.cached_at)
+                .map(|(k, _)| *k)
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(
+            token,
+            CachedSigning {
+                identity,
+                cached_at: now,
+            },
+        );
+    }
+
+    /// Verifies a newly accepted `AF_UNIX` peer with fail-closed `getpeereid` + `LOCAL_PEERTOKEN`
+    /// + cached offline `Security.framework` + `LOCAL_PEERPID` PTY-ancestry walk.
+    pub fn verify_accepted_peer(
+        &mut self,
+        fd: RawFd,
+        mux_pids: &[i32],
+        verify_code_signing: bool,
+        required_team_id: Option<&str>,
+    ) -> Result<VerifiedPeer, CtlError> {
+        let now = Instant::now();
+        // First run kernel `getpeereid` + `LOCAL_PEERTOKEN` + `LOCAL_PEERPID` (fast, zero SecCode).
+        let base_policy = PeerAuthPolicy {
+            verify_code_signing: false,
+            required_team_id: None,
+            mux_pids: mux_pids.to_vec(),
+            reject_pty_descendants: false,
+        };
+        let mut peer = verify_peer_with_policy(fd, &base_policy)?;
+
+        if verify_code_signing {
+            if let Some(cached_sig) = self.get(&peer.audit_token, now) {
+                peer.code_signing = cached_sig;
+            } else {
+                let full_policy = PeerAuthPolicy {
+                    verify_code_signing: true,
+                    required_team_id: required_team_id.map(str::to_owned),
+                    mux_pids: mux_pids.to_vec(),
+                    reject_pty_descendants: false,
+                };
+                let verified = verify_peer_with_policy(fd, &full_policy)?;
+                self.insert(verified.audit_token, verified.code_signing.clone(), now);
+                peer = verified;
+            }
+        }
+
+        Ok(peer)
+    }
+}
+
+/// Computes the canonical `CallerOrigin` after `hello` / `register`, preserving kernel-detected
+/// `CallerOrigin::PtyDescendant` (never allowing a PTY descendant to upgrade its origin).
+#[must_use]
+pub fn classify_caller_origin(
+    peer: &VerifiedPeer,
+    role: PeerRole,
+    service_id: Option<&str>,
+    capabilities: &[String],
+    mux_pids: &[i32],
+) -> CallerOrigin {
+    if peer.origin == CallerOrigin::PtyDescendant
+        || mux_pids.iter().any(|&mux_pid| {
+            peer.pid != mux_pid && is_pid_descendant_of(peer.pid, mux_pid).unwrap_or(false)
+        })
+    {
+        return CallerOrigin::PtyDescendant;
+    }
+
+    match role {
+        PeerRole::Product => {
+            if let Some(svc) = service_id {
+                CallerOrigin::Product(svc.to_owned())
+            } else {
+                CallerOrigin::LocalCli
+            }
+        }
+        PeerRole::Client => {
+            if capabilities.iter().any(|c| c == "origin:mcp" || c == "mcp") {
+                CallerOrigin::AgentMcp
+            } else if capabilities
+                .iter()
+                .any(|c| c == "origin:ui" || c == "human_ui")
+            {
+                CallerOrigin::HumanUi
+            } else {
+                CallerOrigin::LocalCli
+            }
+        }
+        _ => CallerOrigin::LocalCli,
+    }
+}
+
+/// Returns `true` when `origin` MUST be blocked with `PTY_ANCESTRY_DENIED` (`SPEC.md` §4).
+///
+/// Any `CallerOrigin::PtyDescendant` (process descending from a registered `OwO Mux` PID) is
+/// fail-closed blocked from Mux orchestration (`mux.*`) and privileged hub mutations
+/// (`theme.set`, `update.apply`, `update.drain`, `update.prepare`, `register`).
+#[must_use]
+pub fn is_pty_descendant_blocked(
+    origin: &CallerOrigin,
+    method: &str,
+    target_service: Option<&str>,
+) -> bool {
+    if *origin != CallerOrigin::PtyDescendant {
+        return false;
+    }
+    if matches!(
+        method,
+        "register" | "theme.set" | "update.apply" | "update.drain" | "update.prepare"
+    ) {
+        return true;
+    }
+    if method == "command.invoke" {
+        return target_service == Some("mux") || target_service == Some("control");
+    }
+    false
+}
+
+/// Verifies whether an accepted `ui.sock` peer is an authenticated `OwO Mux` orchestrator
+/// (`OWOD.md` §4.2, replacing legacy `peer.pid == parent_id()` which breaks under PID 1 `launchd`).
+///
+/// Requires:
+/// - `peer.pid` matches a live `registered_mux_pid`,
+/// - `peer.origin != CallerOrigin::PtyDescendant`, and
+/// - `peer` is not a descendant of any other registered Mux PID (anti-PTY check).
+#[must_use]
+pub fn is_authenticated_mux_ui_peer(peer: &VerifiedPeer, registered_mux_pids: &[i32]) -> bool {
+    if peer.origin == CallerOrigin::PtyDescendant {
+        return false;
+    }
+    if !registered_mux_pids.contains(&peer.pid) {
+        return false;
+    }
+    // Ensure the peer is not a child PTY process of another registered Mux instance.
+    for &mux_pid in registered_mux_pids {
+        if mux_pid != peer.pid && is_pid_descendant_of(peer.pid, mux_pid).unwrap_or(false) {
+            return false;
+        }
+    }
+    let _ = MAX_PID_ANCESTRY_HOPS;
+    true
+}
+
+/// Formats `CallerOrigin` as a stable badge string for `audit.jsonl` and Control Console rows.
+#[must_use]
+pub fn caller_origin_label(origin: &CallerOrigin) -> &'static str {
+    match origin {
+        CallerOrigin::Product(_) => "Product",
+        CallerOrigin::HumanUi => "HumanUi",
+        CallerOrigin::LocalCli => "LocalCli",
+        CallerOrigin::AgentMcp => "AgentMcp",
+        CallerOrigin::PtyDescendant => "PtyDescendant",
+        _ => "LocalCli",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_peer(pid: i32, origin: CallerOrigin) -> VerifiedPeer {
+        VerifiedPeer {
+            euid: 501,
+            egid: 20,
+            pid,
+            pidversion: 1,
+            audit_token: [501, 501, 20, 501, 20, pid as u32, 1, 1],
+            code_signing: None,
+            origin,
+        }
+    }
+
+    #[test]
+    fn pty_descendant_cannot_upgrade_origin_and_is_blocked_on_mux_and_mutations() {
+        let peer = fake_peer(9999, CallerOrigin::PtyDescendant);
+        let origin = classify_caller_origin(
+            &peer,
+            PeerRole::Product,
+            Some("mux"),
+            &["origin:ui".into()],
+            &[1000],
+        );
+        assert_eq!(origin, CallerOrigin::PtyDescendant);
+        assert!(is_pty_descendant_blocked(
+            &origin,
+            "command.invoke",
+            Some("mux")
+        ));
+        assert!(is_pty_descendant_blocked(&origin, "theme.set", None));
+        assert!(is_pty_descendant_blocked(&origin, "update.apply", None));
+        assert!(is_pty_descendant_blocked(&origin, "update.drain", None));
+        assert!(is_pty_descendant_blocked(&origin, "register", None));
+        assert!(!is_pty_descendant_blocked(&origin, "health.get", None));
+    }
+
+    #[test]
+    fn ui_sock_mux_auth_requires_registered_mux_pid_and_rejects_pty_descendant() {
+        let mux_peer = fake_peer(4242, CallerOrigin::LocalCli);
+        assert!(is_authenticated_mux_ui_peer(&mux_peer, &[4242]));
+        assert!(!is_authenticated_mux_ui_peer(&mux_peer, &[9999]));
+
+        let pty_peer = fake_peer(4242, CallerOrigin::PtyDescendant);
+        assert!(!is_authenticated_mux_ui_peer(&pty_peer, &[4242]));
+    }
+
+    #[test]
+    fn code_signing_cache_enforces_ttl_and_capacity() {
+        let mut cache = PeerAuthCache::new();
+        let t0 = Instant::now();
+        for i in 0..(CODE_SIGNING_CACHE_MAX_ENTRIES + 5) {
+            let token: AuditToken = [i as u32, 501, 20, 501, 20, (100 + i) as u32, 1, 1];
+            cache.insert(token, None, t0 + Duration::from_millis(i as u64));
+        }
+        assert_eq!(cache.entries.len(), CODE_SIGNING_CACHE_MAX_ENTRIES);
+
+        let expired_check = t0 + CODE_SIGNING_CACHE_TTL + Duration::from_secs(10);
+        let probe: AuditToken = [
+            (CODE_SIGNING_CACHE_MAX_ENTRIES + 4) as u32,
+            501,
+            20,
+            501,
+            20,
+            (100 + CODE_SIGNING_CACHE_MAX_ENTRIES + 4) as u32,
+            1,
+            1,
+        ];
+        assert!(cache.get(&probe, expired_check).is_none());
+    }
+}

@@ -128,6 +128,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "owo-ctl"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "owo-fetch"
 version = "0.1.0"
 dependencies = [
@@ -155,6 +164,20 @@ name = "owo-ipc"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "owod"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "libc",
+ "owo-cli",
+ "owo-config",
+ "owo-ctl",
  "serde",
  "serde_json",
  "thiserror",

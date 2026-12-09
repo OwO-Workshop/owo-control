@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://owo-workshop.github.io/owo-spec/schemas/v1/mcp-policy.schema.json",
   "title": "OwO Unified MCP Policy (mcp-policy.toml)",
-  "description": "Fail-closed policy at ~/.config/owo/mcp-policy.toml (mode 0600) governing standalone `owo mcp` and per-product Service RPC v1 MCP surfaces (`owo_<service>_<action>`). Every OwO product enforces 100% Agent-User Action Parity (CHARTER.md Pillar 5): everyday actions run per tier, while privileged or trust-boundary mutations resolve to 'prompt-user' (staging a 1-click human Micro-Approval Card or Touch ID confirmation — never silently auto-applied). Malformed, missing, or world/group-writable policy files immediately fail closed to 'off' across all services.",
+  "description": "Fail-closed policy at ~/.config/owo/mcp-policy.toml (mode 0600) governing the unified `owo mcp` router and `owo <service> <action>` / `owo-ctl/v1` Service RPC v1 surfaces (`owo_<service>_<action>`). Every OwO product enforces 100% Agent-User Action Parity (CHARTER.md Pillar 5): everyday actions run per tier, while privileged or trust-boundary mutations resolve to 'prompt-user' (staging a 1-click human Micro-Approval Card or Touch ID confirmation — never silently auto-applied). Malformed, missing, or world/group-writable policy files immediately fail closed to 'off' across all services.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "default_action"],

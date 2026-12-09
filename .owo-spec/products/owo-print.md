@@ -6,13 +6,13 @@
 
 ## 1. Product Description
 
-### OwO Print (`owo-print` + `owo-printd` + `owo ui print`)
-A native Apple Silicon Rust CLI (**`owo-print`**) and local daemon (**`owo-printd`**) that bridges CAD/mesh outputs directly to LAN-attached 3D printers without touching a cloud service:
+### OwO Print (`owo print <action>` + `libexec/owo-printd` + `owo ui print`)
+A native Apple Silicon Rust local daemon (**`libexec/owo-printd`**, off `$PATH`) controlled via the unified **`owo print <action>`** CLI, **`owo mcp --service print`**, and **`owo ui print`** that bridges CAD/mesh outputs directly to LAN-attached 3D printers without touching a cloud service:
 - **Strictly LAN-Only Local-Hardware Peripheral Control:** Connects exclusively over TLS to pinned **RFC 1918** (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) or IPv4 link-local (`169.254.0.0/16`, excluding cloud metadata endpoints `169.254.169.254` IMDS and `169.254.170.2` AWS ECS task metadata) printer IPs (`MQTT :8883`, `FTPS :990`, local camera stream). **Zero internet access, zero Bambu Cloud, zero remote relays — public IPs, cloud metadata endpoints, unpinned hostnames, and loopback spoofs are rejected fail-closed.**
 - **Headless Slicing Wrapper (`SlicerBackend` Trait):** Wraps local installations of **`OrcaSlicer`** or **`BambuStudio` CLI** behind a clean `SlicerBackend` trait (explicitly **NOT** writing a slicer or toolpath engine from scratch). Invokes slicer binaries directly with explicit argv arrays (zero shell interpolation), validates input/output paths against traversal and symlinks, and extracts sliced `.gcode.3mf` estimates (filament grams, print time, Vortek hotend / AMS slot map, plate count).
 - **Multi-Printer Extensibility (`PrinterBackend` Trait):** First-class support for **Bambu Lab H2C** with **Vortek multi-hotend** and AMS filament mapping in LAN Only + Developer Mode, with a clean `PrinterBackend` trait enabling additional Bambu Lab (`X1C`, `P1S`, `A1`) and Klipper/Moonraker printers over LAN.
 - **On-Demand Local WebView Dashboard (`owo ui print`) & Three-Surface Settings:** Styled by `.owo-spec/ui-kit/` + `.owo-spec/themes/` (9 shared presets, default `owo_brass`, `< 30 kB` self-hosted OFL fonts, zero external URLs) while displaying **OwO Print's own logo** — opens per the [`owo ui` launcher contract](owo-control.md#3a-owo-ui-launcher-contract-normative) across all three equal settings/control surfaces: **MCP** (`owo_print_*`), **standalone WebView** (`127.0.0.1` + 32-hex `X-OwO-Token`), or as an **`OwO Mux` Session** (`owo-ui://` -> `0600` `AF_UNIX`, 0 TCP ports). Displays live bed camera frames, nozzle/bed/chamber temperatures, Vortek hotend & AMS slot status, job progress, and 1-click **Physical Safety Micro-Approval Cards**.
-- **Mandatory Per-Product MCP & Physical Safety Gate (`CHARTER.md` Pillar 5):** Exposes 23 `owo_print_*` tools over `0600` `AF_UNIX` Service RPC v1 (`~/Library/Application Support/owo/print/control.sock`), invokable both standalone (`owo-print mcp`) and via `owo mcp --service print`. Read-only telemetry, headless slicing, camera snapshot inspection, and local queue bookkeeping execute without moving hardware; **physical printer and plate-gate actions** (`owo_print_upload_and_start_print`, `owo_print_pause_print`, `owo_print_resume_print`, `owo_print_stop_print`, `owo_print_set_temps`, `owo_print_set_chamber_light`, `owo_print_set_speed_profile`, `owo_print_send_gcode`, `owo_print_queue_start_next`, `owo_print_queue_confirm_plate_cleared`) **ALWAYS** resolve to **`prompt-user`** and stage a 1-click human Micro-Approval Card showing the live bed camera frame, current/target temperatures, and Vortek/AMS filament mapping before a single motor or heater moves.
+- **Mandatory Per-Product MCP & Physical Safety Gate (`CHARTER.md` Pillar 5):** Exposes 23 `owo_print_*` tools over `0600` `AF_UNIX` `owo-ctl/v1` / Service RPC v1 (`~/Library/Application Support/owo/print/control.sock`), routed via `owo mcp --service print` / `owo mcp --profile maker` (with direct `control.sock` fallback when `owod` is absent). Read-only telemetry, headless slicing, camera snapshot inspection, and local queue bookkeeping execute without moving hardware; **physical printer and plate-gate actions** (`owo_print_upload_and_start_print`, `owo_print_pause_print`, `owo_print_resume_print`, `owo_print_stop_print`, `owo_print_set_temps`, `owo_print_set_chamber_light`, `owo_print_set_speed_profile`, `owo_print_send_gcode`, `owo_print_queue_start_next`, `owo_print_queue_confirm_plate_cleared`) **ALWAYS** resolve to **`prompt-user`** and stage a 1-click human Micro-Approval Card showing the live bed camera frame, current/target temperatures, and Vortek/AMS filament mapping before a single motor or heater moves.
 
 ### Who It Is For
 - Apple Silicon hardware engineers and makers running Bambu Lab H2C (or other LAN-only Bambu/Klipper printers) alongside coding and CAD agents ([`OwO Maker`](owo-maker.md) / `build123d` / `OwO Mux` / official Figma MCP) who want fast, scriptable, agent-inspectable local slicing and printing with zero cloud tethering and hard physical safety gates.
@@ -30,13 +30,13 @@ A native Apple Silicon Rust CLI (**`owo-print`**) and local daemon (**`owo-print
 | Surface | OwO Print |
 |---|---|
 | **GitHub Repo** | `OwO-Workshop/owo-print` (Layer 2 local-hardware fabrication) |
-| **CLI & Daemon** | `owo-print` (CLI + `owo-print mcp` stdio bridge) · `owo-printd` (local LAN printer & camera daemon) |
+| **CLI & Daemon** | CLI: `owo print <action>` (via `bin/owo`) · Daemon (off `$PATH`): `libexec/owo-printd` (local LAN printer & camera daemon) |
 | **WebView Surface** | `owo ui print` (on-demand `.owo-spec/ui-kit/` + `.owo-spec/themes/` dashboard & Physical Safety Micro-Approval Cards; zero standalone `.app`) |
 | **Trust Zone** | Zone B1 local runtime with **strictly scoped LAN-only local-hardware peripheral boundary** (TLS to pinned RFC 1918 / link-local printer IPs ONLY; zero internet) |
 | **User Config (`0700` dir / `0600` file, non-secret)** | `~/.config/owo/print.toml` (`schemas/v1/print.schema.json`: printer profiles, pinned LAN IPs, serials, models, slicer CLI paths/profiles; **zero `access_code` or secrets in TOML**) |
 | **Credential Storage** | macOS Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, zero iCloud sync, zero plaintext on disk) for Bambu LAN Access Codes and printer TLS pins |
 | **Control Socket (`0700` dir / `0600` sock)** | `~/Library/Application Support/owo/print/control.sock` (`getpeereid()` + `LOCAL_PEERTOKEN` authenticated `AF_UNIX`) |
-| **MCP Wire Prefix** | `owo_print_*` (`owo-print mcp` standalone and via `owo mcp --service print`, Pillar 5 100% Agent-User Action Parity) |
+| **MCP Wire Prefix** | `owo_print_*` (via `owo mcp --service print` / `owo mcp --profile maker` with direct `control.sock` fallback when `owod` is absent, Pillar 5 100% Agent-User Action Parity) |
 | **Environment Variables** | `OWO_PRINT_*` |
 | **Platform Target** | `aarch64-apple-darwin` (Apple Silicon M1-M4+ macOS) exclusively |
 | **License** | Apache-2.0 (verbatim 201-line `templates/LICENSE-APACHE-2.0`, No-CLA Inbound = Outbound) |
@@ -48,10 +48,10 @@ A native Apple Silicon Rust CLI (**`owo-print`**) and local daemon (**`owo-print
 ### Core Traits & Local Dataflow
 
 ```text
-[CLI / Agent / owo ui print]
-   |  (0600 AF_UNIX: ~/Library/Application Support/owo/print/control.sock, getpeereid + LOCAL_PEERTOKEN)
+[owo print <action> / owo mcp --service print / owo ui print]
+   |  (0600 AF_UNIX: owod.sock -> ~/Library/Application Support/owo/print/control.sock, getpeereid + LOCAL_PEERTOKEN)
    v
-[owo-printd (aarch64-apple-darwin)]
+[libexec/owo-printd (aarch64-apple-darwin, off $PATH)]
    |-- Config: ~/.config/owo/print.toml (non-secret profiles, validated vs schemas/v1/print.schema.json)
    |-- Secrets: macOS Keychain (WhenUnlockedThisDeviceOnly) -> Bambu LAN Access Code
    |-- SlicerBackend trait (local subprocess, explicit argv, shell=false)
@@ -133,7 +133,7 @@ Per [`CHARTER.md`](../CHARTER.md) Pillar 2 and [`policies/security.md`](../polic
   - `owo mcp --service print` routes `owo_print_*` calls over `~/Library/Application Support/owo/print/control.sock` governed by `~/.config/owo/mcp-policy.toml` (`services.print`).
 - **With OwO Mux (Opt-In `[mux_bridge]` & Webview Session):**
   - Opens `owo ui print` as a [Mux webview session](owo-control.md#mux-webview-sessions) over `owo-ui://` (`0600` `AF_UNIX`, 0 TCP ports) alongside CAD/build agent sessions.
-  - Optional `[mux_bridge]` table in `~/.config/owo/print.toml` (`schemas/v1/print.schema.json`; fail-closed default `enabled = false` — zero threads, zero `AF_UNIX` probes, zero idle wakeups when omitted or disabled) registers active printers (`mode = "per_printer"` or `"fleet"`, configurable `folder` default `"3D Print"`) in `OwO Mux`'s Left Sidebar via `owo-mux ctl session register-app --surface print` (or deep-linked `--surface print/<printer_id>`). Clicking a printer session acknowledges `unread_attention` and opens/focuses `owo ui print` as a Mux webview session.
+  - Optional `[mux_bridge]` table in `~/.config/owo/print.toml` (`schemas/v1/print.schema.json`; fail-closed default `enabled = false` — zero threads, zero `AF_UNIX` probes, zero idle wakeups when omitted or disabled) registers active printers (`mode = "per_printer"` or `"fleet"`, configurable `folder` default `"3D Print"`) in `OwO Mux`'s Left Sidebar via `owo-ctl/v1` / `mux/control.sock` IPC (`mux.register_external_app_session` with `surface: "print"`, or deep-linked `"print/<printer_id>"`). Clicking a printer session acknowledges `unread_attention` and opens/focuses `owo ui print` as a Mux webview session.
   - Translates printer state into `OwO Mux`'s 4-state attention vocabulary (`error` > `needs_attention` > `running` > `stopped`, highest severity wins; `error` and `needs_attention` bypass `debounce_ms` immediately, steady-state updates coalesce and deduplicate; reconnect uses bounded exponential backoff `reconnect_initial_ms..=reconnect_max_ms` and never blocks or panics printer telemetry). Sidebar titles and subtitles never include LAN IPs, access codes, TLS certs, or filesystem paths.
 - **With OwO Maker (`OwO-Workshop/owo-maker`, `build123d` / `ADR-0014`):** Pairs lean standalone `OwO Print` with `OwO Maker` (and official Figma MCP) in the **OwO Maker** persona suite (`owo mcp --profile maker`), bridging local `build123d` `.step` / `.stl` exports straight into headless slicing and human-approved test prints on Bambu Lab H2C without leaving the local FOSS + LAN workflow.
 
