@@ -1,4 +1,4 @@
-//! Five authoritative in-memory hub tables (`OWOD.md` §3.1) plus atomic `0600` offline
+//! Six authoritative in-memory hub tables (`OWOD.md` §3.1) plus atomic `0600` offline
 //! ability cache (`~/Library/Application Support/owo/cache/abilities/<service_id>.json`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -7,15 +7,15 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use owo_config::{
-    ConfigFile as OwoConfigFile, ensure_secure_dir, read_secure_string, write_atomic_secure,
-};
+use owo_config::{ensure_secure_dir, read_secure_string, write_atomic_secure};
 use owo_ctl::{
-    AbilityManifest, AuditToken, ComponentUpdateRecord, FleetHealthEntry, FleetHealthStatus,
-    HealthReportParams, ProductAbilitiesRecord, ReadinessState, RegisterParams,
-    ServiceHealthStatus, ThemePreset, UpdateSource, VerifiedPeer, is_valid_service_id,
-    is_valid_topic_pattern,
+    AbilityManifest, AuditToken, CallerOrigin, ComponentUpdateRecord, ErrorCode, ErrorObject,
+    FleetHealthEntry, FleetHealthStatus, HealthReportParams, ProductAbilitiesRecord,
+    ReadinessState, RegisterParams, ServiceHealthStatus, StateDeltaParams, StateEntry,
+    SummaryState, ThemePreset, UpdateSource, VerifiedPeer, is_valid_config_file,
+    is_valid_service_id, is_valid_topic_pattern,
 };
+use serde_json::{Map, Value};
 
 /// Unique connection identifier assigned by the `kqueue` reactor.
 pub type ConnId = u64;
@@ -229,6 +229,23 @@ pub struct FileEchoFingerprint {
     pub blake3_hex: String,
 }
 
+/// Tracked state for one config file in `ConfigGeneration`.
+#[derive(Debug, Clone)]
+struct TrackedConfigFile {
+    fingerprint: FileEchoFingerprint,
+    generation: u64,
+    top_level_keys: BTreeMap<String, String>,
+}
+
+/// Change notification emitted by [`ConfigGeneration::scan_dir_changes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigFileChange {
+    pub file: String,
+    pub generation: u64,
+    pub blake3: String,
+    pub changed_keys: Vec<String>,
+}
+
 /// Table 3: Monotonic `config_rev`, per-file BLAKE3 echo suppression, and active theme preset.
 #[derive(Debug)]
 pub struct ConfigGeneration {
@@ -236,7 +253,7 @@ pub struct ConfigGeneration {
     pub theme_preset: ThemePreset,
     pub accent_hex: Option<String>,
     pub follow_system: bool,
-    fingerprints: HashMap<OwoConfigFile, FileEchoFingerprint>,
+    files: HashMap<String, TrackedConfigFile>,
 }
 
 impl Default for ConfigGeneration {
@@ -246,7 +263,7 @@ impl Default for ConfigGeneration {
             theme_preset: ThemePreset::OwoBrass,
             accent_hex: None,
             follow_system: false,
-            fingerprints: HashMap::new(),
+            files: HashMap::new(),
         }
     }
 }
@@ -270,25 +287,32 @@ impl ConfigGeneration {
         self.config_rev
     }
 
-    /// Scans `config_dir` for real (non-echo) changes across canonical OwO TOML files.
+    /// Returns tracked `(generation, blake3_hex)` for `filename` if known.
+    #[must_use]
+    pub fn file_meta(&self, filename: &str) -> Option<(u64, &str)> {
+        self.files
+            .get(filename)
+            .map(|t| (t.generation, t.fingerprint.blake3_hex.as_str()))
+    }
+
+    /// Scans `config_dir` for real (non-echo) changes across valid `*.toml` config files.
     ///
-    /// Returns `(ConfigFile, generation, blake3_hex)` for every file whose `(ino, mtime, blake3)`
-    /// changed since the last scan.
-    pub fn scan_dir_changes(&mut self, config_dir: &Path) -> Vec<(OwoConfigFile, u64, String)> {
-        let files: [OwoConfigFile; 8] = [
-            OwoConfigFile::Owo,
-            OwoConfigFile::Mux,
-            OwoConfigFile::Speak,
-            OwoConfigFile::Hardware,
-            OwoConfigFile::Macros,
-            OwoConfigFile::Print,
-            OwoConfigFile::Maker,
-            OwoConfigFile::McpPolicy,
-        ];
+    /// Returns a [`ConfigFileChange`] for every file whose `(ino, mtime, blake3)` changed since
+    /// the last scan (skipping initial priming and identical content writes to prevent echo loops).
+    pub fn scan_dir_changes(&mut self, config_dir: &Path) -> Vec<ConfigFileChange> {
+        let Ok(entries) = fs::read_dir(config_dir) else {
+            return Vec::new();
+        };
+        let mut filenames: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .filter(|name| is_valid_config_file(name))
+            .collect();
+        filenames.sort();
 
         let mut changed = Vec::new();
-        for cfg_file in files {
-            let path = config_dir.join(cfg_file.filename());
+        for filename in filenames {
+            let path = config_dir.join(&filename);
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
@@ -305,17 +329,98 @@ impl ConfigGeneration {
                 mtime_nsec: meta.mtime_nsec(),
                 blake3_hex: blake3_hex.clone(),
             };
-            if self.fingerprints.get(&cfg_file) != Some(&fp) {
-                let is_initial = !self.fingerprints.contains_key(&cfg_file);
-                self.fingerprints.insert(cfg_file, fp);
-                if !is_initial {
-                    self.config_rev = self.config_rev.saturating_add(1);
-                    changed.push((cfg_file, self.config_rev, blake3_hex));
+            let new_keys = extract_toml_top_keys(&content);
+
+            if let Some(prev) = self.files.get(&filename) {
+                if prev.fingerprint == fp {
+                    continue;
                 }
+                let content_changed = prev.fingerprint.blake3_hex != fp.blake3_hex;
+                let changed_keys = diff_top_keys(&prev.top_level_keys, &new_keys);
+                let next_gen = if content_changed {
+                    self.config_rev = self.config_rev.saturating_add(1);
+                    self.config_rev
+                } else {
+                    prev.generation
+                };
+                self.files.insert(
+                    filename.clone(),
+                    TrackedConfigFile {
+                        fingerprint: fp,
+                        generation: next_gen,
+                        top_level_keys: new_keys,
+                    },
+                );
+                if content_changed {
+                    changed.push(ConfigFileChange {
+                        file: filename,
+                        generation: next_gen,
+                        blake3: blake3_hex,
+                        changed_keys,
+                    });
+                }
+            } else {
+                self.files.insert(
+                    filename,
+                    TrackedConfigFile {
+                        fingerprint: fp,
+                        generation: self.config_rev,
+                        top_level_keys: new_keys,
+                    },
+                );
             }
         }
         changed
     }
+}
+
+fn extract_toml_top_keys(content: &str) -> BTreeMap<String, String> {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    let mut current_section: Option<String> = None;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let inner = line.trim_matches(|c| c == '[' || c == ']').trim();
+            let top = inner.split('.').next().unwrap_or(inner).trim();
+            if !top.is_empty() {
+                current_section = Some(top.to_owned());
+                map.entry(top.to_owned()).or_default().push_str(line);
+                map.entry(top.to_owned()).or_default().push('\n');
+            }
+            continue;
+        }
+        if let Some(ref sec) = current_section {
+            let buf = map.entry(sec.clone()).or_default();
+            buf.push_str(line);
+            buf.push('\n');
+        } else if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim().trim_matches('"');
+            if !key.is_empty() {
+                map.insert(key.to_owned(), v.trim().to_owned());
+            }
+        }
+    }
+    map
+}
+
+fn diff_top_keys(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Vec<String> {
+    let mut keys = Vec::new();
+    for (k, v) in new {
+        if old.get(k) != Some(v) {
+            keys.push(k.clone());
+        }
+    }
+    for k in old.keys() {
+        if !new.contains_key(k) {
+            keys.push(k.clone());
+        }
+    }
+    keys.sort();
+    keys.truncate(128);
+    keys
 }
 
 /// Table 4: Zone B1 zero-network update inventory and live per-service readiness.
@@ -397,34 +502,52 @@ impl UpdateInventory {
     }
 }
 
+#[derive(Debug, Clone)]
+struct EventSubscription {
+    origin: CallerOrigin,
+    patterns: BTreeMap<String, ()>,
+}
+
 /// Table 5: Allowlisted topic subscriptions per connection (`SPEC.md` §6.7).
 #[derive(Debug, Default)]
 pub struct EventBus {
-    subscriptions: HashMap<ConnId, BTreeMap<String, ()>>,
+    subscriptions: HashMap<ConnId, EventSubscription>,
     next_seq: u64,
 }
 
 impl EventBus {
     /// Subscribes `conn_id` to `topics` (validated allowlisted patterns) and returns all active topics.
-    pub fn subscribe(&mut self, conn_id: ConnId, topics: &[String]) -> Vec<String> {
-        let set = self.subscriptions.entry(conn_id).or_default();
+    pub fn subscribe(
+        &mut self,
+        conn_id: ConnId,
+        origin: CallerOrigin,
+        topics: &[String],
+    ) -> Vec<String> {
+        let entry = self
+            .subscriptions
+            .entry(conn_id)
+            .or_insert_with(|| EventSubscription {
+                origin: origin.clone(),
+                patterns: BTreeMap::new(),
+            });
+        entry.origin = origin;
         for topic in topics {
             if is_valid_topic_pattern(topic) {
-                set.insert(topic.clone(), ());
+                entry.patterns.insert(topic.clone(), ());
             }
         }
-        set.keys().cloned().collect()
+        entry.patterns.keys().cloned().collect()
     }
 
     /// Unsubscribes `conn_id` from `topics` and returns remaining active topics.
     pub fn unsubscribe(&mut self, conn_id: ConnId, topics: &[String]) -> Vec<String> {
-        let Some(set) = self.subscriptions.get_mut(&conn_id) else {
+        let Some(entry) = self.subscriptions.get_mut(&conn_id) else {
             return Vec::new();
         };
         for topic in topics {
-            set.remove(topic);
+            entry.patterns.remove(topic);
         }
-        set.keys().cloned().collect()
+        entry.patterns.keys().cloned().collect()
     }
 
     /// Removes all subscriptions for `conn_id` on disconnect.
@@ -441,10 +564,254 @@ impl EventBus {
     /// Returns all `ConnId`s whose subscription patterns match `topic`.
     #[must_use]
     pub fn matching_subscribers(&self, topic: &str) -> Vec<ConnId> {
+        self.matching_subscribers_filtered(topic, |_| true)
+    }
+
+    /// Returns all `ConnId`s whose subscription patterns match `topic` AND pass `allow_origin`.
+    #[must_use]
+    pub fn matching_subscribers_filtered<F>(&self, topic: &str, mut allow_origin: F) -> Vec<ConnId>
+    where
+        F: FnMut(&CallerOrigin) -> bool,
+    {
         self.subscriptions
             .iter()
-            .filter_map(|(&conn_id, patterns)| {
-                if patterns.keys().any(|pat| topic_matches(pat, topic)) {
+            .filter_map(|(&conn_id, sub)| {
+                if sub.patterns.keys().any(|pat| topic_matches(pat, topic))
+                    && allow_origin(&sub.origin)
+                {
+                    Some(conn_id)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+}
+
+/// Maximum retained `StateTable` keys per registered service (`OWOD.md` §3.1).
+pub const MAX_STATE_KEYS_PER_SERVICE: usize = 64;
+
+/// Maximum retained `StateTable` entries globally (matches `state.schema.json` `maxItems: 256`).
+pub const MAX_STATE_TOTAL_ENTRIES: usize = 256;
+
+/// Filter criteria for a `state.watch` subscription.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateWatchFilter {
+    pub service_id: Option<String>,
+    pub key: Option<String>,
+}
+
+impl StateWatchFilter {
+    #[must_use]
+    fn matches(&self, service_id: &str, key: &str) -> bool {
+        self.service_id.as_deref().is_none_or(|s| s == service_id)
+            && self.key.as_deref().is_none_or(|k| k == key)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StateWatcher {
+    origin: CallerOrigin,
+    filters: Vec<StateWatchFilter>,
+}
+
+/// Table 6: Authoritative in-memory Brokered Logical Store (`StateTable`, `OWOD.md` §3.1).
+///
+/// Keyed by `(service_id, key)`, storing bounded JSON metadata payloads, standardized 6-state
+/// `SummaryState`, monotonic revision (`rev`), and `updated_at_unix_ms`. All entries for a
+/// `service_id` are auto-cleared on disconnect or `EVFILT_PROC` `NOTE_EXIT`.
+#[derive(Debug, Default)]
+pub struct StateTable {
+    entries: BTreeMap<(String, String), StateEntry>,
+    watchers: HashMap<ConnId, StateWatcher>,
+    rev: u64,
+}
+
+impl StateTable {
+    /// Returns the current monotonic `StateTable` revision.
+    #[must_use]
+    pub const fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    /// Returns total number of retained entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no state entries are retained.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Upserts a validated state entry for `(service_id, key)`, enforcing per-service and global
+    /// entry caps, advancing `rev`, and returning the corresponding `StateDeltaParams`.
+    pub fn publish(
+        &mut self,
+        service_id: String,
+        key: String,
+        summary_state: Option<SummaryState>,
+        payload: Map<String, Value>,
+        updated_at_unix_ms: u64,
+    ) -> Result<(u64, StateDeltaParams), ErrorObject> {
+        let map_key = (service_id.clone(), key.clone());
+        let is_new = !self.entries.contains_key(&map_key);
+        if is_new {
+            let service_count = self
+                .entries
+                .keys()
+                .filter(|(svc, _)| svc == &service_id)
+                .count();
+            if service_count >= MAX_STATE_KEYS_PER_SERVICE {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidParams,
+                    format!(
+                        "service '{service_id}' exceeded maximum state keys ({MAX_STATE_KEYS_PER_SERVICE})"
+                    ),
+                ));
+            }
+            if self.entries.len() >= MAX_STATE_TOTAL_ENTRIES {
+                return Err(ErrorObject::new(
+                    ErrorCode::Unavailable,
+                    format!("StateTable global capacity ({MAX_STATE_TOTAL_ENTRIES}) reached"),
+                ));
+            }
+        }
+
+        self.rev = self.rev.saturating_add(1);
+        let entry = StateEntry {
+            service_id: service_id.clone(),
+            key: key.clone(),
+            summary_state,
+            payload: payload.clone(),
+            updated_at_unix_ms,
+        };
+        self.entries.insert(map_key, entry);
+
+        let delta = StateDeltaParams {
+            service_id,
+            key,
+            removed: false,
+            summary_state,
+            payload: Some(payload),
+            updated_at_unix_ms,
+        };
+        Ok((self.rev, delta))
+    }
+
+    /// Removes a single `(service_id, key)` entry (tombstone), advancing `rev` if present.
+    pub fn remove_key(
+        &mut self,
+        service_id: &str,
+        key: &str,
+        updated_at_unix_ms: u64,
+    ) -> Option<(u64, StateDeltaParams)> {
+        self.entries
+            .remove(&(service_id.to_owned(), key.to_owned()))?;
+        self.rev = self.rev.saturating_add(1);
+        Some((
+            self.rev,
+            StateDeltaParams {
+                service_id: service_id.to_owned(),
+                key: key.to_owned(),
+                removed: true,
+                summary_state: None,
+                payload: None,
+                updated_at_unix_ms,
+            },
+        ))
+    }
+
+    /// Clears all entries owned by `service_id` (on disconnect or `EVFILT_PROC` `NOTE_EXIT`),
+    /// returning one `removed: true` `StateDeltaParams` per cleared key in deterministic order.
+    pub fn clear_service(
+        &mut self,
+        service_id: &str,
+        updated_at_unix_ms: u64,
+    ) -> Vec<StateDeltaParams> {
+        let keys: Vec<(String, String)> = self
+            .entries
+            .keys()
+            .filter(|(svc, _)| svc == service_id)
+            .cloned()
+            .collect();
+        let mut deltas = Vec::with_capacity(keys.len());
+        for (svc, key) in keys {
+            if self.entries.remove(&(svc.clone(), key.clone())).is_some() {
+                self.rev = self.rev.saturating_add(1);
+                deltas.push(StateDeltaParams {
+                    service_id: svc,
+                    key,
+                    removed: true,
+                    summary_state: None,
+                    payload: None,
+                    updated_at_unix_ms,
+                });
+            }
+        }
+        deltas
+    }
+
+    /// Returns a policy-filtered deterministic snapshot of retained entries.
+    #[must_use]
+    pub fn snapshot<F>(
+        &self,
+        service_id: Option<&str>,
+        key: Option<&str>,
+        mut allow_service: F,
+    ) -> Vec<StateEntry>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.entries
+            .values()
+            .filter(|e| service_id.is_none_or(|s| s == e.service_id))
+            .filter(|e| key.is_none_or(|k| k == e.key))
+            .filter(|e| allow_service(&e.service_id))
+            .take(MAX_STATE_TOTAL_ENTRIES)
+            .cloned()
+            .collect()
+    }
+
+    /// Registers a `state.watch` filter for `conn_id`.
+    pub fn add_watch(&mut self, conn_id: ConnId, origin: CallerOrigin, filter: StateWatchFilter) {
+        let entry = self
+            .watchers
+            .entry(conn_id)
+            .or_insert_with(|| StateWatcher {
+                origin: origin.clone(),
+                filters: Vec::new(),
+            });
+        entry.origin = origin;
+        if !entry.filters.contains(&filter) {
+            entry.filters.push(filter);
+        }
+    }
+
+    /// Removes all `state.watch` subscriptions owned by `conn_id` on disconnect.
+    pub fn remove_conn(&mut self, conn_id: ConnId) {
+        self.watchers.remove(&conn_id);
+    }
+
+    /// Returns all watching `ConnId`s matching `(service_id, key)` that pass `allow_for_origin`.
+    #[must_use]
+    pub fn matching_watchers<F>(
+        &self,
+        service_id: &str,
+        key: &str,
+        mut allow_for_origin: F,
+    ) -> Vec<ConnId>
+    where
+        F: FnMut(&CallerOrigin, &str) -> bool,
+    {
+        self.watchers
+            .iter()
+            .filter_map(|(&conn_id, watcher)| {
+                if watcher.filters.iter().any(|f| f.matches(service_id, key))
+                    && allow_for_origin(&watcher.origin, service_id)
+                {
                     Some(conn_id)
                 } else {
                     None
@@ -594,5 +961,135 @@ mod tests {
         assert!(!records[0].online);
         assert!(records[0].pid.is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_table_publish_overwrite_tombstone_rev_and_clear_service() {
+        let mut table = StateTable::default();
+        assert_eq!(table.rev(), 0);
+        assert!(table.is_empty());
+
+        let mut p1 = Map::new();
+        p1.insert("model".into(), Value::String("whisper".into()));
+        let res1 = table.publish(
+            "speak".into(),
+            "summary".into(),
+            Some(SummaryState::Working),
+            p1,
+            100,
+        );
+        assert!(res1.is_ok());
+        if let Ok((rev, delta)) = res1 {
+            assert_eq!(rev, 1);
+            assert!(!delta.removed);
+            assert_eq!(delta.summary_state, Some(SummaryState::Working));
+        }
+
+        // Overwriting the same key advances rev without increasing entry count.
+        let mut p2 = Map::new();
+        p2.insert("model".into(), Value::String("parakeet".into()));
+        let res2 = table.publish(
+            "speak".into(),
+            "summary".into(),
+            Some(SummaryState::Idle),
+            p2,
+            200,
+        );
+        assert!(res2.is_ok());
+        assert_eq!(table.rev(), 2);
+        assert_eq!(table.len(), 1);
+
+        // Publish a second key, then tombstone the first.
+        let _ = table.publish("speak".into(), "mic".into(), None, Map::new(), 250);
+        assert_eq!(table.len(), 2);
+        let removed = table.remove_key("speak", "summary", 300);
+        assert!(removed.is_some());
+        if let Some((rev, delta)) = removed {
+            assert_eq!(rev, 4);
+            assert!(delta.removed);
+            assert!(delta.payload.is_none());
+        }
+        assert_eq!(table.len(), 1);
+
+        // Clear remaining entries for service on disconnect/NOTE_EXIT.
+        let cleared = table.clear_service("speak", 400);
+        assert_eq!(cleared.len(), 1);
+        assert_eq!(cleared[0].key, "mic");
+        assert!(cleared[0].removed);
+        assert!(table.is_empty());
+        assert_eq!(table.rev(), 5);
+    }
+
+    #[test]
+    fn state_table_enforces_per_service_and_global_bounds() {
+        let mut table = StateTable::default();
+        for i in 0..MAX_STATE_KEYS_PER_SERVICE {
+            let res = table.publish(
+                "speak".into(),
+                format!("k{i}"),
+                Some(SummaryState::Idle),
+                Map::new(),
+                100 + i as u64,
+            );
+            assert!(res.is_ok());
+        }
+        // 65th distinct key for same service is rejected.
+        let overflow = table.publish(
+            "speak".into(),
+            "k_overflow".into(),
+            Some(SummaryState::Idle),
+            Map::new(),
+            999,
+        );
+        assert!(overflow.is_err());
+        // Updating an existing key still succeeds at capacity.
+        let update_ok = table.publish(
+            "speak".into(),
+            "k0".into(),
+            Some(SummaryState::Working),
+            Map::new(),
+            1000,
+        );
+        assert!(update_ok.is_ok());
+    }
+
+    #[test]
+    fn state_table_watchers_filter_by_service_key_and_policy() {
+        let mut table = StateTable::default();
+        table.add_watch(
+            1,
+            CallerOrigin::HumanUi,
+            StateWatchFilter {
+                service_id: None,
+                key: None,
+            },
+        );
+        table.add_watch(
+            2,
+            CallerOrigin::AgentMcp,
+            StateWatchFilter {
+                service_id: Some("speak".into()),
+                key: None,
+            },
+        );
+        table.add_watch(
+            3,
+            CallerOrigin::LocalCli,
+            StateWatchFilter {
+                service_id: Some("mux".into()),
+                key: Some("summary".into()),
+            },
+        );
+
+        // Policy hides `speak` from AgentMcp (`conn_id 2`).
+        let mut matched = table.matching_watchers("speak", "summary", |origin, svc| {
+            !(*origin == CallerOrigin::AgentMcp && svc == "speak")
+        });
+        matched.sort_unstable();
+        assert_eq!(matched, vec![1]);
+
+        let mut matched_mux = table.matching_watchers("mux", "summary", |_, _| true);
+        matched_mux.sort_unstable();
+        assert_eq!(matched_mux, vec![1, 3]);
     }
 }

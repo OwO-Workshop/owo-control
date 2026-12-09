@@ -36,6 +36,9 @@
     "security": {
       "$ref": "#/$defs/security"
     },
+    "updates": {
+      "$ref": "#/$defs/updates"
+    },
     "profiles": {
       "type": "object",
       "description": "Named configuration overlays (for example focus, pairing, battery) supporting single-inheritance via extends.",
@@ -210,6 +213,23 @@
           "type": "boolean",
           "default": true,
           "description": "Allow offline .owo-pkg and local model bundle verification without invoking network fetchers."
+        }
+      }
+    },
+    "updates": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Fleet update check and apply preferences (fail-closed off by default per CHARTER.md Pillars 1, 2, and 5).",
+      "properties": {
+        "auto_check": {
+          "type": "boolean",
+          "default": false,
+          "description": "Check for OwO product updates automatically. Defaults to false (zero background network checks)."
+        },
+        "auto_apply": {
+          "type": "boolean",
+          "default": false,
+          "description": "Apply verified updates without interactive confirmation. Defaults to false (no silent binary mutations)."
         }
       }
     },

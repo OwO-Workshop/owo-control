@@ -160,8 +160,10 @@ pub fn classify_caller_origin(
 /// Returns `true` when `origin` MUST be blocked with `PTY_ANCESTRY_DENIED` (`SPEC.md` §4).
 ///
 /// Any `CallerOrigin::PtyDescendant` (process descending from a registered `OwO Mux` PID) is
-/// fail-closed blocked from Mux orchestration (`mux.*`) and privileged hub mutations
-/// (`theme.set`, `update.apply`, `update.drain`, `update.prepare`, `register`).
+/// fail-closed blocked from Mux orchestration (`mux.*`), privileged hub mutations
+/// (`theme.set`, `update.apply`, `update.drain`, `update.prepare`, `register`), and all
+/// Brokered Logical Store state/config/event methods (`state.*`, `config.get`, `event.subscribe`,
+/// `event.unsubscribe`).
 #[must_use]
 pub fn is_pty_descendant_blocked(
     origin: &CallerOrigin,
@@ -173,7 +175,17 @@ pub fn is_pty_descendant_blocked(
     }
     if matches!(
         method,
-        "register" | "theme.set" | "update.apply" | "update.drain" | "update.prepare"
+        "register"
+            | "theme.set"
+            | "update.apply"
+            | "update.drain"
+            | "update.prepare"
+            | "state.publish"
+            | "state.get"
+            | "state.watch"
+            | "config.get"
+            | "event.subscribe"
+            | "event.unsubscribe"
     ) {
         return true;
     }
@@ -263,6 +275,16 @@ mod tests {
         assert!(is_pty_descendant_blocked(&origin, "update.apply", None));
         assert!(is_pty_descendant_blocked(&origin, "update.drain", None));
         assert!(is_pty_descendant_blocked(&origin, "register", None));
+        assert!(is_pty_descendant_blocked(&origin, "state.publish", None));
+        assert!(is_pty_descendant_blocked(&origin, "state.get", None));
+        assert!(is_pty_descendant_blocked(&origin, "state.watch", None));
+        assert!(is_pty_descendant_blocked(&origin, "config.get", None));
+        assert!(is_pty_descendant_blocked(&origin, "event.subscribe", None));
+        assert!(is_pty_descendant_blocked(
+            &origin,
+            "event.unsubscribe",
+            None
+        ));
         assert!(!is_pty_descendant_blocked(&origin, "health.get", None));
     }
 

@@ -74,11 +74,12 @@ impl PeerRateLimiter {
 }
 
 /// Coalescing key for latest-wins event notifications (`SPEC.md` §8).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventCoalesceKey {
     None,
     ThemeSet,
     ConfigChanged,
+    StateDelta { service_id: String, key: String },
 }
 
 /// Outcome of enqueueing a frame onto a peer's outbound lanes.
@@ -131,7 +132,7 @@ impl OutboundLanes {
     }
 
     /// Enqueues a `notify` frame on the bounded event lane with latest-wins coalescing for
-    /// `theme.set` and `config.changed`.
+    /// `theme.set`, `config.changed`, and `state.delta` per `(service_id, key)`.
     pub fn push_event(&mut self, frame: Vec<u8>, coalesce: EventCoalesceKey) -> EnqueueOutcome {
         if coalesce != EventCoalesceKey::None
             && let Some(existing) = self.events.iter_mut().find(|e| e.coalesce == coalesce)
@@ -238,5 +239,30 @@ mod tests {
             lanes.push_event(vec![99], EventCoalesceKey::None),
             EnqueueOutcome::EvictSlowConsumer
         );
+    }
+
+    #[test]
+    fn event_lane_coalesces_state_delta_per_service_and_key() {
+        let mut lanes = OutboundLanes::new();
+        let k1 = EventCoalesceKey::StateDelta {
+            service_id: "speak".into(),
+            key: "summary".into(),
+        };
+        let k2 = EventCoalesceKey::StateDelta {
+            service_id: "speak".into(),
+            key: "detail".into(),
+        };
+        assert_eq!(
+            lanes.push_event(b"s1".to_vec(), k1.clone()),
+            EnqueueOutcome::Queued
+        );
+        assert_eq!(
+            lanes.push_event(b"s2".to_vec(), k1),
+            EnqueueOutcome::Coalesced
+        );
+        assert_eq!(lanes.push_event(b"d1".to_vec(), k2), EnqueueOutcome::Queued);
+        assert_eq!(lanes.next_write_slice(), b"s2");
+        lanes.advance_written(2);
+        assert_eq!(lanes.next_write_slice(), b"d1");
     }
 }

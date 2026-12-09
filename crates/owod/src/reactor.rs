@@ -1194,7 +1194,7 @@ impl OwodReactor {
                         params,
                     };
                     for target_id in targets {
-                        self.send_event_envelope(target_id, &env, coalesce, now);
+                        self.send_event_envelope(target_id, &env, coalesce.clone(), now);
                     }
                 }
                 RouteAction::BeginDrain {
@@ -1489,9 +1489,10 @@ impl OwodReactor {
         if conn.write_armed {
             let _ = delete_kevent(self.kq.as_raw_fd(), fd as usize, libc::EVFILT_WRITE);
         }
-        self.router.on_disconnect(conn_id);
+        let disconnect_actions = self.router.on_disconnect(conn_id);
 
         let now = Instant::now();
+        self.execute_actions(disconnect_actions, now);
         for orphaned in self.pending_forwards.drain_for_target(conn_id) {
             if let Some(caller) = self.peers.get_mut(&orphaned.caller_conn_id) {
                 caller.inflight_from_peer = caller.inflight_from_peer.saturating_sub(1);
