@@ -127,7 +127,7 @@ fn vial_fake_hid_reads_keymap_layers_protocol_and_macro_buffer()
         Duration::from_millis(500),
         Some(approvals_dir),
     ));
-    let server_cfg = BrokerServerConfig::new(sock_path.clone(), cfg_dir, None);
+    let server_cfg = BrokerServerConfig::new(sock_path.clone(), None);
 
     let server_thread = thread::spawn({
         let broker = Arc::clone(&broker);
@@ -208,7 +208,7 @@ fn vial_writes_require_approval_and_succeed_once_approved_including_macro_and_ee
         Duration::from_millis(500),
         Some(approvals_dir.clone()),
     ));
-    let server_cfg = BrokerServerConfig::new(sock_path.clone(), cfg_dir, None);
+    let server_cfg = BrokerServerConfig::new(sock_path.clone(), None);
 
     let server_thread = thread::spawn({
         let broker = Arc::clone(&broker);
@@ -499,20 +499,34 @@ fn launch_agent_install_generates_valid_plist_bootstraps_and_uninstall_removes_i
     let special_xml = render_launch_agent_plist(Path::new("/tmp/a&b<c>\"'"), &paths)?;
     assert!(special_xml.contains("/tmp/a&amp;b&lt;c&gt;&quot;&apos;"));
 
-    // Install writes plist, creates 0700 log dir, and calls bootout + bootstrap
+    // Install writes socket-activated plist, creates 0700 runtime/log dirs, and calls bootout + bootstrap
     let installed = install_launch_agent(&bin, &paths, 501, &runner)?;
     assert_eq!(installed, paths.plist_path);
     assert!(paths.plist_path.is_file());
     assert!(paths.log_dir.is_dir());
+    assert!(paths.runtime_dir.join("hardware").is_dir());
     assert_eq!(
         fs::symlink_metadata(&paths.log_dir)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(paths.runtime_dir.join("hardware"))?
+            .permissions()
+            .mode()
+            & 0o777,
         0o700
     );
 
     let xml = fs::read_to_string(&paths.plist_path)?;
     assert!(xml.contains(LAUNCH_AGENT_LABEL));
-    assert!(xml.contains("<key>KeepAlive</key>"));
-    assert!(xml.contains("<true/>"));
+    assert!(xml.contains("<key>Sockets</key>"));
+    assert!(xml.contains("<key>OwoHwBrokerSocket</key>"));
+    assert!(xml.contains("<key>SockPathMode</key>"));
+    assert!(xml.contains("<integer>384</integer>"));
+    assert!(xml.contains("/hardware/broker.sock"));
+    assert!(xml.contains("<string>--launchd</string>"));
+    assert!(!xml.contains("RunAtLoad"));
+    assert!(!xml.contains("KeepAlive"));
     assert!(xml.contains("hw-broker.out.log"));
     assert!(xml.contains("hw-broker.err.log"));
 

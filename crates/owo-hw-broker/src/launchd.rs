@@ -1,21 +1,29 @@
-//! macOS `launchd` LaunchAgent management (`~/Library/LaunchAgents`, `KeepAlive`, logs under
-//! `~/Library/Logs/owo`) for `owo-hw-broker`.
+//! macOS `launchd` socket-activated LaunchAgent management (`~/Library/LaunchAgents`,
+//! `Sockets` activation with `SockPathMode=384`, logs under `~/Library/Logs/owo`) for `owo-hw-broker`.
 
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::Write;
+#[cfg(target_os = "macos")]
+use std::os::fd::RawFd;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "macos")]
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_config::ensure_secure_dir;
+use owo_ipc::UnixIpcListener;
 
 use crate::error::BrokerError;
 
 /// Canonical macOS LaunchAgent label for `owo-hw-broker`.
 pub const LAUNCH_AGENT_LABEL: &str = "dev.constdecimalserrno.owo-hw-broker";
+
+/// Canonical `launchd` `Sockets` dictionary key for `owo-hw-broker`.
+pub const LAUNCHD_BROKER_SOCKET_NAME: &str = "OwoHwBrokerSocket";
 
 /// Checked-in LaunchAgent plist template bundled at compile time.
 const LAUNCH_AGENT_PLIST_TEMPLATE: &str =
@@ -28,6 +36,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct LaunchAgentPaths {
     pub launch_agents_dir: PathBuf,
     pub plist_path: PathBuf,
+    pub runtime_dir: PathBuf,
     pub log_dir: PathBuf,
 }
 
@@ -37,10 +46,15 @@ impl LaunchAgentPaths {
     pub fn from_home(home_dir: &Path) -> Self {
         let launch_agents_dir = home_dir.join("Library").join("LaunchAgents");
         let plist_path = launch_agents_dir.join(format!("{LAUNCH_AGENT_LABEL}.plist"));
+        let runtime_dir = home_dir
+            .join("Library")
+            .join("Application Support")
+            .join("owo");
         let log_dir = home_dir.join("Library").join("Logs").join("owo");
         Self {
             launch_agents_dir,
             plist_path,
+            runtime_dir,
             log_dir,
         }
     }
@@ -87,6 +101,9 @@ pub fn render_launch_agent_plist(
     let bin_str = binary_path
         .to_str()
         .ok_or_else(|| BrokerError::InvalidArg("binary path is not valid UTF-8".into()))?;
+    let runtime_dir_str = paths.runtime_dir.to_str().ok_or_else(|| {
+        BrokerError::InvalidArg("runtime directory path is not valid UTF-8".into())
+    })?;
     let log_dir_str = paths
         .log_dir
         .to_str()
@@ -94,6 +111,7 @@ pub fn render_launch_agent_plist(
 
     let rendered = LAUNCH_AGENT_PLIST_TEMPLATE
         .replace("__OWO_HW_BROKER_BIN__", &xml_escape(bin_str))
+        .replace("__OWO_RUNTIME_DIR__", &xml_escape(runtime_dir_str))
         .replace("__OWO_LOG_DIR__", &xml_escape(log_dir_str));
     Ok(rendered)
 }
@@ -217,6 +235,8 @@ pub fn install_launch_agent(
 ) -> Result<PathBuf, BrokerError> {
     let plist_xml = render_launch_agent_plist(binary_path, paths)?;
     ensure_launch_agents_dir(&paths.launch_agents_dir)?;
+    ensure_secure_dir(&paths.runtime_dir)?;
+    ensure_secure_dir(&paths.runtime_dir.join("hardware"))?;
     ensure_secure_dir(&paths.log_dir)?;
     write_plist_atomic(&paths.plist_path, &plist_xml)?;
 
@@ -265,4 +285,66 @@ pub fn uninstall_launch_agent(
             source,
         }),
     }
+}
+
+/// Adopts the `launchd`-managed `OwoHwBrokerSocket` FD via `launch_activate_socket`.
+#[cfg(target_os = "macos")]
+pub fn adopt_launchd_socket(socket_path: PathBuf) -> Result<UnixIpcListener, BrokerError> {
+    let fd = activate_single_launchd_socket(LAUNCHD_BROKER_SOCKET_NAME)?;
+    // SAFETY: `fd` is a newly adopted listening socket descriptor from `launch_activate_socket`.
+    let listener = unsafe { UnixListener::from_raw_fd(fd) };
+    Ok(UnixIpcListener::from_inherited(listener, socket_path)?)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn adopt_launchd_socket(_socket_path: PathBuf) -> Result<UnixIpcListener, BrokerError> {
+    Err(BrokerError::Transport(
+        "launchd socket activation is only supported on macOS".into(),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn activate_single_launchd_socket(name: &str) -> Result<RawFd, BrokerError> {
+    unsafe extern "C" {
+        fn launch_activate_socket(
+            name: *const libc::c_char,
+            fds: *mut *mut libc::c_int,
+            cnt: *mut usize,
+        ) -> libc::c_int;
+    }
+
+    let c_name = CString::new(name)
+        .map_err(|_| BrokerError::InvalidArg("launchd socket name contains NUL byte".into()))?;
+    let mut fds_ptr: *mut libc::c_int = std::ptr::null_mut();
+    let mut cnt: usize = 0;
+
+    // SAFETY: `c_name` is NUL-terminated; `fds_ptr` and `cnt` are valid out-pointers.
+    let rc = unsafe { launch_activate_socket(c_name.as_ptr(), &mut fds_ptr, &mut cnt) };
+    if rc != 0 {
+        return Err(BrokerError::Io {
+            path: PathBuf::from(name),
+            source: std::io::Error::from_raw_os_error(rc),
+        });
+    }
+    if fds_ptr.is_null() || cnt == 0 {
+        if !fds_ptr.is_null() {
+            // SAFETY: `fds_ptr` was allocated by `launch_activate_socket` and must be freed with `free`.
+            unsafe { libc::free(fds_ptr.cast::<libc::c_void>()) };
+        }
+        return Err(BrokerError::Transport(format!(
+            "launch_activate_socket({name}) returned zero file descriptors"
+        )));
+    }
+
+    // SAFETY: `fds_ptr` points to `cnt >= 1` valid descriptors allocated by libSystem.
+    let adopted = unsafe {
+        let slice = std::slice::from_raw_parts(fds_ptr, cnt);
+        let first = slice[0];
+        for &extra in &slice[1..] {
+            libc::close(extra);
+        }
+        libc::free(fds_ptr.cast::<libc::c_void>());
+        first
+    };
+    Ok(adopted)
 }

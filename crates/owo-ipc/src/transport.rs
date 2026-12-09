@@ -97,7 +97,8 @@ fn acquire_socket_lock(lock_path: &Path) -> Result<File, IpcError> {
 pub struct UnixIpcListener {
     listener: UnixListener,
     path: PathBuf,
-    _lock_file: File,
+    owns_socket_file: bool,
+    _lock_file: Option<File>,
 }
 
 impl UnixIpcListener {
@@ -181,8 +182,29 @@ impl UnixIpcListener {
         Ok(Self {
             listener,
             path: path.to_path_buf(),
-            _lock_file: lock_file,
+            owns_socket_file: true,
+            _lock_file: Some(lock_file),
         })
+    }
+
+    /// Wraps a `launchd`-inherited `UnixListener` (`owns_socket_file = false` so drop never unlinks).
+    pub fn from_inherited(listener: UnixListener, path: PathBuf) -> Result<Self, IpcError> {
+        if let Some(parent) = path.parent() {
+            verify_socket_dir(parent)?;
+        }
+        verify_socket_file(&path)?;
+        Ok(Self {
+            listener,
+            path,
+            owns_socket_file: false,
+            _lock_file: None,
+        })
+    }
+
+    /// Returns `true` if this listener owns the socket file and will unlink it on drop.
+    #[must_use]
+    pub const fn owns_socket_file(&self) -> bool {
+        self.owns_socket_file
     }
 
     /// Returns the bound socket path.
@@ -217,6 +239,9 @@ impl UnixIpcListener {
 
 impl Drop for UnixIpcListener {
     fn drop(&mut self) {
+        if !self.owns_socket_file {
+            return;
+        }
         if let Ok(meta) = fs::symlink_metadata(&self.path)
             && meta.file_type().is_socket()
             && !meta.file_type().is_symlink()

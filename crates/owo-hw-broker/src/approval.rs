@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use owo_config::{read_secure_string, verify_dir_permissions};
+use owo_ctl::is_valid_approval_id;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -23,7 +24,7 @@ use crate::broker::HARDWARE_SERVICE_NAME;
 use crate::error::BrokerError;
 
 /// Maximum number of `apr_*.json` approval card files scanned per verification (anti-DoS bound).
-const MAX_APPROVAL_FILES_SCAN: usize = 128;
+pub const MAX_APPROVAL_FILES_SCAN: usize = 256;
 
 /// Maximum byte size of a single approval card JSON file (64 KiB).
 const MAX_APPROVAL_CARD_BYTES: usize = 64 * 1024;
@@ -61,13 +62,6 @@ fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
-}
-
-fn is_valid_approval_id(id: &str) -> bool {
-    let Some(hex) = id.strip_prefix("apr_") else {
-        return false;
-    };
-    (16..=32).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Returns `true` when `.approvals.lock` exists (non-symlink) and another process currently holds
