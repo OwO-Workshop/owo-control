@@ -411,7 +411,8 @@ impl<'de> Deserialize<'de> for Envelope {
             }
             "res" => match obj.get("ok") {
                 Some(Value::Bool(true)) => {
-                    let raw: RawResOk = serde_json::from_value(value).map_err(de::Error::custom)?;
+                    let raw: RawResOk =
+                        serde_json::from_value(value).map_err(de::Error::custom)?;
                     Self::ResOk {
                         id: raw.id,
                         result: raw.result,

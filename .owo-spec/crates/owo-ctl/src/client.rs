@@ -139,20 +139,12 @@ impl<S: Read + Write> CtlClient<S> {
 
     /// Sends a `ping` frame.
     pub fn send_ping(&mut self, ts_ms: u64) -> Result<(), CtlError> {
-        write_frame(
-            &mut self.stream,
-            &Envelope::Ping { ts_ms },
-            self.max_frame_bytes,
-        )
+        write_frame(&mut self.stream, &Envelope::Ping { ts_ms }, self.max_frame_bytes)
     }
 
     /// Sends a `pong` frame echoing `ts_ms`.
     pub fn send_pong(&mut self, ts_ms: u64) -> Result<(), CtlError> {
-        write_frame(
-            &mut self.stream,
-            &Envelope::Pong { ts_ms },
-            self.max_frame_bytes,
-        )
+        write_frame(&mut self.stream, &Envelope::Pong { ts_ms }, self.max_frame_bytes)
     }
 
     /// Reads and decodes the next [`Envelope`] from the stream.

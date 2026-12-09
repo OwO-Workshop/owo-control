@@ -256,19 +256,11 @@ impl<S: Read + Write> CtlServerSession<S> {
 
     /// Sends a `ping` frame.
     pub fn send_ping(&mut self, ts_ms: u64) -> Result<(), CtlError> {
-        write_frame(
-            &mut self.stream,
-            &Envelope::Ping { ts_ms },
-            self.max_frame_bytes,
-        )
+        write_frame(&mut self.stream, &Envelope::Ping { ts_ms }, self.max_frame_bytes)
     }
 
     /// Sends a `pong` frame.
     pub fn send_pong(&mut self, ts_ms: u64) -> Result<(), CtlError> {
-        write_frame(
-            &mut self.stream,
-            &Envelope::Pong { ts_ms },
-            self.max_frame_bytes,
-        )
+        write_frame(&mut self.stream, &Envelope::Pong { ts_ms }, self.max_frame_bytes)
     }
 }

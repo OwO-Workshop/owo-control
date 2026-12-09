@@ -272,7 +272,11 @@ pub fn write_frame<W: Write>(
     Ok(())
 }
 
-fn read_exact_frame<R: Read>(reader: &mut R, buf: &mut [u8], what: &str) -> Result<(), CtlError> {
+fn read_exact_frame<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    what: &str,
+) -> Result<(), CtlError> {
     let mut filled = 0;
     while filled < buf.len() {
         match reader.read(&mut buf[filled..]) {

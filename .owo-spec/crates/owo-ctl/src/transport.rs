@@ -361,11 +361,12 @@ pub fn set_nosigpipe(fd: std::os::fd::RawFd) -> Result<(), CtlError> {
 }
 
 fn acquire_lock_file(lock_path: &Path) -> Result<File, CtlError> {
-    let c_path =
-        CString::new(lock_path.as_os_str().as_bytes()).map_err(|_| CtlError::InvalidPath {
+    let c_path = CString::new(lock_path.as_os_str().as_bytes()).map_err(|_| {
+        CtlError::InvalidPath {
             path: lock_path.display().to_string(),
             reason: "lock path contains NUL byte".into(),
-        })?;
+        }
+    })?;
 
     // SAFETY: `c_path` is NUL-terminated; `O_NOFOLLOW` refuses symlinks; mode is `0o600`.
     let raw_fd = unsafe {

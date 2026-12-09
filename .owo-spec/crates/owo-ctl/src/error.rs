@@ -193,7 +193,10 @@ pub enum CtlError {
     /// Operation timed out.
     Timeout(String),
     /// Underlying OS or I/O error.
-    Io { context: String, source: io::Error },
+    Io {
+        context: String,
+        source: io::Error,
+    },
     /// Internal synchronization lock was poisoned.
     LockPoisoned,
 }

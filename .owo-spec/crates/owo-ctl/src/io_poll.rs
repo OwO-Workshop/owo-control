@@ -311,8 +311,16 @@ mod macos {
             };
             let ts = to_timespec(timeout);
             // SAFETY: `ev` and `ts` are valid stack pointers.
-            let n =
-                unsafe { libc::kevent(self.kq.as_raw_fd(), std::ptr::null(), 0, &mut ev, 1, &ts) };
+            let n = unsafe {
+                libc::kevent(
+                    self.kq.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    &mut ev,
+                    1,
+                    &ts,
+                )
+            };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted {

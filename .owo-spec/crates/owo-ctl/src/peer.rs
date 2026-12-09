@@ -340,8 +340,11 @@ mod macos {
             flags: u32,
             guest: *mut *const c_void,
         ) -> i32;
-        fn SecCodeCheckValidity(code: *const c_void, flags: u32, requirement: *const c_void)
-        -> i32;
+        fn SecCodeCheckValidity(
+            code: *const c_void,
+            flags: u32,
+            requirement: *const c_void,
+        ) -> i32;
         fn SecCodeCopyStaticCode(
             code: *const c_void,
             flags: u32,
@@ -435,14 +438,12 @@ mod macos {
 
     fn inspect_sec_code(code: *const c_void) -> Result<PeerCodeSigningIdentity, CtlError> {
         // SAFETY: `code` is a valid SecCodeRef; offline check via `K_SEC_CS_NO_NETWORK_ACCESS`.
-        let valid_status =
-            unsafe { SecCodeCheckValidity(code, K_SEC_CS_NO_NETWORK_ACCESS, ptr::null()) };
+        let valid_status = unsafe { SecCodeCheckValidity(code, K_SEC_CS_NO_NETWORK_ACCESS, ptr::null()) };
         let is_valid = valid_status == ERR_SEC_SUCCESS;
 
         let mut static_raw: *const c_void = ptr::null();
         // SAFETY: `static_raw` receives a retained SecStaticCodeRef on success.
-        let static_status =
-            unsafe { SecCodeCopyStaticCode(code, K_SEC_CS_DEFAULT_FLAGS, &mut static_raw) };
+        let static_status = unsafe { SecCodeCopyStaticCode(code, K_SEC_CS_DEFAULT_FLAGS, &mut static_raw) };
         if static_status != ERR_SEC_SUCCESS {
             return Err(CtlError::PeerAuth(format!(
                 "SecCodeCopyStaticCode failed with OSStatus {static_status}"
@@ -607,7 +608,10 @@ mod macos {
                 &mut pid_len,
             )
         };
-        if pid_rc != 0 || pid_len as usize != std::mem::size_of::<libc::pid_t>() || pid_val <= 0 {
+        if pid_rc != 0
+            || pid_len as usize != std::mem::size_of::<libc::pid_t>()
+            || pid_val <= 0
+        {
             return Err(CtlError::PeerAuth(format!(
                 "LOCAL_PEERPID failed: {}",
                 std::io::Error::last_os_error()
