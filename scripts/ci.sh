@@ -90,9 +90,10 @@ for pkg in owod owo-cli; do
     exit 1
   fi
 done
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 SIM_PATTERN='owo_ctl[0-9a-z_]*sim|InMemoryTransport|InMemoryListener|SimClock|SimPeerAuth'
 FOUND_RLIB=0
-for rlib in target/debug/deps/libowo_ctl-*.rlib; do
+while IFS= read -r rlib; do
   if [ ! -f "$rlib" ]; then
     continue
   fi
@@ -108,14 +109,14 @@ for rlib in target/debug/deps/libowo_ctl-*.rlib; do
     printf 'ERROR: sim symbols leaked into %s:\n%s\n' "$rlib" "$SIM_SYMS" >&2
     exit 1
   fi
-done
+done < <(find "${TARGET_DIR}/debug" -name 'libowo_ctl*.rlib' -type f)
 if [ "$FOUND_RLIB" -eq 0 ]; then
-  echo "ERROR: missing default-feature libowo_ctl-*.rlib artifact for zero-sim-symbol gate" >&2
+  echo "ERROR: missing default-feature libowo_ctl*.rlib artifact under ${TARGET_DIR}/debug for zero-sim-symbol gate" >&2
   exit 1
 fi
 cargo build --release --locked --bins
 for bin_name in owo owod owo-fetch owo-hw-broker; do
-  BIN="target/release/${bin_name}"
+  BIN="${TARGET_DIR}/release/${bin_name}"
   if [ ! -f "$BIN" ]; then
     echo "ERROR: missing release binary: ${BIN}" >&2
     exit 1
