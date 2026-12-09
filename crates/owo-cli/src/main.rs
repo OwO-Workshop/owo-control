@@ -2,6 +2,7 @@ use std::io::{self, BufReader};
 use std::process::ExitCode;
 
 use owo_cli::config_cmd::run_config_command;
+use owo_cli::daemon::run_daemon_command;
 use owo_cli::discovery::default_app_search_dirs;
 use owo_cli::doctor::run_doctor_command;
 use owo_cli::install::{InstallPaths, RealSystemOps, run_install_command, run_uninstall_command};
@@ -48,7 +49,7 @@ Usage:\n\
   owo mcp print [--agent <claude|codex|agy|opencode|goose|cursor|all>] [--service <svc>...] [--profile <dev|maker|hardware|name>]\n\
   owo mcp doctor [--json]\n\
   owo setup [--suite <dev|maker|hardware>] [--install <comp>] [--update <comp>] [--remove <comp> [--purge-data]] [--ui] [--dry-run] [--yes|-y] [--json]\n\
-  owo update [<component> | --all] [--check] [--dry-run] [--from-file <bundle>.owo-pkg | --url <https-url>] [--sha256 <hex> | --sha256sums <file>] [--json]\n\
+  owo update [<service>...] [--all] [--check] [--channel <release|homebrew|dev>] [--dry-run] [--yes|-y] [--force] [--approval-token <apr_...>] [--from-file <bundle>.owo-pkg | --url <https-url>] [--sha256 <hex> | --sha256sums <file>] [--json]\n\
   owo install <component> (--from-file <bundle>.owo-pkg | --url <https-url>) (--sha256 <hex> | --sha256sums <file>) [options...]\n\
   owo uninstall (<component> | --all) [--purge-data] [--dry-run] [--yes|-y] [--json]\n\
   owo doctor [--json]\n\
@@ -180,10 +181,11 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "monitor" => run_monitor_command(rest),
-        "daemon" => Err(
-            "`owo daemon` lifecycle commands are not yet installed in this build (reserved built-in)"
-                .into(),
-        ),
+        "daemon" => {
+            let out = run_daemon_command(rest)?;
+            print!("{out}");
+            Ok(())
+        }
         other => {
             let ctx = default_one_cli_context()?;
             let out = run_dynamic_service_command(&ctx, other, rest)?;

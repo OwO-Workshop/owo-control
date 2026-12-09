@@ -3,6 +3,7 @@
 
 pub mod config_cmd;
 pub mod ctl_client;
+pub mod daemon;
 pub mod discovery;
 pub mod doctor;
 pub mod install;
