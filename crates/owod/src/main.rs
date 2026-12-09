@@ -103,12 +103,16 @@ fn run() -> Result<(), String> {
         bind_self_sockets(&ctl_path, Some(&ui_path)).map_err(|e| e.to_string())?
     };
 
-    #[allow(unused_mut)]
-    let mut reactor_cfg = ReactorConfig::production(config_dir, runtime_dir, idle_timeout_secs);
     #[cfg(debug_assertions)]
-    if no_code_signing {
-        reactor_cfg.verify_code_signing = false;
-    }
+    let reactor_cfg = {
+        let mut cfg = ReactorConfig::production(config_dir, runtime_dir, idle_timeout_secs);
+        if no_code_signing {
+            cfg.verify_code_signing = false;
+        }
+        cfg
+    };
+    #[cfg(not(debug_assertions))]
+    let reactor_cfg = ReactorConfig::production(config_dir, runtime_dir, idle_timeout_secs);
     let mut reactor =
         OwodReactor::new(ctl_sock, ui_sock, reactor_cfg).map_err(|e| e.to_string())?;
     reactor.run().map_err(|e| e.to_string())

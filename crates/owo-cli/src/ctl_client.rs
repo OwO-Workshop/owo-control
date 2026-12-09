@@ -16,11 +16,14 @@ use owo_config::{
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, AbilityManifest, ClientIdentity, CommandInvokeParams,
     CommandInvokeResult, CommandSpec, CtlClient, CtlError, ErrorCode, HealthGetParams, HelloParams,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, ProductAbilitiesRecord, RiskTier,
-    StateGetParams, StateGetResult, StateWatchParams, StateWatchResult, is_valid_service_id,
-    resolve_socket_path,
+    MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole,
+    ProductAbilitiesRecord, RiskTier, StateGetParams, StateGetResult, StateWatchParams,
+    StateWatchResult, darwin_user_temp_dir, is_valid_service_id, resolve_socket_path,
+    resolve_socket_path_with,
 };
 use owo_ipc::{HealthStatus, RpcClient, ServiceDescribeResult, ServiceToolDef};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::discovery::{
@@ -95,6 +98,73 @@ pub fn is_fallback_eligible(err: &CtlError) -> bool {
         CtlError::Remote(obj) => obj.code == ErrorCode::Unavailable,
         _ => false,
     }
+}
+
+/// Resolves the `owod.sock` path for `runtime_dir` per `SPEC.md` §2.1 (`SUN_LEN <= 103`).
+pub(crate) fn resolve_owod_socket_path(runtime_dir: &Path) -> Result<PathBuf, CtlError> {
+    let env_sock = std::env::var_os("OWO_CTL_SOCK").map(PathBuf::from);
+    let darwin_tmp = darwin_user_temp_dir();
+    resolve_socket_path_with(
+        env_sock.as_deref(),
+        Some(runtime_dir),
+        None,
+        darwin_tmp.as_deref(),
+    )
+}
+
+/// Alias for [`is_fallback_eligible`] used by `mcp` and `ui_api` dual-stack callers.
+#[must_use]
+pub(crate) fn is_clean_owod_fallback(err: &CtlError) -> bool {
+    is_fallback_eligible(err)
+}
+
+/// Connects to `owod.sock` and completes the mandatory `hello` handshake with `origin_cap`.
+pub(crate) fn connect_owod_client(
+    runtime_dir: &Path,
+    client_name: &str,
+    origin_cap: &str,
+    timeout: Duration,
+) -> Result<CtlClient<UnixStream>, CtlError> {
+    let sock_path = resolve_owod_socket_path(runtime_dir)?;
+    let mut client = CtlClient::connect(&sock_path, timeout)?;
+    let hello = HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_version: PROTOCOL_VERSION,
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid: std::process::id(),
+            instance_id: format!("{client_name}-{}", std::process::id()),
+        },
+        capabilities: if origin_cap.is_empty() {
+            Vec::new()
+        } else {
+            vec![origin_cap.to_owned()]
+        },
+    };
+    let _ = client.handshake(&hello)?;
+    Ok(client)
+}
+
+/// Performs a typed `owo-ctl/v1` RPC call over an already-handshaken [`CtlClient`].
+pub(crate) fn owod_call_typed<P: Serialize, R: DeserializeOwned>(
+    client: &mut CtlClient<UnixStream>,
+    method: &str,
+    params: &P,
+) -> Result<R, CtlError> {
+    let params_val = serde_json::to_value(params)
+        .map_err(|e| CtlError::InvalidFrame(format!("serialize {method}: {e}")))?;
+    let Value::Object(params_map) = params_val else {
+        return Err(CtlError::InvalidFrame(format!(
+            "{method} params did not serialize to JSON object"
+        )));
+    };
+    let res_map = client.call(method, params_map)?;
+    serde_json::from_value(Value::Object(res_map))
+        .map_err(|e| CtlError::InvalidFrame(format!("decode {method} result: {e}")))
 }
 
 /// Formats a [`CtlError`] into plain-English CLI guidance (including `APPROVAL_REQUIRED` recovery).
@@ -862,8 +932,8 @@ pub fn fallback_invoke(
     // Fail-closed local mcp-policy.toml evaluation.
     let (policy, _degraded, _diag) = ConfigStore::new(config_dir).load_mcp_policy_fail_closed();
     let tier = standalone_service_tier(&policy, service_id);
-    let privileged_hw =
-        service_id == "hardware" && crate::mcp::is_privileged_hardware_action(action, destructive);
+    let privileged_hw = service_id == "hardware"
+        && crate::discovery::is_privileged_hardware_action(action, destructive);
 
     let needs_approval = match tier {
         PolicyTier::Off => {

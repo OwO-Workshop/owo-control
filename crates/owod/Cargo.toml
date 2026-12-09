@@ -24,3 +24,6 @@ owo-ctl.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml_edit.workspace = true
+
+[dev-dependencies]
+owo-cli = { workspace = true, features = ["cli"] }

@@ -11,9 +11,14 @@ description = "Unified zero-network Apple Silicon CLI and standalone MCP gateway
 [lints]
 workspace = true
 
+[features]
+default = ["cli"]
+cli = []
+
 [[bin]]
 name = "owo"
 path = "src/main.rs"
+required-features = ["cli"]
 
 [dependencies]
 libc.workspace = true
@@ -22,5 +27,4 @@ owo-ctl.workspace = true
 owo-ipc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 toml_edit.workspace = true

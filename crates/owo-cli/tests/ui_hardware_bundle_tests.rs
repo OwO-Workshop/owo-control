@@ -785,3 +785,185 @@ fn hardware_studio_rpc_broker_helper_and_config_end_to_end() -> Result<(), Box<d
 
     Ok(())
 }
+
+fn write_surface_bundle(
+    dir: &Path,
+    surface: &str,
+    version: &str,
+    marker: &str,
+) -> Result<(), Box<dyn Error>> {
+    ensure_secure_dir(dir)?;
+    let assets_dir = dir.join("assets");
+    ensure_secure_dir(&assets_dir)?;
+
+    let index_html = format!(
+        "<!doctype html>\n<html lang=\"en\" data-owo-theme=\"owo_brass\"><head><title>{surface}</title></head><body><div id=\"root\">{marker}</div></body></html>\n"
+    );
+    let js = format!("console.info('{marker}-asset');\n");
+
+    let index_path = dir.join("index.html");
+    let js_path = assets_dir.join("panel.js");
+    fs::write(&index_path, &index_html)?;
+    fs::write(&js_path, &js)?;
+    fs::set_permissions(&index_path, fs::Permissions::from_mode(0o600))?;
+    fs::set_permissions(&js_path, fs::Permissions::from_mode(0o600))?;
+
+    let manifest = json!({
+        "schemaVersion": PINNED_HARDWARE_BUNDLE_SCHEMA_VERSION,
+        "surface": surface,
+        "version": version,
+        "entry": "index.html",
+        "files": {
+            "index.html": {
+                "sha256": sha256_hex(index_html.as_bytes()),
+                "bytes": index_html.len(),
+            },
+            "assets/panel.js": {
+                "sha256": sha256_hex(js.as_bytes()),
+                "bytes": js.len(),
+            },
+        },
+    });
+    let manifest_path = dir.join("bundle-manifest.json");
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+    fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+#[test]
+fn manifest_ui_surface_bundle_dir_mounts_hardware_and_arbitrary_components_fail_closed()
+-> Result<(), Box<dyn Error>> {
+    let env = TestEnv::new("dyn-bundle")?;
+    let share_dir = env.root.join("components");
+    ensure_secure_dir(&share_dir)?;
+
+    // Disable signed-component enforcement for synthetic test manifests.
+    write_atomic_secure(
+        &env.config_dir.join("owo.toml"),
+        b"schema_version = 1\n\n[security]\nrequire_signed_components = false\n",
+    )?;
+
+    let dummy_bin = env.root.join("owo-dummy");
+    fs::write(&dummy_bin, b"#!/bin/sh\necho ok\n")?;
+    fs::set_permissions(&dummy_bin, fs::Permissions::from_mode(0o700))?;
+
+    // 1. Mount `hardware` via manifest `ui_surface.bundle_dir` (relative to share_dir).
+    let hw_bundle_dir = share_dir.join("hw-bundle");
+    write_surface_bundle(
+        &hw_bundle_dir,
+        "hardware",
+        PINNED_HARDWARE_BUNDLE_VERSION,
+        "Hardware Manifest Mounted",
+    )?;
+    let hw_manifest = json!({
+        "schema_version": 1,
+        "service_id": "hardware",
+        "display_name": "OwO Hardware",
+        "binary_path": dummy_bin.to_string_lossy(),
+        "ui_surface": {
+            "surface": "hardware",
+            "title": "OwO Hardware Studio",
+            "description": "Hardware manifest studio",
+            "bundle_dir": "hw-bundle"
+        },
+        "default_policy_tier": "read-only",
+        "purge_metadata": {
+            "runtime_dir": "hardware",
+            "tcc_reset": false
+        }
+    });
+    write_atomic_secure(
+        &share_dir.join("hardware.json"),
+        serde_json::to_string_pretty(&hw_manifest)?.as_bytes(),
+    )?;
+
+    // 2. Mount an arbitrary component (`synthwave`) via manifest `ui_surface.bundle_dir`.
+    let sw_bundle_dir = share_dir.join("synthwave-ui");
+    write_surface_bundle(
+        &sw_bundle_dir,
+        "synthwave",
+        "0.2.0",
+        "SynthWave Dynamic Bundle",
+    )?;
+    let sw_manifest = json!({
+        "schema_version": 1,
+        "service_id": "synthwave",
+        "display_name": "OwO SynthWave",
+        "binary_path": dummy_bin.to_string_lossy(),
+        "ui_surface": {
+            "surface": "synthwave",
+            "title": "OwO SynthWave Studio",
+            "description": "Modular synth panel",
+            "bundle_dir": "synthwave-ui"
+        },
+        "default_policy_tier": "read-only",
+        "purge_metadata": {
+            "runtime_dir": "synthwave",
+            "tcc_reset": false
+        }
+    });
+    write_atomic_secure(
+        &share_dir.join("synthwave.json"),
+        serde_json::to_string_pretty(&sw_manifest)?.as_bytes(),
+    )?;
+
+    let state = env
+        .ui_state()
+        .with_manifest_share_dirs(vec![share_dir.clone()]);
+    let server = UiLoopbackServer::bind_ephemeral(state, Duration::from_secs(5))?;
+    let port = server.port();
+    let token = server.token().to_string();
+    let handle = thread::spawn(move || server.serve());
+
+    // Hardware mounts via manifest `bundle_dir` and injects `/hardware-bootstrap.js`.
+    let (hw_st, _, hw_body) = send_tcp(
+        port,
+        &format!("GET /hardware HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    )?;
+    assert_eq!(hw_st, 200);
+    assert!(hw_body.contains("Hardware Manifest Mounted"));
+    assert!(hw_body.contains("/hardware-bootstrap.js"));
+
+    // Arbitrary `synthwave` mounts via manifest `bundle_dir` without injecting `/hardware-bootstrap.js`.
+    let (sw_st, _, sw_body) = send_tcp(
+        port,
+        &format!("GET /synthwave HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    )?;
+    assert_eq!(sw_st, 200);
+    assert!(sw_body.contains("SynthWave Dynamic Bundle"));
+    assert!(!sw_body.contains("/hardware-bootstrap.js"));
+
+    // Static asset under `/synthwave/assets/panel.js` is served integrity-verified.
+    let (js_st, _, js_body) = send_tcp(
+        port,
+        &format!(
+            "GET /synthwave/assets/panel.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )?;
+    assert_eq!(js_st, 200);
+    assert!(js_body.contains("SynthWave Dynamic Bundle-asset"));
+
+    // Tampering with `synthwave` bundle fails closed (503 on index, 404 on static asset).
+    fs::write(sw_bundle_dir.join("assets/panel.js"), b"tampered!\n")?;
+    let (bad_st, _, bad_body) = send_tcp(
+        port,
+        &format!("GET /synthwave HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    )?;
+    assert_eq!(bad_st, 503);
+    assert!(bad_body.contains("surface_bundle_invalid"));
+
+    let (bad_js_st, _, _) = send_tcp(
+        port,
+        &format!(
+            "GET /synthwave/assets/panel.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )?;
+    assert_eq!(bad_js_st, 404);
+
+    let bye = format!(
+        "POST /api/bye HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    );
+    let _ = send_tcp(port, &bye)?;
+    handle.join().map_err(|_| "server panicked")??;
+    Ok(())
+}

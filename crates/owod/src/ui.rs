@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use owo_cli::ui_api::UiAppState;
-use owo_cli::ui_hardware_bundle::{HardwareBundleLoad, resolve_hardware_bundle};
+use owo_cli::ui_hardware_bundle::{HardwareBundleLoad, resolve_hardware_bundle_with_manifests};
 use owo_cli::ui_http::{UiLoopbackServer, serve_unix_http_stream};
 use owo_ctl::{AuditToken, VerifiedPeer};
 
@@ -45,9 +45,14 @@ impl OwodUiContext {
         app_search_dirs: Vec<PathBuf>,
         manifest_share_dirs: Vec<PathBuf>,
     ) -> Self {
-        let hardware_bundle = resolve_hardware_bundle(&config_dir, &runtime_dir);
         let state = UiAppState::new(config_dir, runtime_dir, app_search_dirs)
             .with_manifest_share_dirs(manifest_share_dirs);
+        let manifests = state.discover_manifests();
+        let hardware_bundle = resolve_hardware_bundle_with_manifests(
+            &state.config_dir,
+            &state.runtime_dir,
+            &manifests,
+        );
         Self {
             state: Arc::new(state),
             hardware_bundle: Arc::new(hardware_bundle),

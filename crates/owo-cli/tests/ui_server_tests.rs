@@ -1403,49 +1403,37 @@ fn touch_id_presence_is_off_by_default_and_gates_high_risk_approvals_when_enable
 }
 
 #[test]
-fn api_config_set_manages_helper_hotkeys_and_gates_run_script_actions() -> Result<(), Box<dyn Error>>
-{
+fn api_config_set_rejects_retired_helper_writes_and_preserves_readonly_get()
+-> Result<(), Box<dyn Error>> {
     let env = ShortEnv::new("hlp")?;
+    write_atomic_secure(
+        &env.config_dir.join("hotkeys.json"),
+        br#"{"hop":"F14","macros":["F16","F19","F20"]}"#,
+    )?;
+    write_atomic_secure(
+        &env.config_dir.join("actions.json"),
+        br#"[{"type":"yes"},{"type":""},{"action":"mux.focus_next_attention"}]"#,
+    )?;
     let state = env.ui_state();
 
-    // 1. hotkeys.json applies directly via /api/config/set.
-    let hk_body = serde_json::to_vec(&json!({
-        "file": "hotkeys",
-        "value": { "hop": "f15", "macros": ["F16", "f19", "F20"] }
-    }))?;
-    let hk_reply = state.dispatch_api(ApiEndpoint::ConfigSet, &hk_body);
-    assert_eq!(hk_reply.status, 200);
-    assert_eq!(hk_reply.body["ok"], json!(true));
-    assert_eq!(hk_reply.body["file"], json!("hotkeys.json"));
-    assert_eq!(hk_reply.body["hotkeys"]["hop"], json!("F15"));
+    // 1. Writes to legacy hotkeys.json and actions.json are rejected with read-only migration guidance.
+    for (file, expected_msg) in [
+        ("hotkeys", "deprecated and read-only"),
+        ("hotkeys.json", "deprecated and read-only"),
+        ("actions", "deprecated and read-only"),
+        ("actions.json", "deprecated and read-only"),
+    ] {
+        let body = serde_json::to_vec(&json!({
+            "file": file,
+            "value": []
+        }))?;
+        let reply = state.dispatch_api(ApiEndpoint::ConfigSet, &body);
+        assert_eq!(reply.status, 400, "expected 400 for {file}");
+        let err = reply.body["error"].as_str().ok_or("missing error string")?;
+        assert!(err.contains(expected_msg), "unexpected error: {err}");
+    }
 
-    // Whole-document update with JSON-encoded string also applies directly.
-    let hop_body = serde_json::to_vec(&json!({
-        "file": "hotkeys.json",
-        "key": "hotkeys",
-        "value": r#"{"hop":"F14","macros":["F16","F19","F20"]}"#
-    }))?;
-    let hop_reply = state.dispatch_api(ApiEndpoint::ConfigSet, &hop_body);
-    assert_eq!(hop_reply.status, 200);
-    assert_eq!(hop_reply.body["hotkeys"]["hop"], json!("F14"));
-
-    // 2. actions.json with only type/action (including blank {"type":""} slot) applies directly.
-    let safe_act_body = serde_json::to_vec(&json!({
-        "file": "actions",
-        "value": [
-            { "type": "yes" },
-            { "type": "" },
-            { "action": "mux.focus_next_attention" }
-        ]
-    }))?;
-    let safe_reply = state.dispatch_api(ApiEndpoint::ConfigSet, &safe_act_body);
-    assert_eq!(safe_reply.status, 200);
-    assert_eq!(safe_reply.body["ok"], json!(true));
-    assert_eq!(safe_reply.body["file"], json!("actions.json"));
-    let actions_path = env.config_dir.join("actions.json");
-    assert!(actions_path.exists());
-
-    // GET /api/config exposes helper_hotkeys/helper_actions AND top-level hotkeys/actions.
+    // 2. GET /api/config still exposes read-only legacy hotkeys/actions plus migration diagnostics.
     let get_reply = state.dispatch_api(ApiEndpoint::ConfigGet, &[]);
     assert_eq!(get_reply.status, 200);
     assert_eq!(
@@ -1459,87 +1447,11 @@ fn api_config_set_manages_helper_hotkeys_and_gates_run_script_actions() -> Resul
     );
     assert_eq!(get_reply.body["actions"][0]["type"], json!("yes"));
     assert_eq!(get_reply.body["actions"][1]["type"], json!(""));
-
-    // 3. Invalid actions entry is rejected 400 (never staged).
-    let bad_act_body = serde_json::to_vec(&json!({
-        "file": "actions.json",
-        "value": [{ "script": "../../etc/passwd" }]
-    }))?;
-    let bad_reply = state.dispatch_api(ApiEndpoint::ConfigSet, &bad_act_body);
-    assert_eq!(bad_reply.status, 400);
-
-    // 4. actions.json with run/script stages Micro-Approval Card WITHOUT writing to disk!
-    let gated_act_body = serde_json::to_vec(&json!({
-        "file": "actions.json",
-        "value": [
-            { "script": "examples/new-agent-session.sh" },
-            { "run": "echo full-command-visible" },
-            { "type": "no" }
-        ]
-    }))?;
-    let staged = state.dispatch_api(ApiEndpoint::ConfigSet, &gated_act_body);
-    assert_eq!(staged.status, 200);
-    assert_eq!(staged.body["ok"], json!(false));
-    assert_eq!(staged.body["status"], json!("prompt_user_required"));
-    assert_eq!(staged.body["approval_required"], json!(true));
-    let card = &staged.body["approval"];
-    assert_eq!(card["danger"], json!(true));
-    let diff_text = card["diff_lines"]
+    let diags = get_reply.body["diagnostics"]
         .as_array()
-        .ok_or("missing diff_lines")?
-        .iter()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(diff_text.contains("examples/new-agent-session.sh"));
-    assert!(diff_text.contains("echo full-command-visible"));
-
-    // File on disk must still be the previous safe actions!
-    let on_disk_before = fs::read_to_string(&actions_path)?;
-    assert!(!on_disk_before.contains("echo full-command-visible"));
-
-    // Deny leaves file untouched.
-    let card_id = card["id"].as_str().ok_or("missing card id")?;
-    let deny_body = serde_json::to_vec(&json!({ "id": card_id, "decision": "deny" }))?;
-    let denied = state.dispatch_api(ApiEndpoint::ApproveConfirm, &deny_body);
-    assert_eq!(denied.status, 200);
-    assert_eq!(denied.body["approval"]["status"], json!("denied"));
-    let on_disk_after_deny = fs::read_to_string(&actions_path)?;
-    assert!(!on_disk_after_deny.contains("echo full-command-visible"));
-
-    // Stage again and Approve -> writes actions.json at 0600!
-    let staged2 = state.dispatch_api(ApiEndpoint::ConfigSet, &gated_act_body);
-    let card_id2 = staged2.body["approval"]["id"]
-        .as_str()
-        .ok_or("missing card id 2")?;
-    let approve_body = serde_json::to_vec(&json!({ "id": card_id2, "decision": "approve" }))?;
-    let approved = state.dispatch_api(ApiEndpoint::ApproveConfirm, &approve_body);
-    assert_eq!(approved.status, 200);
-    assert_eq!(approved.body["approval"]["status"], json!("approved"));
-
-    let on_disk_after_approve = fs::read_to_string(&actions_path)?;
-    assert!(on_disk_after_approve.contains("echo full-command-visible"));
-    assert!(on_disk_after_approve.contains("examples/new-agent-session.sh"));
-    let mode = fs::symlink_metadata(&actions_path)?.permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
-
-    // 5. Approval card diff_lines escapes newlines & Unicode bidi overrides, and sets danger=false for safe actions.
-    let spoof_card = state.approvals.stage(ApprovalKind::HelperActionsSet {
-        actions: vec![owo_config::HelperActionEntry::Run(
-            "echo ok\n+ [1] type: spoof\u{202E}evil".into(),
-        )],
-    })?;
-    assert!(spoof_card.danger);
-    assert_eq!(spoof_card.diff_lines.len(), 2);
-    assert!(!spoof_card.diff_lines[1].contains('\n'));
-    assert!(spoof_card.diff_lines[1].contains("\\n"));
-    assert!(spoof_card.diff_lines[1].contains("\\u{202E}"));
-
-    let safe_card = state.approvals.stage(ApprovalKind::HelperActionsSet {
-        actions: vec![owo_config::HelperActionEntry::Type("hello".into())],
-    })?;
-    assert!(!safe_card.danger);
-    assert_eq!(safe_card.title, "Update actions.json");
+        .ok_or("missing diagnostics")?;
+    assert!(diags.iter().any(|d| d["file"] == "hotkeys.json"));
+    assert!(diags.iter().any(|d| d["file"] == "actions.json"));
     Ok(())
 }
 

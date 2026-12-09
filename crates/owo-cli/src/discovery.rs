@@ -455,3 +455,95 @@ pub fn discover_system(
         sockets,
     }
 }
+
+/// Normalizes a service action into strict underscore wire naming `owo_<service>_<action>`.
+/// Rejects dots, uppercase, spaces, or any character outside `[a-z0-9_]`.
+#[must_use]
+pub fn normalize_wire_tool_name(service: &str, raw_name: &str) -> Option<(String, String)> {
+    let prefix = format!("owo_{service}_");
+    let action = raw_name.strip_prefix(&prefix).unwrap_or(raw_name);
+    if action.is_empty()
+        || !action
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return None;
+    }
+    let wire = format!("{prefix}{action}");
+    if wire.len() > 64 {
+        return None;
+    }
+    Some((wire, action.to_string()))
+}
+
+/// Returns `true` for Pillar 5 privileged hardware actions (`system_factory_wipe`, `espflash`,
+/// `firmware_flash`, `bootloader`, Vial EEPROM/keymap/macro writes, or any destructive hardware
+/// tool) that must ALWAYS resolve to `prompt-user` high-risk Concept C Micro-Approval Cards
+/// even when `[services.hardware].mode = "allow"`.
+#[must_use]
+pub fn is_privileged_hardware_action(action: &str, destructive: bool) -> bool {
+    let lower = action.to_ascii_lowercase();
+    destructive
+        || lower.contains("factory_wipe")
+        || lower.contains("espflash")
+        || lower.contains("firmware_flash")
+        || lower.contains("bootloader")
+        || lower.contains("vial_eeprom")
+        || lower.starts_with("vial_set_")
+        || lower == "vial_reset_eeprom"
+}
+
+/// Non-overridable per-service hard denials matching `mcp-policy.schema.json`.
+#[must_use]
+pub fn is_hard_denied(
+    service: &str,
+    action: &str,
+    read_only: bool,
+    destructive: bool,
+    tier: owo_config::PolicyTier,
+    mux_allow_orchestrate: bool,
+) -> bool {
+    if !tier.is_enabled() {
+        return true;
+    }
+    if matches!(tier, owo_config::PolicyTier::ReadOnly) && !read_only {
+        return true;
+    }
+
+    match service {
+        "hardware" => action.contains("config_set") || action.contains("asset_delete"),
+        "speak" => {
+            destructive
+                || action.contains("raw_audio")
+                || action.contains("vault_key")
+                || action.contains("export_vault")
+                || action.contains("decrypt_key")
+        }
+        "mux" => {
+            let is_orch = matches!(
+                action,
+                "create_session"
+                    | "send_keys"
+                    | "read_terminal"
+                    | "dispatch_ticket"
+                    | "quit"
+                    | "orchestrate"
+            );
+            is_orch && !mux_allow_orchestrate
+        }
+        "maker" => {
+            destructive
+                || action.contains("upload")
+                || action.starts_with("cloud_")
+                || action.contains("cloud_cad")
+                || action.contains("cloud_ecad")
+                || action.contains("cloud_export")
+                || action.contains("cloud_render")
+                || action.contains("cloud_dfm")
+                || action.contains("cloud_quote")
+                || action.contains("remote_fab")
+        }
+        "config" | "harness" => !read_only || destructive,
+        _ => destructive,
+    }
+}

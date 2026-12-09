@@ -14,16 +14,14 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use owo_config::{
-    ConfigFile, HelperActionEntry, HelperHotkeysConfig, LkgConfigStore, MuxAppPreset,
-    ensure_secure_dir, read_secure_string, remove_mux_app, set_config_key, upsert_mux_app,
-    validate_helper_actions, validate_helper_hotkeys, validate_mux_app_id, validate_mux_app_preset,
-    write_atomic_secure, write_helper_actions, write_helper_hotkeys,
+    ConfigFile, LkgConfigStore, MuxAppPreset, ensure_secure_dir, read_secure_string,
+    remove_mux_app, set_config_key, upsert_mux_app, validate_mux_app_id, validate_mux_app_preset,
+    write_atomic_secure,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::discovery::is_valid_service_name;
+use crate::discovery::{is_privileged_hardware_action, is_valid_service_name};
 use crate::install::known_component_specs;
-use crate::mcp::is_privileged_hardware_action;
 use crate::touch_id::{LocalAuthPresenceVerifier, PresenceVerifier};
 use crate::ui_assets::normalize_theme_preset;
 use crate::ui_guard::is_valid_tool_name;
@@ -143,12 +141,6 @@ pub enum ApprovalKind {
         file: String,
         key: String,
         value: String,
-    },
-    HelperActionsSet {
-        actions: Vec<HelperActionEntry>,
-    },
-    HelperHotkeysSet {
-        hotkeys: HelperHotkeysConfig,
     },
     SetMuxApp {
         id: String,
@@ -987,61 +979,6 @@ fn validate_and_describe(
                 },
             ))
         }
-        ApprovalKind::HelperActionsSet { actions } => {
-            validate_helper_actions(&actions).map_err(|e| e.to_string())?;
-            let has_gated = actions.iter().any(HelperActionEntry::requires_approval);
-            let mut diff_lines = vec!["@@ ~/.config/owo/actions.json @@".to_string()];
-            for (idx, entry) in actions.iter().enumerate() {
-                let (kind, raw_val) = match entry {
-                    HelperActionEntry::Run(cmd) => ("run", cmd.as_str()),
-                    HelperActionEntry::Script(path) => ("script", path.as_str()),
-                    HelperActionEntry::Type(text) => ("type", text.as_str()),
-                    HelperActionEntry::Action(name) => ("action", name.as_str()),
-                };
-                diff_lines.push(format!("+ [{idx}] {kind}: {}", escape_diff_value(raw_val)));
-            }
-            let (title, summary) = if has_gated {
-                (
-                    "Update actions.json (command/script execution)".into(),
-                    "Human confirmation required before committing command/script entries to ~/.config/owo/actions.json (0600)."
-                        .into(),
-                )
-            } else {
-                (
-                    "Update actions.json".into(),
-                    "Human confirmation required before committing OwO Helper actions to ~/.config/owo/actions.json (0600)."
-                        .into(),
-                )
-            };
-            Ok((
-                title,
-                "actions.json".into(),
-                summary,
-                format!("~/.config/owo/actions.json · {} entries", actions.len()),
-                diff_lines,
-                has_gated,
-                ApprovalKind::HelperActionsSet { actions },
-            ))
-        }
-        ApprovalKind::HelperHotkeysSet { hotkeys } => {
-            let normalized = validate_helper_hotkeys(&hotkeys).map_err(|e| e.to_string())?;
-            Ok((
-                "Update hotkeys.json".into(),
-                "hotkeys.json".into(),
-                "Human confirmation required before committing OwO Helper hotkeys to ~/.config/owo/hotkeys.json (0600)."
-                    .into(),
-                format!("~/.config/owo/hotkeys.json · hop={}", normalized.hop),
-                vec![
-                    "@@ ~/.config/owo/hotkeys.json @@".into(),
-                    format!("+ hop = \"{}\"", normalized.hop),
-                    format!("+ macros = {:?}", normalized.macros),
-                ],
-                false,
-                ApprovalKind::HelperHotkeysSet {
-                    hotkeys: normalized,
-                },
-            ))
-        }
         ApprovalKind::SetMuxApp { id, preset } => {
             validate_mux_app_preset(&id, &preset).map_err(|e| e.to_string())?;
             let argv = preset_argv(&preset);
@@ -1314,22 +1251,6 @@ fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<Str
             }
             set_config_key(config_dir, &cfg_file, key, value).map_err(|e| e.to_string())?;
             Ok(format!("updated {}: {key} = {value}", cfg_file.filename()))
-        }
-        ApprovalKind::HelperActionsSet { actions } => {
-            validate_helper_actions(actions).map_err(|e| e.to_string())?;
-            write_helper_actions(config_dir, actions).map_err(|e| e.to_string())?;
-            Ok(format!(
-                "updated ~/.config/owo/actions.json ({} entries)",
-                actions.len()
-            ))
-        }
-        ApprovalKind::HelperHotkeysSet { hotkeys } => {
-            let normalized = validate_helper_hotkeys(hotkeys).map_err(|e| e.to_string())?;
-            write_helper_hotkeys(config_dir, &normalized).map_err(|e| e.to_string())?;
-            Ok(format!(
-                "updated ~/.config/owo/hotkeys.json: hop={}, macros={:?}",
-                normalized.hop, normalized.macros
-            ))
         }
         ApprovalKind::SetMuxApp { id, preset } => {
             validate_mux_app_preset(id, preset).map_err(|e| e.to_string())?;

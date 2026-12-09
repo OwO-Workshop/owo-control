@@ -22,8 +22,8 @@ use owo_ctl::{CommandInvokeParams, CommandInvokeResult};
 use owo_ipc::{IpcError, UnixIpcListener, verify_socket_file};
 use serde_json::{Map, Value, json};
 
+use crate::ctl_client::{connect_owod_client, is_clean_owod_fallback, owod_call_typed};
 use crate::discovery::discover_validated_manifests;
-use crate::mcp::{connect_owod_client, is_clean_owod_fallback, owod_call_typed};
 use crate::ui_api::{
     ApiReply, UiAppState, dynamic_surfaces_from_manifests, mux_call_is_orchestrate,
     require_signed_components_in, surface_title_from_manifests,
@@ -38,7 +38,8 @@ use crate::ui_guard::{
     surface_label, validate_loopback_addr, validate_subpath,
 };
 use crate::ui_hardware_bundle::{
-    HardwareBundleLoad, load_hardware_bundle_from_dir, resolve_hardware_bundle,
+    HardwareBundleLoad, load_hardware_bundle_from_dir, resolve_hardware_bundle_with_manifests,
+    resolve_surface_bundle_from_manifests,
 };
 
 const CONNECTION_TOTAL_DEADLINE: Duration = Duration::from_secs(5);
@@ -72,7 +73,12 @@ impl UiLoopbackServer {
             .map_err(|e| format!("failed to set non-blocking loopback listener: {e}"))?;
 
         let token = generate_csprng_hex(16);
-        let hardware_bundle = resolve_hardware_bundle(&state.config_dir, &state.runtime_dir);
+        let manifests = state.discover_manifests();
+        let hardware_bundle = resolve_hardware_bundle_with_manifests(
+            &state.config_dir,
+            &state.runtime_dir,
+            &manifests,
+        );
         Ok(Self {
             listener,
             port: local.port(),
@@ -236,7 +242,12 @@ impl UiUnixServer {
         listener
             .set_nonblocking(true)
             .map_err(|e| format!("failed to set non-blocking AF_UNIX listener: {e}"))?;
-        let hardware_bundle = resolve_hardware_bundle(&state.config_dir, &state.runtime_dir);
+        let manifests = state.discover_manifests();
+        let hardware_bundle = resolve_hardware_bundle_with_manifests(
+            &state.config_dir,
+            &state.runtime_dir,
+            &manifests,
+        );
         Ok(Self {
             listener,
             state,
@@ -853,22 +864,55 @@ fn handle_http_stream<S: Read + Write>(
             let html = match surface.as_str() {
                 "hardware" => match hardware_bundle {
                     HardwareBundleLoad::Loaded(bundle) => bundle.render_index_html(theme),
-                    HardwareBundleLoad::Missing => render_hardware_fallback_html(theme, "missing"),
                     HardwareBundleLoad::Invalid(_) => {
                         render_hardware_fallback_html(theme, "invalid")
                     }
+                    HardwareBundleLoad::Missing => {
+                        let manifests =
+                            discovered_manifests.unwrap_or_else(|| state.discover_manifests());
+                        match resolve_surface_bundle_from_manifests("hardware", &manifests) {
+                            HardwareBundleLoad::Loaded(bundle) => bundle.render_index_html(theme),
+                            HardwareBundleLoad::Invalid(_) => {
+                                render_hardware_fallback_html(theme, "invalid")
+                            }
+                            HardwareBundleLoad::Missing => {
+                                render_hardware_fallback_html(theme, "missing")
+                            }
+                        }
+                    }
                 },
                 other => {
-                    let title = match mode {
-                        TransportMode::UnixSocket => {
-                            let manifests =
-                                discovered_manifests.unwrap_or_else(|| state.discover_manifests());
-                            surface_title_from_manifests(other, &manifests)
+                    let manifests =
+                        discovered_manifests.unwrap_or_else(|| state.discover_manifests());
+                    match resolve_surface_bundle_from_manifests(other, &manifests) {
+                        HardwareBundleLoad::Loaded(bundle) => bundle.render_index_html(theme),
+                        HardwareBundleLoad::Invalid(reason) => {
+                            let body = json!({
+                                "error": "surface_bundle_invalid",
+                                "surface": other,
+                                "detail": reason,
+                            });
+                            let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+                            write_http_response(
+                                stream,
+                                503,
+                                "Service Unavailable",
+                                "application/json; charset=utf-8",
+                                &bytes,
+                            )?;
+                            return Ok(false);
                         }
-                        // Pre-auth loopback HTML never leaks local manifest metadata; client updates title after auth.
-                        TransportMode::Loopback { .. } => surface_label(other).to_string(),
-                    };
-                    render_index_html_with_title(other, &title, theme)
+                        HardwareBundleLoad::Missing => {
+                            let title = match mode {
+                                TransportMode::UnixSocket => {
+                                    surface_title_from_manifests(other, &manifests)
+                                }
+                                // Pre-auth loopback HTML never leaks local manifest metadata; client updates title after auth.
+                                TransportMode::Loopback { .. } => surface_label(other).to_string(),
+                            };
+                            render_index_html_with_title(other, &title, theme)
+                        }
+                    }
                 }
             };
             write_http_response(
@@ -898,6 +942,21 @@ fn handle_http_stream<S: Read + Write>(
                 } else if let Some(asset) = bundle.asset(&rel) {
                     write_http_response(stream, 200, "OK", asset.content_type, asset.bytes)?;
                     return Ok(false);
+                }
+            }
+            if let Some((surface, sub)) = rel.split_once('/') {
+                let manifests = discovered_manifests.unwrap_or_else(|| state.discover_manifests());
+                if let HardwareBundleLoad::Loaded(bundle) =
+                    resolve_surface_bundle_from_manifests(surface, &manifests)
+                {
+                    if let Some(asset) = bundle.asset(sub) {
+                        write_http_response(stream, 200, "OK", asset.content_type, asset.bytes)?;
+                        return Ok(false);
+                    }
+                    if let Some(asset) = embedded_asset(sub) {
+                        write_http_response(stream, 200, "OK", asset.content_type, asset.bytes)?;
+                        return Ok(false);
+                    }
                 }
             }
             write_denial(stream, Denial::NotFound)?;

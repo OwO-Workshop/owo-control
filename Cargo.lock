@@ -111,7 +111,6 @@ dependencies = [
  "owo-ipc",
  "serde",
  "serde_json",
- "thiserror",
  "toml_edit",
 ]
 

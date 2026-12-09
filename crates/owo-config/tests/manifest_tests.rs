@@ -11,8 +11,7 @@ use owo_config::{
     discover_component_manifests_in_dirs, discover_config_files_in_dir, ensure_secure_dir,
     get_effective_key, get_file_key, load_app_bundle_manifest, load_share_manifest,
     parse_and_validate_manifest_json, parse_and_validate_toml, register_manifest_schemas,
-    set_config_key, sync_manifest_schemas, write_atomic_secure, write_helper_actions,
-    write_helper_hotkeys,
+    set_config_key, sync_manifest_schemas, write_atomic_secure,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -407,8 +406,14 @@ auto_check = "yes"
     // Legacy hotkeys.json / actions.json read-only compatibility emits migration warnings.
     let tmp = TempDir::new("legacy-helper-warn")?;
     ensure_secure_dir(&tmp.path)?;
-    write_helper_hotkeys(&tmp.path, &HelperHotkeysConfig::default())?;
-    write_helper_actions(&tmp.path, &[HelperActionEntry::Type("hello".into())])?;
+    write_atomic_secure(
+        &tmp.path.join(HELPER_HOTKEYS_FILENAME),
+        serde_json::to_string_pretty(&HelperHotkeysConfig::default())?.as_bytes(),
+    )?;
+    write_atomic_secure(
+        &tmp.path.join(HELPER_ACTIONS_FILENAME),
+        serde_json::to_string_pretty(&[HelperActionEntry::Type("hello".into())])?.as_bytes(),
+    )?;
 
     let lkg = LkgConfigStore::new(&tmp.path, None);
     let snap = lkg.current()?;

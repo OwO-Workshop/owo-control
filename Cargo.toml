@@ -38,7 +38,7 @@ thiserror = "2.0"
 toml_edit = { version = "0.22", features = ["serde"] }
 owo-config = { version = "0.1.0", path = "crates/owo-config" }
 owo-ipc = { version = "0.1.0", path = "crates/owo-ipc" }
-owo-cli = { version = "0.1.0", path = "crates/owo-cli" }
+owo-cli = { version = "0.1.0", path = "crates/owo-cli", default-features = false }
 owo-ctl = { version = "0.1.0", path = ".owo-spec/crates/owo-ctl" }
 
 [profile.release]

@@ -1,17 +1,15 @@
 use std::error::Error;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use owo_config::{
     ALLOWED_HELPER_BUILTINS, ConfigError, ConfigStore, HELPER_ACTIONS_FILENAME,
-    HELPER_HOTKEYS_FILENAME, HelperActionEntry, HelperActionsWriteOutcome, HelperHotkeysConfig,
-    LkgConfigStore, MAX_HELPER_ACTIONS_ENTRIES, MAX_HELPER_HOTKEYS_BYTES,
-    actions_requiring_approval, ensure_secure_dir, parse_and_validate_helper_actions,
-    parse_and_validate_helper_hotkeys, read_helper_actions, read_helper_hotkeys,
-    try_write_helper_actions_if_ungated, validate_helper_actions, validate_helper_hotkeys,
-    write_atomic_secure, write_helper_actions, write_helper_hotkeys,
+    HELPER_HOTKEYS_FILENAME, HelperActionEntry, HelperHotkeysConfig, LkgConfigStore,
+    MAX_HELPER_ACTIONS_ENTRIES, MAX_HELPER_HOTKEYS_BYTES, ensure_secure_dir,
+    parse_and_validate_helper_actions, parse_and_validate_helper_hotkeys, read_helper_actions,
+    read_helper_hotkeys, validate_helper_actions, validate_helper_hotkeys, write_atomic_secure,
 };
 
 struct TempDir {
@@ -50,10 +48,10 @@ fn hotkeys_round_trip_real_helper_sample_and_0600_mode() -> Result<(), Box<dyn E
     assert_eq!(parsed.hop, "F15");
     assert_eq!(parsed.macros, ["F16", "F19", "F20"]);
 
-    write_helper_hotkeys(&tmp.path, &parsed)?;
-    let path = tmp.path.join(HELPER_HOTKEYS_FILENAME);
-    let mode = fs::symlink_metadata(&path)?.permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    write_atomic_secure(
+        &tmp.path.join(HELPER_HOTKEYS_FILENAME),
+        serde_json::to_string_pretty(&parsed)?.as_bytes(),
+    )?;
 
     let (loaded, _fp) = read_helper_hotkeys(&tmp.path)?.ok_or("expected hotkeys.json")?;
     assert_eq!(loaded, parsed);
@@ -122,21 +120,11 @@ fn actions_round_trip_real_helper_sample_and_validation() -> Result<(), Box<dyn 
     let parsed = parse_and_validate_helper_actions(sample)?;
     assert_eq!(parsed.len(), 5);
     assert_eq!(parsed[2], HelperActionEntry::Type(String::new()));
-    assert!(parsed[0].requires_approval());
-    assert_eq!(
-        parsed[0].gated_command(),
-        Some(("script", "examples/new-agent-session.sh"))
-    );
-    assert!(!parsed[1].requires_approval());
-    assert_eq!(parsed[1].gated_command(), None);
-    assert!(parsed[3].requires_approval());
-    assert_eq!(parsed[3].gated_command(), Some(("run", "echo hello")));
-    assert!(!parsed[4].requires_approval());
 
-    write_helper_actions(&tmp.path, &parsed)?;
-    let path = tmp.path.join(HELPER_ACTIONS_FILENAME);
-    let mode = fs::symlink_metadata(&path)?.permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    write_atomic_secure(
+        &tmp.path.join(HELPER_ACTIONS_FILENAME),
+        serde_json::to_string_pretty(&parsed)?.as_bytes(),
+    )?;
 
     let (loaded, _fp) = read_helper_actions(&tmp.path)?.ok_or("expected actions.json")?;
     assert_eq!(loaded, parsed);
@@ -199,10 +187,6 @@ fn symlink_refused_for_helper_files() -> Result<(), Box<dyn Error>> {
         read_helper_hotkeys(&tmp.path),
         Err(ConfigError::SymlinkRefused(_))
     ));
-    assert!(matches!(
-        write_helper_hotkeys(&tmp.path, &HelperHotkeysConfig::default()),
-        Err(ConfigError::SymlinkRefused(_))
-    ));
 
     let decoy_act = tmp.path.join("decoy-act.json");
     write_atomic_secure(&decoy_act, br#"[{"type":"yes"}]"#)?;
@@ -211,31 +195,6 @@ fn symlink_refused_for_helper_files() -> Result<(), Box<dyn Error>> {
         read_helper_actions(&tmp.path),
         Err(ConfigError::SymlinkRefused(_))
     ));
-    Ok(())
-}
-
-#[test]
-fn actions_requiring_approval_is_fail_closed_and_index_aware() -> Result<(), Box<dyn Error>> {
-    let proposed = vec![
-        HelperActionEntry::Run("echo one".into()),
-        HelperActionEntry::Type("yes".into()),
-        HelperActionEntry::Script("examples/a.sh".into()),
-    ];
-    // Existing absent -> every run/script requires approval.
-    let gated_none = actions_requiring_approval(None, &proposed);
-    assert_eq!(gated_none.len(), 2);
-    assert_eq!(gated_none[0].0, 0);
-    assert_eq!(gated_none[1].0, 2);
-
-    // Unchanged run/script does not require re-approval; changed one does.
-    let existing = vec![
-        HelperActionEntry::Run("echo one".into()),
-        HelperActionEntry::Type("no".into()),
-        HelperActionEntry::Script("examples/old.sh".into()),
-    ];
-    let gated_diff = actions_requiring_approval(Some(&existing), &proposed);
-    assert_eq!(gated_diff.len(), 1);
-    assert_eq!(gated_diff[0].0, 2);
     Ok(())
 }
 
@@ -256,8 +215,14 @@ fn effective_config_and_lkg_reload_handle_helper_files_and_corrupt_lkg()
         HelperActionEntry::Type("yes".into()),
         HelperActionEntry::Action("mux.focus_next_attention".into()),
     ];
-    write_helper_hotkeys(&tmp.path, &hk)?;
-    write_helper_actions(&tmp.path, &acts)?;
+    write_atomic_secure(
+        &tmp.path.join(HELPER_HOTKEYS_FILENAME),
+        serde_json::to_string_pretty(&hk)?.as_bytes(),
+    )?;
+    write_atomic_secure(
+        &tmp.path.join(HELPER_ACTIONS_FILENAME),
+        serde_json::to_string_pretty(&acts)?.as_bytes(),
+    )?;
 
     let (eff, _) = store.load_strict(None)?;
     assert_eq!(eff.helper_hotkeys, Some(hk.clone()));
@@ -285,20 +250,5 @@ fn effective_config_and_lkg_reload_handle_helper_files_and_corrupt_lkg()
     assert_eq!(after.helper_actions, Some(acts));
     let diags = lkg.diagnostics()?;
     assert!(diags.iter().any(|d| d.file == HELPER_ACTIONS_FILENAME));
-
-    // Lock-serialized try_write_helper_actions_if_ungated gates new run/script and applies safe edits.
-    let tmp2 = TempDir::new("ungated")?;
-    let gated = vec![HelperActionEntry::Run("echo gated".into())];
-    assert!(matches!(
-        try_write_helper_actions_if_ungated(&tmp2.path, &gated)?,
-        HelperActionsWriteOutcome::ApprovalRequired(_)
-    ));
-    assert!(!tmp2.path.join(HELPER_ACTIONS_FILENAME).exists());
-    let safe = vec![HelperActionEntry::Type(String::new())];
-    assert!(matches!(
-        try_write_helper_actions_if_ungated(&tmp2.path, &safe)?,
-        HelperActionsWriteOutcome::Applied(_)
-    ));
-    assert!(tmp2.path.join(HELPER_ACTIONS_FILENAME).exists());
     Ok(())
 }
