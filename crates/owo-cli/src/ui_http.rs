@@ -778,6 +778,9 @@ fn handle_http_stream<S: Read + Write>(
                         "{tool}: only the OwO Mux that started this server may change hosts, add-ons or agent permissions"
                     ))
                 }
+                ApiEndpoint::MuxWorkspacesLaunch if !peer_is_parent => ApiReply::forbidden(
+                    "launch_preset: only the OwO Mux that started this server may launch workspace presets",
+                ),
                 _ => state.dispatch_api(endpoint, &body),
             };
             let bytes = serde_json::to_vec(&reply.body).map_err(|e| e.to_string())?;

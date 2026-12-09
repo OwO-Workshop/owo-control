@@ -493,6 +493,8 @@ const APP_JS: &str = r#"
     config: null,
     muxApps: {},
     editingMuxAppId: null,
+    muxWorkspaces: [],
+    muxWorkspacesError: null,
     doctor: null,
     approvals: [],
     setupStatus: null,
@@ -710,12 +712,25 @@ const APP_JS: &str = r#"
     }
   }
 
+  async function refreshMuxWorkspaces() {
+    try {
+      const res = await window.OwOUI.call('/api/mux/workspaces');
+      state.muxWorkspaces = res && Array.isArray(res.presets) ? res.presets : [];
+      state.muxWorkspacesError = null;
+    } catch (err) {
+      state.muxWorkspaces = [];
+      state.muxWorkspacesError = err && err.message ? err.message : 'Failed to load workspace presets';
+    }
+    renderMain();
+  }
+
   async function refreshAll() {
-    const [themeRes, statusRes, configRes, muxAppsRes, doctorRes, approveRes, setupRes] = await Promise.all([
+    const [themeRes, statusRes, configRes, muxAppsRes, muxWorkspacesRes, doctorRes, approveRes, setupRes] = await Promise.all([
       window.OwOUI.call('/api/theme'),
       window.OwOUI.call('/api/status'),
       window.OwOUI.call('/api/config'),
       window.OwOUI.call('/api/mux/apps'),
+      window.OwOUI.call('/api/mux/workspaces').catch((err) => ({ __error: err && err.message ? err.message : 'Failed to load workspace presets' })),
       window.OwOUI.call('/api/mcp/doctor'),
       window.OwOUI.call('/api/approve/list'),
       window.OwOUI.call('/api/setup/status'),
@@ -732,6 +747,13 @@ const APP_JS: &str = r#"
     state.muxApps = muxAppsRes && muxAppsRes.apps && typeof muxAppsRes.apps === 'object' ? muxAppsRes.apps : {};
     if (state.editingMuxAppId && !Object.prototype.hasOwnProperty.call(state.muxApps, state.editingMuxAppId)) {
       state.editingMuxAppId = null;
+    }
+    if (muxWorkspacesRes && muxWorkspacesRes.__error) {
+      state.muxWorkspaces = [];
+      state.muxWorkspacesError = muxWorkspacesRes.__error;
+    } else {
+      state.muxWorkspaces = muxWorkspacesRes && Array.isArray(muxWorkspacesRes.presets) ? muxWorkspacesRes.presets : [];
+      state.muxWorkspacesError = null;
     }
     state.doctor = doctorRes;
     state.approvals = approveRes && Array.isArray(approveRes.approvals) ? approveRes.approvals : [];
@@ -1610,7 +1632,140 @@ const APP_JS: &str = r#"
     container.appendChild(card);
   }
 
+  function renderMuxWorkspacesCard() {
+    const presets = Array.isArray(state.muxWorkspaces) ? state.muxWorkspaces : [];
+    const { card, body } = makeCard(
+      'Workspace Presets',
+      `${presets.length} ${presets.length === 1 ? 'preset' : 'presets'}`,
+      'live'
+    );
+    body.appendChild(
+      el(
+        'p',
+        'owo-muted',
+        'Declarative ~/.config/owo/workspaces/<slug>.toml presets for saving and launching multi-host OwO Mux workspaces.'
+      )
+    );
+    if (state.muxWorkspacesError) {
+      body.appendChild(el('p', 'owo-muted', state.muxWorkspacesError));
+    }
+
+    if (presets.length === 0) {
+      body.appendChild(
+        el('div', 'owo-empty', 'No workspace presets saved in ~/.config/owo/workspaces/ yet.')
+      );
+    } else {
+      const list = el('div', 'owo-status-list');
+      for (const preset of presets) {
+        const row = el('div', 'owo-status-row');
+        const left = el('div', 'owo-stack');
+
+        const titleRow = el('div', 'owo-row');
+        titleRow.appendChild(el('strong', '', preset.label || preset.slug));
+        titleRow.appendChild(el('code', '', preset.slug));
+        left.appendChild(titleRow);
+
+        const meta = el('div', 'owo-app-meta');
+        const count = typeof preset.session_count === 'number' ? preset.session_count : 0;
+        const summaryParts = [];
+        if (preset.host_summary) {
+          summaryParts.push(preset.host_summary);
+        } else {
+          summaryParts.push(`${count} ${count === 1 ? 'session' : 'sessions'}`);
+        }
+        meta.appendChild(el('span', 'owo-mono owo-muted', summaryParts.join(' · ')));
+        if (Array.isArray(preset.include) && preset.include.length > 0) {
+          meta.appendChild(el('span', 'owo-pill owo-pill--thinking', `includes: ${preset.include.join(', ')}`));
+        }
+        left.appendChild(meta);
+        row.appendChild(left);
+
+        const right = el('div', 'owo-row');
+        const launchBtn = el('button', 'owo-btn owo-btn-primary', 'Launch');
+        launchBtn.type = 'button';
+        launchBtn.addEventListener('click', async () => {
+          try {
+            await window.OwOUI.call('/api/mux/workspaces/launch', { slug: preset.slug });
+            window.OwOUI.toast(`Launched workspace preset '${preset.slug}'`, 'ok');
+          } catch (err) {
+            window.OwOUI.toast(err.message, 'error');
+          }
+        });
+        const deleteBtn = el('button', 'owo-btn owo-btn-danger', 'Delete');
+        deleteBtn.type = 'button';
+        deleteBtn.addEventListener('click', async () => {
+          if (!window.confirm(`Delete workspace preset '${preset.slug}'?`)) {
+            return;
+          }
+          try {
+            await window.OwOUI.call('/api/mux/workspaces/delete', { slug: preset.slug });
+            window.OwOUI.toast(`Deleted workspace preset '${preset.slug}'`, 'ok');
+            await refreshMuxWorkspaces();
+          } catch (err) {
+            window.OwOUI.toast(err.message, 'error');
+          }
+        });
+        right.appendChild(launchBtn);
+        right.appendChild(deleteBtn);
+        row.appendChild(right);
+        list.appendChild(row);
+      }
+      body.appendChild(list);
+    }
+
+    const form = el('form', 'owo-stack');
+    form.appendChild(el('h3', '', 'Save Current Workspace'));
+    const grid = el('div', 'owo-form-grid');
+
+    const slugInput = el('input', 'owo-input');
+    slugInput.type = 'text';
+    slugInput.placeholder = 'daily-ops';
+    slugInput.setAttribute('aria-label', 'Workspace preset slug');
+    grid.appendChild(muxField('Slug ([a-z0-9][a-z0-9_-]*)', slugInput));
+
+    const labelInput = el('input', 'owo-input');
+    labelInput.type = 'text';
+    labelInput.placeholder = 'Daily Ops (optional)';
+    labelInput.setAttribute('aria-label', 'Workspace preset label');
+    grid.appendChild(muxField('Label (optional)', labelInput));
+
+    form.appendChild(grid);
+    const submitRow = el('div', 'owo-row');
+    const saveBtn = el('button', 'owo-btn owo-btn-primary', 'Save');
+    saveBtn.type = 'submit';
+    submitRow.appendChild(saveBtn);
+    form.appendChild(submitRow);
+
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const slug = slugInput.value.trim();
+      if (!slug) {
+        window.OwOUI.toast('Enter a preset slug', 'error');
+        return;
+      }
+      const payload = { slug };
+      const label = labelInput.value.trim();
+      if (label) {
+        payload.label = label;
+      }
+      try {
+        await window.OwOUI.call('/api/mux/workspaces/save', payload);
+        slugInput.value = '';
+        labelInput.value = '';
+        window.OwOUI.toast(`Saved workspace preset '${slug}'`, 'ok');
+        await refreshMuxWorkspaces();
+      } catch (err) {
+        window.OwOUI.toast(err.message, 'error');
+      }
+    });
+
+    body.appendChild(form);
+    return card;
+  }
+
   function renderMuxWorkspace(container, s) {
+    container.appendChild(renderMuxWorkspacesCard());
+
     const tiles = makeCard('Context Tiles & Apps');
     const tgrid = el('div', 'owo-form-grid');
     const seg = el('div', 'owo-segmented');
@@ -1790,6 +1945,7 @@ const APP_JS: &str = r#"
         : 'get_settings failed, so no settings can be shown or edited.'));
       body.appendChild(el('code', '', err ? err.message : 'no reply'));
       container.appendChild(card);
+      container.appendChild(renderMuxWorkspacesCard());
       container.appendChild(renderMuxAppsCard());
       renderProductSurface(container, 'mux');
       return;
