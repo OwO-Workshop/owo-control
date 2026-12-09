@@ -463,7 +463,7 @@ pub fn daemon_install(
             paths,
             Some(binary_path.to_path_buf()),
             format!(
-                "dry-run: would ensure 0700 {} & {}, write 0644 {} ({} bytes), and bootstrap gui/{uid}",
+                "dry-run: would ensure 0700 {} & {}, write 0644 {} ({} bytes), and bootstrap LaunchAgent",
                 paths.runtime_dir.display(),
                 paths.log_dir.display(),
                 paths.plist_path.display(),
@@ -496,7 +496,7 @@ pub fn daemon_install(
         false,
         paths,
         Some(binary_path.to_path_buf()),
-        format!("LaunchAgent installed and bootstrapped at gui/{uid}"),
+        "LaunchAgent installed and bootstrapped".into(),
     ))
 }
 
@@ -517,7 +517,7 @@ pub fn daemon_uninstall(
             true,
             paths,
             None,
-            format!("dry-run: drain, bootout gui/{uid}/{OWOD_LAUNCH_AGENT_LABEL}, remove plist"),
+            format!("dry-run: drain, bootout {OWOD_LAUNCH_AGENT_LABEL}, remove plist"),
         ));
     }
 
@@ -659,7 +659,7 @@ pub fn daemon_restart(
                 false,
                 paths,
                 None,
-                format!("restarted via launchctl kickstart -k {target}"),
+                format!("restarted via launchctl kickstart -k {OWOD_LAUNCH_AGENT_LABEL}"),
             ))
         }
         OwodOutcome::FailClosed(err) => Err(format_ctl_error(&err)),
