@@ -254,27 +254,21 @@ impl UpdateOrchestrator {
     ) -> Result<(UpdateApplyResult, bool), ErrorObject> {
         let dry_run = params.dry_run.unwrap_or(false);
         let force = params.force.unwrap_or(false);
-        let confirmed = params.confirmed.unwrap_or(false);
 
-        // Pillar 5 gate: non-dry-run mutations require explicit confirmation.
+        // Pillar 5 fail-closed gate: non-dry-run mutations over `owod.sock` always require a
+        // verified single-use `approval_token` (untrusted `hello.capabilities` cannot self-claim
+        // `LocalCli` + `confirmed: true` to bypass human confirmation).
         if !dry_run {
-            let allowed = match caller_origin {
-                CallerOrigin::LocalCli => confirmed || has_verified_approval_token,
-                CallerOrigin::HumanUi | CallerOrigin::AgentMcp | CallerOrigin::Product(_) => {
-                    has_verified_approval_token
-                }
-                CallerOrigin::PtyDescendant => {
-                    return Err(ErrorObject::new(
-                        ErrorCode::PtyAncestryDenied,
-                        "PTY descendants are blocked from update.apply.",
-                    ));
-                }
-                _ => has_verified_approval_token,
-            };
-            if !allowed {
+            if *caller_origin == CallerOrigin::PtyDescendant {
+                return Err(ErrorObject::new(
+                    ErrorCode::PtyAncestryDenied,
+                    "PTY descendants are blocked from update.apply.",
+                ));
+            }
+            if !has_verified_approval_token {
                 return Err(ErrorObject::new(
                     ErrorCode::ApprovalRequired,
-                    "update.apply requires explicit confirmation (--yes or Micro-Approval Card).",
+                    "update.apply requires a verified single-use Micro-Approval Card token.",
                 ));
             }
         }
@@ -435,19 +429,26 @@ mod tests {
             confirmed: Some(true),
             approval_token: None,
         };
-        let res = orch.plan_and_evaluate_apply(&inv, &params, &CallerOrigin::LocalCli, false);
+        let res = orch.plan_and_evaluate_apply(&inv, &params, &CallerOrigin::LocalCli, true);
         assert!(res.is_ok());
         if let Ok((reply, _)) = res {
             assert_eq!(reply.results[0].outcome, UpdateApplyOutcome::RefusedBusy);
             assert_eq!(reply.results[0].reason.as_deref(), Some("active_print_job"));
         }
 
+        // Without verified approval token, non-dry-run update.apply MUST fail closed with APPROVAL_REQUIRED.
+        let unapproved =
+            orch.plan_and_evaluate_apply(&inv, &params, &CallerOrigin::LocalCli, false);
+        assert_eq!(
+            unapproved.err().map(|e| e.code),
+            Some(ErrorCode::ApprovalRequired)
+        );
+
         let forced = UpdateApplyParams {
             force: Some(true),
             ..params
         };
-        let res_forced =
-            orch.plan_and_evaluate_apply(&inv, &forced, &CallerOrigin::LocalCli, false);
+        let res_forced = orch.plan_and_evaluate_apply(&inv, &forced, &CallerOrigin::LocalCli, true);
         assert!(res_forced.is_ok());
         if let Ok((reply, _)) = res_forced {
             assert_eq!(reply.results[0].outcome, UpdateApplyOutcome::Updated);

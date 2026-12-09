@@ -180,7 +180,6 @@ dependencies = [
  "owo-ctl",
  "serde",
  "serde_json",
- "thiserror",
 ]
 
 [[package]]

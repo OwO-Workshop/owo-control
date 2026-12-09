@@ -291,28 +291,10 @@ fn canonicalize_json(value: &Value) -> Value {
     }
 }
 
-/// Generates 16 CSPRNG bytes formatted as 32 lowercase hex chars via `arc4random_buf`.
+/// Generates 16 CSPRNG bytes formatted as 32 lowercase hex chars via `owo_cli::ui_approvals`.
 #[must_use]
 pub fn csprng_hex_16() -> String {
-    let mut buf = [0u8; 16];
-    // SAFETY: `arc4random_buf` writes `buf.len()` random bytes into valid stack buffer `buf`.
-    unsafe {
-        libc::arc4random_buf(buf.as_mut_ptr().cast::<libc::c_void>(), buf.len());
-    }
-    let mut out = String::with_capacity(32);
-    for byte in buf {
-        out.push(hex_nibble(byte >> 4));
-        out.push(hex_nibble(byte & 0x0f));
-    }
-    out
-}
-
-fn hex_nibble(n: u8) -> char {
-    match n {
-        0..=9 => (b'0' + n) as char,
-        10..=15 => (b'a' + (n - 10)) as char,
-        _ => '0',
-    }
+    owo_cli::ui_approvals::generate_csprng_hex(16)
 }
 
 #[cfg(test)]

@@ -11,8 +11,8 @@ use owo_config::{
     ConfigFile as OwoConfigFile, ensure_secure_dir, read_secure_string, write_atomic_secure,
 };
 use owo_ctl::{
-    AbilityManifest, ComponentUpdateRecord, ConfigFile, FleetHealthEntry, FleetHealthStatus,
-    HealthReportParams, ProductAbilitiesRecord, ReadinessState, RegisterParams,
+    AbilityManifest, AuditToken, ComponentUpdateRecord, ConfigFile, FleetHealthEntry,
+    FleetHealthStatus, HealthReportParams, ProductAbilitiesRecord, ReadinessState, RegisterParams,
     ServiceHealthStatus, ThemePreset, UpdateSource, VerifiedPeer, is_valid_service_id,
     is_valid_topic_pattern,
 };
@@ -103,6 +103,15 @@ impl Registry {
     /// Iterates all live registered products in deterministic `service_id` order.
     pub fn iter(&self) -> impl Iterator<Item = (&String, &RegisteredProduct)> {
         self.by_service.iter()
+    }
+
+    /// Returns all currently registered `OwO Mux` kernel `(pid, audit_token)` pairs (`OWOD.md` §4.2).
+    #[must_use]
+    pub fn registered_mux_peers(&self) -> Vec<(i32, AuditToken)> {
+        self.by_service
+            .get("mux")
+            .map(|p| vec![(p.peer.pid, p.peer.audit_token)])
+            .unwrap_or_default()
     }
 
     /// Returns all currently registered `OwO Mux` kernel PIDs (`OWOD.md` §4.2).

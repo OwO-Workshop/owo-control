@@ -4,7 +4,7 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -100,6 +100,12 @@ impl ManagedSocket {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
                     return Err(CtlError::SymlinkRefused(path.to_path_buf()));
+                }
+                if !meta.file_type().is_socket() {
+                    return Err(CtlError::InvalidPath {
+                        path: path.display().to_string(),
+                        reason: "existing path is not a Unix domain socket".into(),
+                    });
                 }
                 fs::remove_file(path)
                     .map_err(|e| CtlError::io(format!("remove stale {}", path.display()), e))?;

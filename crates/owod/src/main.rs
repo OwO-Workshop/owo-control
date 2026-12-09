@@ -23,6 +23,7 @@ fn run() -> Result<(), String> {
     let mut ui_socket_override: Option<PathBuf> = None;
     let mut config_dir_override: Option<PathBuf> = None;
     let mut runtime_dir_override: Option<PathBuf> = None;
+    #[cfg(debug_assertions)]
     let mut no_code_signing = false;
 
     let mut i = 0;
@@ -37,6 +38,7 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             "--launchd" => launchd_mode = true,
+            #[cfg(debug_assertions)]
             "--no-code-signing-check" => no_code_signing = true,
             "--idle-timeout-secs" => {
                 i += 1;
@@ -101,7 +103,9 @@ fn run() -> Result<(), String> {
         bind_self_sockets(&ctl_path, Some(&ui_path)).map_err(|e| e.to_string())?
     };
 
+    #[allow(unused_mut)]
     let mut reactor_cfg = ReactorConfig::production(config_dir, runtime_dir, idle_timeout_secs);
+    #[cfg(debug_assertions)]
     if no_code_signing {
         reactor_cfg.verify_code_signing = false;
     }

@@ -18,7 +18,7 @@ use owo_ctl::{
     CallerOrigin, CtlError, Envelope, ErrorCode, ErrorObject, FrameDecoder, HANDSHAKE_TIMEOUT_MS,
     HubDrainingReason, LIVENESS_TIMEOUT_MS, MAX_CONNECTIONS, MAX_FRAME_BYTES,
     MAX_INFLIGHT_REQUESTS, PING_INTERVAL_MS, PeerRole, RESERVED_HEALTH_SLOTS, VerifiedPeer,
-    encode_frame, set_nosigpipe,
+    WRITE_TIMEOUT_MS, encode_frame, set_nosigpipe,
 };
 use serde_json::{Map, Value, json};
 
@@ -40,7 +40,6 @@ const TICK_TIMER_IDENT: usize = 12;
 const WORKER_POOL_THREADS: usize = 4;
 const CONFIG_DEBOUNCE_MS: isize = 2;
 const ACTIVE_TICK_MS: isize = 250;
-const WRITE_TIMEOUT: Duration = Duration::from_millis(2_000);
 
 /// Runtime configuration for [`OwodReactor`].
 #[derive(Debug, Clone)]
@@ -75,7 +74,7 @@ impl ReactorConfig {
 /// Handle allowing tests or callers to trigger a clean `kqueue` shutdown without OS signals.
 #[derive(Clone)]
 pub struct ShutdownHandle {
-    kq_fd: RawFd,
+    kq: Arc<OwnedFd>,
 }
 
 impl ShutdownHandle {
@@ -89,10 +88,10 @@ impl ShutdownHandle {
             data: 0,
             udata: std::ptr::null_mut(),
         };
-        // SAFETY: `self.kq_fd` is open for the reactor's lifetime; `ev` is valid on stack.
+        // SAFETY: `self.kq` keeps the kqueue FD open via `Arc<OwnedFd>`; `ev` is valid on stack.
         unsafe {
             libc::kevent(
-                self.kq_fd,
+                self.kq.as_raw_fd(),
                 &ev,
                 1,
                 std::ptr::null_mut(),
@@ -179,9 +178,15 @@ impl WorkerPool {
 
 impl Drop for WorkerPool {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        let (_, cvar) = &*self.queue;
-        cvar.notify_all();
+        let (lock, cvar) = &*self.queue;
+        // Hold the queue mutex while flipping `shutdown` and notifying to prevent lost wakeups.
+        if let Ok(_guard) = lock.lock() {
+            self.shutdown.store(true, Ordering::Release);
+            cvar.notify_all();
+        } else {
+            self.shutdown.store(true, Ordering::Release);
+            cvar.notify_all();
+        }
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
@@ -245,7 +250,9 @@ impl PeerConn {
 
 /// Pure `kqueue` reactor implementing the full `owod` daemon lifecycle (`OWOD.md` §2.4–2.6).
 pub struct OwodReactor {
-    kq: OwnedFd,
+    // Declared BEFORE `kq` so Rust drops (joins) all worker threads before closing `kq`.
+    workers: WorkerPool,
+    kq: Arc<OwnedFd>,
     ctl_sock: ManagedSocket,
     ui_sock: Option<ManagedSocket>,
     _vnode_dir_fd: Option<OwnedFd>,
@@ -254,7 +261,6 @@ pub struct OwodReactor {
     auth_cache: PeerAuthCache,
     ui_ctx: OwodUiContext,
     loopback: Option<LazyLoopbackSession>,
-    workers: WorkerPool,
     active_ui_sessions: Arc<AtomicUsize>,
     peers: HashMap<ConnId, PeerConn>,
     fd_to_conn: HashMap<RawFd, ConnId>,
@@ -279,7 +285,7 @@ impl OwodReactor {
             return Err(CtlError::io("kqueue()", std::io::Error::last_os_error()));
         }
         // SAFETY: `raw_kq` is newly created and owned here.
-        let kq = unsafe { OwnedFd::from_raw_fd(raw_kq) };
+        let kq = Arc::new(unsafe { OwnedFd::from_raw_fd(raw_kq) });
         // SAFETY: sets `FD_CLOEXEC` on valid kqueue FD (`kqueue` does not use `O_NONBLOCK`).
         let fd_flags = unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_GETFD) };
         if fd_flags >= 0 {
@@ -375,6 +381,7 @@ impl OwodReactor {
         );
 
         let mut reactor = Self {
+            workers: WorkerPool::new(WORKER_POOL_THREADS),
             kq,
             ctl_sock,
             ui_sock,
@@ -384,7 +391,6 @@ impl OwodReactor {
             auth_cache: PeerAuthCache::new(),
             ui_ctx,
             loopback: None,
-            workers: WorkerPool::new(WORKER_POOL_THREADS),
             active_ui_sessions: Arc::new(AtomicUsize::new(0)),
             peers: HashMap::new(),
             fd_to_conn: HashMap::new(),
@@ -403,7 +409,7 @@ impl OwodReactor {
     #[must_use]
     pub fn shutdown_handle(&self) -> ShutdownHandle {
         ShutdownHandle {
-            kq_fd: self.kq.as_raw_fd(),
+            kq: Arc::clone(&self.kq),
         }
     }
 
@@ -657,10 +663,23 @@ impl OwodReactor {
             return;
         };
         let mux_pids = self.router.registry.registered_mux_pids();
+        let mux_peers = self.router.registry.registered_mux_peers();
         loop {
             match ui_sock.listener().accept() {
                 Ok((stream, _)) => {
                     let _ = set_nosigpipe(stream.as_raw_fd());
+                    // Set FD_CLOEXEC on accepted ui.sock stream before spawning worker.
+                    // SAFETY: `fcntl(F_GETFD/F_SETFD)` on valid accepted socket FD.
+                    unsafe {
+                        let fd_flags = libc::fcntl(stream.as_raw_fd(), libc::F_GETFD);
+                        if fd_flags >= 0 {
+                            libc::fcntl(
+                                stream.as_raw_fd(),
+                                libc::F_SETFD,
+                                fd_flags | libc::FD_CLOEXEC,
+                            );
+                        }
+                    }
                     let peer = match self.auth_cache.verify_accepted_peer(
                         stream.as_raw_fd(),
                         &mux_pids,
@@ -676,13 +695,13 @@ impl OwodReactor {
 
                     let ui_ctx = self.ui_ctx.clone();
                     let active = Arc::clone(&self.active_ui_sessions);
-                    let kq_fd = self.kq.as_raw_fd();
-                    let mux_pids_clone = mux_pids.clone();
+                    let kq = Arc::clone(&self.kq);
+                    let mux_peers_clone = mux_peers.clone();
                     active.fetch_add(1, Ordering::AcqRel);
                     self.workers.spawn(move || {
-                        let _ = ui_ctx.serve_ui_unix_stream(stream, &peer, &mux_pids_clone);
+                        let _ = ui_ctx.serve_ui_unix_stream(stream, &peer, &mux_peers_clone);
                         active.fetch_sub(1, Ordering::AcqRel);
-                        trigger_wake(kq_fd);
+                        trigger_wake(kq.as_raw_fd());
                     });
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
@@ -785,29 +804,15 @@ impl OwodReactor {
                     return;
                 }
 
-                let (peer, handshaken, origin, instance_id, health_only, over_inflight) = {
+                let (health_only, over_inflight) = {
                     let Some(conn) = self.peers.get_mut(&conn_id) else {
                         return;
                     };
                     if conn.inflight_from_peer >= MAX_INFLIGHT_REQUESTS {
-                        (
-                            conn.peer.clone(),
-                            conn.handshaken,
-                            conn.origin.clone(),
-                            conn.instance_id.clone(),
-                            conn.health_only_slot,
-                            true,
-                        )
+                        (conn.health_only_slot, true)
                     } else {
                         conn.inflight_from_peer += 1;
-                        (
-                            conn.peer.clone(),
-                            conn.handshaken,
-                            conn.origin.clone(),
-                            conn.instance_id.clone(),
-                            conn.health_only_slot,
-                            false,
-                        )
+                        (conn.health_only_slot, false)
                     }
                 };
 
@@ -850,27 +855,23 @@ impl OwodReactor {
                 }
 
                 let all_conns: Vec<ConnId> = self.peers.keys().copied().collect();
-                let mut limiter = self
-                    .peers
-                    .get(&conn_id)
-                    .map(|c| c.rate_limiter.clone())
-                    .unwrap_or_else(|| PeerRateLimiter::new(now));
+                let Some(conn) = self.peers.get_mut(&conn_id) else {
+                    return;
+                };
                 let actions = self.router.route_request(
                     conn_id,
                     id,
                     &method,
                     params,
-                    &peer,
-                    handshaken,
-                    &origin,
-                    instance_id.as_deref(),
-                    &mut limiter,
+                    &conn.peer,
+                    conn.handshaken,
+                    conn.role,
+                    &conn.origin,
+                    conn.instance_id.as_deref(),
+                    &mut conn.rate_limiter,
                     &all_conns,
                     now,
                 );
-                if let Some(conn) = self.peers.get_mut(&conn_id) {
-                    conn.rate_limiter = limiter;
-                }
                 self.execute_actions(actions, now);
             }
             Envelope::Notify { method, params, .. } => {
@@ -899,12 +900,12 @@ impl OwodReactor {
         outcome: Result<Map<String, Value>, ErrorObject>,
         now: Instant,
     ) {
-        if let Some(target) = self.peers.get_mut(&target_conn_id) {
-            target.inflight_to_peer = target.inflight_to_peer.saturating_sub(1);
-        }
         let Some(fwd) = self.pending_forwards.take(target_conn_id, daemon_req_id) else {
             return;
         };
+        if let Some(target) = self.peers.get_mut(&target_conn_id) {
+            target.inflight_to_peer = target.inflight_to_peer.saturating_sub(1);
+        }
         if let Some(caller) = self.peers.get_mut(&fwd.caller_conn_id) {
             caller.inflight_from_peer = caller.inflight_from_peer.saturating_sub(1);
         }
@@ -988,6 +989,12 @@ impl OwodReactor {
                 }
             }
             Err(err) => {
+                // RULE-036 secret scan on forwarded error payloads before returning to caller.
+                let err_val = serde_json::to_value(&err).unwrap_or(Value::Null);
+                let safe_err = match enforce_no_secrets(&fwd.command, &err_val) {
+                    Ok(()) => err,
+                    Err(secret_err) => secret_err,
+                };
                 self.router.audit.record(AuditLog::build_entry(
                     now_unix_ms(),
                     Some(fwd.caller_req_id),
@@ -1005,7 +1012,7 @@ impl OwodReactor {
                     fwd.approval_state,
                     duration_ms,
                     false,
-                    Some(err.code),
+                    Some(safe_err.code),
                     0,
                     None,
                 ));
@@ -1013,7 +1020,7 @@ impl OwodReactor {
                     fwd.caller_conn_id,
                     &Envelope::ResErr {
                         id: fwd.caller_req_id,
-                        error: err,
+                        error: safe_err,
                     },
                     false,
                     now,
@@ -1098,6 +1105,10 @@ impl OwodReactor {
                 } => {
                     let daemon_req_id = {
                         let Some(target) = self.peers.get_mut(&target_conn_id) else {
+                            if let Some(caller) = self.peers.get_mut(&caller_conn_id) {
+                                caller.inflight_from_peer =
+                                    caller.inflight_from_peer.saturating_sub(1);
+                            }
                             self.send_control_envelope(
                                 caller_conn_id,
                                 &Envelope::ResErr {
@@ -1114,6 +1125,10 @@ impl OwodReactor {
                             continue;
                         };
                         if target.inflight_to_peer >= MAX_INFLIGHT_REQUESTS {
+                            if let Some(caller) = self.peers.get_mut(&caller_conn_id) {
+                                caller.inflight_from_peer =
+                                    caller.inflight_from_peer.saturating_sub(1);
+                            }
                             self.send_control_envelope(
                                 caller_conn_id,
                                 &Envelope::ResErr {
@@ -1221,8 +1236,23 @@ impl OwodReactor {
                 ts_ms: Some(now_unix_ms()),
                 params,
             };
+            let legacy_evicted = match json!({
+                "reason": "hub_draining",
+                "reconnect_after_ms": payload.reconnect_after_ms,
+            }) {
+                Value::Object(m) => Some(Envelope::Notify {
+                    method: "ctl.evicted".into(),
+                    seq: Some(self.router.events.next_seq()),
+                    ts_ms: Some(now_unix_ms()),
+                    params: m,
+                }),
+                _ => None,
+            };
             for conn_id in targets {
                 self.send_event_envelope(conn_id, &env, EventCoalesceKey::None, now);
+                if let Some(ref legacy) = legacy_evicted {
+                    self.send_event_envelope(conn_id, legacy, EventCoalesceKey::None, now);
+                }
             }
         }
     }
@@ -1325,7 +1355,10 @@ impl OwodReactor {
                         conn.outbound.advance_written(n);
                     }
                     Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                        if conn.outbound.note_would_block(now, WRITE_TIMEOUT) {
+                        if conn
+                            .outbound
+                            .note_would_block(now, Duration::from_millis(WRITE_TIMEOUT_MS))
+                        {
                             should_close = true;
                         } else if !conn.write_armed {
                             conn.write_armed = true;

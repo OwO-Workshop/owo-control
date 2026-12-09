@@ -6,8 +6,8 @@ use std::os::fd::RawFd;
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    AuditToken, CallerOrigin, CtlError, MAX_PID_ANCESTRY_HOPS, PeerAuthPolicy,
-    PeerCodeSigningIdentity, PeerRole, VerifiedPeer, is_pid_descendant_of, verify_peer_with_policy,
+    AuditToken, CallerOrigin, CtlError, PeerAuthPolicy, PeerCodeSigningIdentity, PeerRole,
+    VerifiedPeer, is_pid_descendant_of, verify_peer_with_policy,
 };
 
 /// TTL for cached offline `Security.framework` peer verification results (`SPEC.md` §4).
@@ -127,7 +127,7 @@ pub fn classify_caller_origin(
 ) -> CallerOrigin {
     if peer.origin == CallerOrigin::PtyDescendant
         || mux_pids.iter().any(|&mux_pid| {
-            peer.pid != mux_pid && is_pid_descendant_of(peer.pid, mux_pid).unwrap_or(false)
+            peer.pid != mux_pid && is_pid_descendant_of(peer.pid, mux_pid).unwrap_or(true)
         })
     {
         return CallerOrigin::PtyDescendant;
@@ -187,24 +187,30 @@ pub fn is_pty_descendant_blocked(
 /// (`OWOD.md` §4.2, replacing legacy `peer.pid == parent_id()` which breaks under PID 1 `launchd`).
 ///
 /// Requires:
-/// - `peer.pid` matches a live `registered_mux_pid`,
+/// - `peer.pid` AND full 32-byte `LOCAL_PEERTOKEN` (`audit_token`) match a live registered `mux`
+///   peer (PID-reuse immune),
 /// - `peer.origin != CallerOrigin::PtyDescendant`, and
-/// - `peer` is not a descendant of any other registered Mux PID (anti-PTY check).
+/// - `peer` is not a descendant of any other registered Mux PID (fail-closed anti-PTY check).
 #[must_use]
-pub fn is_authenticated_mux_ui_peer(peer: &VerifiedPeer, registered_mux_pids: &[i32]) -> bool {
+pub fn is_authenticated_mux_ui_peer(
+    peer: &VerifiedPeer,
+    registered_mux_peers: &[(i32, AuditToken)],
+) -> bool {
     if peer.origin == CallerOrigin::PtyDescendant {
         return false;
     }
-    if !registered_mux_pids.contains(&peer.pid) {
+    if !registered_mux_peers
+        .iter()
+        .any(|&(pid, token)| pid == peer.pid && token == peer.audit_token)
+    {
         return false;
     }
-    // Ensure the peer is not a child PTY process of another registered Mux instance.
-    for &mux_pid in registered_mux_pids {
-        if mux_pid != peer.pid && is_pid_descendant_of(peer.pid, mux_pid).unwrap_or(false) {
+    // Fail-closed: ensure the peer is not a child PTY process of another registered Mux instance.
+    for &(mux_pid, _) in registered_mux_peers {
+        if mux_pid != peer.pid && is_pid_descendant_of(peer.pid, mux_pid).unwrap_or(true) {
             return false;
         }
     }
-    let _ = MAX_PID_ANCESTRY_HOPS;
     true
 }
 
@@ -263,11 +269,16 @@ mod tests {
     #[test]
     fn ui_sock_mux_auth_requires_registered_mux_pid_and_rejects_pty_descendant() {
         let mux_peer = fake_peer(4242, CallerOrigin::LocalCli);
-        assert!(is_authenticated_mux_ui_peer(&mux_peer, &[4242]));
-        assert!(!is_authenticated_mux_ui_peer(&mux_peer, &[9999]));
+        let registered = [(mux_peer.pid, mux_peer.audit_token)];
+        assert!(is_authenticated_mux_ui_peer(&mux_peer, &registered));
+        assert!(!is_authenticated_mux_ui_peer(&mux_peer, &[(4242, [99; 8])]));
+        assert!(!is_authenticated_mux_ui_peer(
+            &mux_peer,
+            &[(9999, mux_peer.audit_token)]
+        ));
 
         let pty_peer = fake_peer(4242, CallerOrigin::PtyDescendant);
-        assert!(!is_authenticated_mux_ui_peer(&pty_peer, &[4242]));
+        assert!(!is_authenticated_mux_ui_peer(&pty_peer, &registered));
     }
 
     #[test]

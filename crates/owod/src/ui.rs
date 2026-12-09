@@ -1,6 +1,6 @@
 //! Warm `ui.sock` HTTP/1.1 serving and lazy ephemeral `127.0.0.1:0` loopback bridge (`OWOD.md` §4.2).
 //!
-//! All `TcpListener` bindings remain strictly isolated inside `owo_cli::ui_http` (`scripts/ci.sh`).
+//! All loopback listener bindings remain strictly isolated inside `owo_cli::ui_http` (`scripts/ci.sh`).
 
 use std::os::fd::RawFd;
 use std::os::unix::net::UnixStream;
@@ -12,7 +12,7 @@ use owo_cli::ui_api::UiAppState;
 use owo_cli::ui_guard::UiSurface;
 use owo_cli::ui_hardware_bundle::{HardwareBundleLoad, resolve_hardware_bundle};
 use owo_cli::ui_http::{UiLoopbackServer, serve_unix_http_stream};
-use owo_ctl::VerifiedPeer;
+use owo_ctl::{AuditToken, VerifiedPeer};
 
 use crate::auth::is_authenticated_mux_ui_peer;
 
@@ -46,9 +46,9 @@ impl OwodUiContext {
         &self,
         mut stream: UnixStream,
         peer: &VerifiedPeer,
-        registered_mux_pids: &[i32],
+        registered_mux_peers: &[(i32, AuditToken)],
     ) -> Result<bool, String> {
-        let peer_is_orchestrator = is_authenticated_mux_ui_peer(peer, registered_mux_pids);
+        let peer_is_orchestrator = is_authenticated_mux_ui_peer(peer, registered_mux_peers);
         serve_unix_http_stream(
             &mut stream,
             &self.state,

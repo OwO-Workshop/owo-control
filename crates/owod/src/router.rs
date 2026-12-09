@@ -192,6 +192,7 @@ impl HubRouter {
         params: Map<String, Value>,
         peer: &VerifiedPeer,
         handshaken: bool,
+        role: Option<PeerRole>,
         origin: &CallerOrigin,
         instance_id: Option<&str>,
         rate_limiter: &mut PeerRateLimiter,
@@ -215,6 +216,20 @@ impl HubRouter {
             }
             return self.handle_hello(conn_id, req_id, params_val, peer);
         }
+
+        // Re-check live PTY ancestry against currently registered Mux PIDs so a PTY child that
+        // connected before `mux` registered cannot bypass `PTY_ANCESTRY_DENIED`.
+        let mux_pids = self.registry.registered_mux_pids();
+        let effective_origin = if *origin == CallerOrigin::PtyDescendant
+            || mux_pids.iter().any(|&mux_pid| {
+                peer.pid != mux_pid
+                    && owo_ctl::is_pid_descendant_of(peer.pid, mux_pid).unwrap_or(true)
+            }) {
+            CallerOrigin::PtyDescendant
+        } else {
+            origin.clone()
+        };
+        let origin = &effective_origin;
 
         // Per-peer rate limit (60 req/s, burst 120).
         if !rate_limiter.allow_request(now) {
@@ -293,7 +308,20 @@ impl HubRouter {
                 error: ErrorObject::new(ErrorCode::Conflict, "hello already completed."),
                 close_after: false,
             }],
-            "register" => self.handle_register(conn_id, req_id, params_val, peer, instance_id, now),
+            "register" => {
+                if role != Some(PeerRole::Product) {
+                    return vec![RouteAction::ReplyErr {
+                        conn_id,
+                        req_id,
+                        error: ErrorObject::new(
+                            ErrorCode::Unauthorized,
+                            "Only peers with hello role='product' may register a service.",
+                        ),
+                        close_after: false,
+                    }];
+                }
+                self.handle_register(conn_id, req_id, params_val, peer, instance_id, now)
+            }
             "abilities.get" => self.handle_abilities_get(conn_id, req_id, params_val),
             "health.get" => self.handle_health_get(conn_id, req_id, params_val, now),
             "theme.set" => self.handle_theme_set(conn_id, req_id, params_val, all_conns),
@@ -351,6 +379,7 @@ impl HubRouter {
             "health.report" => {
                 if let Ok(rep) = serde_json::from_value::<HealthReportParams>(params_val)
                     && rep.validate().is_ok()
+                    && self.registry.service_for_conn(conn_id) == Some(rep.service_id.as_str())
                 {
                     self.updates
                         .upsert_registered(&rep.service_id, &rep.version);
@@ -361,6 +390,7 @@ impl HubRouter {
             "update.readiness" => {
                 if let Ok(rd) = serde_json::from_value::<UpdateReadinessParams>(params_val)
                     && rd.validate().is_ok()
+                    && self.registry.service_for_conn(conn_id) == Some(rd.service_id.as_str())
                 {
                     self.updates
                         .set_readiness(&rd.service_id, rd.readiness, rd.busy_reason);
@@ -374,6 +404,7 @@ impl HubRouter {
                 }
                 if let Ok(ev) = serde_json::from_value::<EventEmitParams>(params_val)
                     && ev.validate().is_ok()
+                    && self.registry.service_for_conn(conn_id) == Some(ev.source_service.as_str())
                 {
                     let topic_str = serde_json::to_value(ev.topic)
                         .ok()
@@ -715,12 +746,22 @@ impl HubRouter {
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_else(|| "owo_brass".into());
-        let _ = set_config_key(
+        if let Err(err) = set_config_key(
             &self.config_dir,
             OwoConfigFile::Owo,
             "theme.preset",
             &preset_str,
-        );
+        ) {
+            return vec![RouteAction::ReplyErr {
+                conn_id,
+                req_id,
+                error: ErrorObject::new(
+                    ErrorCode::InternalError,
+                    format!("failed to persist theme.preset: {err}"),
+                ),
+                close_after: false,
+            }];
+        }
         let _ = self.config_gen.scan_dir_changes(&self.config_dir);
 
         let generation = self.config_gen.apply_theme(
@@ -1541,54 +1582,9 @@ pub fn evaluate_mcp_policy(
             }
         };
 
-    let tier = match service_id {
-        "control" => parsed
-            .services
-            .control
-            .as_ref()
-            .map_or(parsed.default_action, |s| s.mode),
-        "mux" => parsed
-            .services
-            .mux
-            .as_ref()
-            .map_or(parsed.default_action, |s| s.mode),
-        "speak" => parsed
-            .services
-            .speak
-            .as_ref()
-            .map_or(parsed.default_action, |s| s.mode),
-        "hardware" => parsed
-            .services
-            .hardware
-            .as_ref()
-            .map_or(parsed.default_action, |s| s.mode),
-        "macros" => parsed
-            .services
-            .macros
-            .as_ref()
-            .map_or(parsed.default_action, |s| s.mode),
-        "print" => parsed
-            .services
-            .print
-            .as_ref()
-            .map_or(parsed.default_action, |s| s.mode),
-        "maker" => parsed
-            .services
-            .maker
-            .as_ref()
-            .map_or(parsed.default_action, |s| s.mode),
-        "harness" => parsed
-            .services
-            .harness
-            .as_ref()
-            .map_or(parsed.default_action, |s| s.mode),
-        "config" => parsed
-            .services
-            .config
-            .as_ref()
-            .map_or(parsed.default_action, |s| s.mode),
-        _ => parsed.default_action,
-    };
+    // Delegate to canonical `McpPolicyConfig::effective_tier` so `speak` defaults `off` and
+    // `config`/`harness` stay capped at `read-only` (`AGENTS.md` Pillar 2).
+    let tier = parsed.effective_tier(service_id, None);
 
     let high_risk = matches!(spec.risk_tier, RiskTier::Privileged | RiskTier::Physical);
 
@@ -1681,7 +1677,7 @@ fn json_matches_type(value: &Value, expected: &str) -> bool {
         "integer" => value.is_i64() || value.is_u64(),
         "number" => value.is_number(),
         "null" => value.is_null(),
-        _ => true,
+        _ => false,
     }
 }
 
