@@ -74,7 +74,12 @@ fn acquire_socket_lock(lock_path: &Path) -> Result<File, IpcError> {
     let file = unsafe { File::from_raw_fd(raw_fd) };
 
     // SAFETY: `file` is open; `fchmod` enforces `0600` regardless of pre-existing permissions.
-    let _ = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) };
+    if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+        return Err(IpcError::Io {
+            path: lock_path.to_path_buf(),
+            source: std::io::Error::last_os_error(),
+        });
+    }
 
     // SAFETY: `LOCK_EX | LOCK_NB` acquires a non-blocking exclusive advisory lock on `file`.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };

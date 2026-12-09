@@ -21,12 +21,14 @@ if git grep -nE '(/Users/[a-zA-Z0-9._-]+/|/Volumes/[a-zA-Z0-9._-]+/|100\.(6[4-9]
 fi
 
 echo "==> Auditing Cargo.lock, owod dep tree, crates/, and entitlements/ for zero-network & loopback-isolation compliance"
-BANNED_CRATES='name = "(reqwest|hyper|hyper-util|ureq|curl|curl-sys|socket2|tokio|tokio-rustls|rustls|native-tls|openssl-sys|h2|quinn|tungstenite|surf|isahc|attohttpc|http|mio|async-std|smol|tonic)"'
+BANNED_CRATE_NAMES='reqwest|hyper|hyper-util|ureq|curl|curl-sys|socket2|tokio|tokio-rustls|rustls|native-tls|openssl-sys|h2|quinn|tungstenite|surf|isahc|attohttpc|http|mio|async-std|smol|tonic'
+BANNED_CRATES="name = \"(${BANNED_CRATE_NAMES})\""
 if [ -f "Cargo.lock" ] && grep -nE "$BANNED_CRATES" Cargo.lock; then
   echo "ERROR: Banned network/async crate detected in Cargo.lock!" >&2
   exit 1
 fi
-if cargo tree -p owod --locked | grep -nE '\b(reqwest|hyper|hyper-util|ureq|curl|curl-sys|socket2|tokio|tokio-rustls|rustls|native-tls|openssl-sys|h2|quinn|tungstenite|surf|isahc|attohttpc|http|mio|async-std|smol|tonic)\b'; then
+OWOD_TREE="$(cargo tree -p owod --locked)"
+if printf '%s\n' "$OWOD_TREE" | grep -nE "\b(${BANNED_CRATE_NAMES})\b"; then
   echo "ERROR: Banned network/async crate detected in owod dependency tree!" >&2
   exit 1
 fi
@@ -81,33 +83,47 @@ echo "==> Running cargo test --workspace --locked"
 cargo test --workspace --locked
 
 echo "==> Running release-build zero-sim-symbol gate (VERIFICATION.md §3.3) & 2 MiB size check"
-cargo build --release --locked --bins
+for pkg in owod owo-cli; do
+  PKG_FEATURES="$(cargo tree -p "$pkg" -e features --locked)"
+  if printf '%s\n' "$PKG_FEATURES" | grep -q 'owo-ctl feature "sim"'; then
+    echo "ERROR: owo-ctl sim feature enabled in default ${pkg} build!" >&2
+    exit 1
+  fi
+done
 SIM_PATTERN='owo_ctl[0-9a-z_]*sim|InMemoryTransport|InMemoryListener|SimClock|SimPeerAuth'
 FOUND_RLIB=0
-for rlib in target/release/deps/libowo_ctl-*.rlib; do
+for rlib in target/debug/deps/libowo_ctl-*.rlib; do
   if [ ! -f "$rlib" ]; then
     continue
   fi
   FOUND_RLIB=1
-  SIM_SYMS="$(nm -g "$rlib" 2>/dev/null | grep -E "$SIM_PATTERN" || true)"
+  ALL_SYMS="$(nm -g "$rlib")"
+  SYM_COUNT="$(printf '%s\n' "$ALL_SYMS" | grep -c 'owo_ctl' || true)"
+  if [ "$SYM_COUNT" -eq 0 ]; then
+    echo "ERROR: nm -g parsed zero owo_ctl symbols from ${rlib}" >&2
+    exit 1
+  fi
+  SIM_SYMS="$(printf '%s\n' "$ALL_SYMS" | grep -E "$SIM_PATTERN" || true)"
   if [ -n "$SIM_SYMS" ]; then
     printf 'ERROR: sim symbols leaked into %s:\n%s\n' "$rlib" "$SIM_SYMS" >&2
     exit 1
   fi
 done
 if [ "$FOUND_RLIB" -eq 0 ]; then
-  echo "ERROR: missing release libowo_ctl-*.rlib artifact for zero-sim-symbol gate" >&2
+  echo "ERROR: missing default-feature libowo_ctl-*.rlib artifact for zero-sim-symbol gate" >&2
   exit 1
 fi
+cargo build --release --locked --bins
 for bin_name in owo owod owo-fetch owo-hw-broker; do
   BIN="target/release/${bin_name}"
   if [ ! -f "$BIN" ]; then
     echo "ERROR: missing release binary: ${BIN}" >&2
     exit 1
   fi
-  SIM_BIN_SYMS="$(nm -g "$BIN" 2>/dev/null | grep -E "$SIM_PATTERN" || true)"
-  if [ -n "$SIM_BIN_SYMS" ]; then
-    printf 'ERROR: sim symbols leaked into %s:\n%s\n' "$BIN" "$SIM_BIN_SYMS" >&2
+  BIN_STRINGS="$(strings "$BIN")"
+  SIM_BIN_STRINGS="$(printf '%s\n' "$BIN_STRINGS" | grep -E 'InMemoryTransport|InMemoryListener|SimClock|SimPeerAuth|owo_ctl::sim' || true)"
+  if [ -n "$SIM_BIN_STRINGS" ]; then
+    printf 'ERROR: sim strings leaked into release binary %s:\n%s\n' "$BIN" "$SIM_BIN_STRINGS" >&2
     exit 1
   fi
   SIZE_BYTES="$(stat -f '%z' "$BIN")"

@@ -245,7 +245,9 @@ preflight_validate() {
   refuse_if_symlink "${app_support_owo}/cache"
   refuse_if_symlink "${app_support_owo}/cache/abilities"
   refuse_if_symlink "${app_support_owo}/hardware/control.sock"
+  refuse_if_symlink "${app_support_owo}/hardware/.control.sock.lock"
   refuse_if_symlink "${app_support_owo}/hardware/broker.sock"
+  refuse_if_symlink "${app_support_owo}/hardware/.broker.sock.lock"
   refuse_if_symlink "$logs_owo"
   refuse_if_symlink "${logs_owo}/owod.out.log"
   refuse_if_symlink "${logs_owo}/owod.err.log"
@@ -401,7 +403,9 @@ remove_runtime_sockets_and_logs() {
   safe_rm_file "${app_support_owo}/ui.sock"
   safe_rm_file "${app_support_owo}/.ui.sock.lock"
   safe_rm_file "${app_support_owo}/hardware/control.sock"
+  safe_rm_file "${app_support_owo}/hardware/.control.sock.lock"
   safe_rm_file "${app_support_owo}/hardware/broker.sock"
+  safe_rm_file "${app_support_owo}/hardware/.broker.sock.lock"
   safe_rm_dir "${app_support_owo}/cache/abilities"
   safe_rm_file "${logs_owo}/owod.out.log"
   safe_rm_file "${logs_owo}/owod.err.log"
@@ -428,6 +432,7 @@ remove_runtime_sockets_and_logs() {
       safe_rm_file "${darwin_tmp}/owo/owod.sock"
       safe_rm_file "${darwin_tmp}/owo/.owod.lock"
       safe_rm_file "${darwin_tmp}/owo/ui.sock"
+      safe_rm_file "${darwin_tmp}/owo/.ui.sock.lock"
     fi
   fi
 }

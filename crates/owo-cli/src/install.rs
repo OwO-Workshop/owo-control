@@ -348,20 +348,21 @@ pub trait SystemOps {
 pub struct RealSystemOps;
 
 /// Resolves the Zone B2/B3 `owo-fetch` helper from an explicit `OWO_FETCH_BIN` override or
-/// trusted `libexec/` locations (never falling back to untrusted `$PATH`).
+/// trusted `libexec/` search directories (never falling back to untrusted `$PATH`).
 pub fn resolve_owo_fetch_with(
     env_override: Option<&Path>,
-    current_exe: Option<&Path>,
-    home_dir: Option<&Path>,
+    search_dirs: &[PathBuf],
 ) -> Result<PathBuf, String> {
     if let Some(explicit) = env_override.filter(|p| !p.as_os_str().is_empty()) {
         return Ok(explicit.to_path_buf());
     }
-    let dirs = crate::daemon::libexec_search_dirs_with(current_exe, home_dir);
-    if let Some(found) = crate::daemon::resolve_libexec_binary("owo-fetch", &dirs) {
+    if let Some(found) = crate::daemon::resolve_libexec_binary("owo-fetch", search_dirs) {
         return Ok(found);
     }
-    let checked: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+    let checked: Vec<String> = search_dirs
+        .iter()
+        .map(|d| d.display().to_string())
+        .collect();
     Err(format!(
         "owo-fetch helper not found in trusted libexec locations (checked: {}); set OWO_FETCH_BIN or reinstall OwO Control",
         checked.join(", ")
@@ -373,11 +374,10 @@ impl RealSystemOps {
         let explicit = std::env::var_os("OWO_FETCH_BIN")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        let exe = std::env::current_exe().ok();
-        let home = std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        resolve_owo_fetch_with(explicit.as_deref(), exe.as_deref(), home.as_deref())
+        resolve_owo_fetch_with(
+            explicit.as_deref(),
+            &crate::daemon::default_libexec_search_dirs(),
+        )
     }
 }
 
@@ -816,6 +816,8 @@ pub fn run_uninstall(
         for helper in ["owod", "owo-fetch", "owo-hw-broker"] {
             bin_targets.push(libexec_dir.join(helper));
         }
+    } else if spec.id == "owo-hardware" {
+        bin_targets.push(libexec_dir.join("owo-hw-broker"));
     }
 
     let component_runtime_dir = paths.runtime_dir.join(spec.runtime_subdir);
@@ -829,7 +831,11 @@ pub fn run_uninstall(
         socket_targets.push(paths.runtime_dir.join("owod.sock"));
         socket_targets.push(paths.runtime_dir.join("ui.sock"));
         socket_targets.push(paths.runtime_dir.join(".owod.lock"));
+        socket_targets.push(paths.runtime_dir.join(".ui.sock.lock"));
         tier1_cache_dirs.push(paths.runtime_dir.join("cache").join("abilities"));
+    } else if spec.id == "owo-hardware" {
+        socket_targets.push(component_runtime_dir.join(".broker.sock.lock"));
+        socket_targets.push(component_runtime_dir.join(".control.sock.lock"));
     }
 
     let mut purge_dirs: Vec<PathBuf> = Vec::new();
@@ -855,8 +861,10 @@ pub fn run_uninstall(
     for dir in paths.app_dirs.iter().chain(paths.bin_dirs.iter()) {
         refuse_if_symlink(dir)?;
     }
-    if spec.id == "owo-control" {
+    if spec.id == "owo-control" || spec.id == "owo-hardware" {
         refuse_if_symlink(&libexec_dir)?;
+    }
+    if spec.id == "owo-control" {
         refuse_if_symlink(&paths.runtime_dir.join("cache"))?;
     }
     if opts.purge_data && spec.id == "owo-control" {
@@ -1346,30 +1354,29 @@ mod tests {
         let fake_exe = bin_dir.join("owo");
         let fake_fetch = libexec_dir.join("owo-fetch");
         fs::write(&fake_fetch, "#!/bin/sh\n").map_err(|e| e.to_string())?;
+        let search_dirs: Vec<PathBuf> =
+            crate::daemon::libexec_search_dirs_with(Some(&fake_exe), Some(&base))
+                .into_iter()
+                .filter(|d| !d.starts_with("/opt/homebrew") && !d.starts_with("/usr/local"))
+                .collect();
 
         // Explicit OWO_FETCH_BIN override wins.
         let explicit = PathBuf::from("/custom/libexec/owo-fetch");
         assert_eq!(
-            resolve_owo_fetch_with(Some(&explicit), Some(&fake_exe), Some(&base)),
+            resolve_owo_fetch_with(Some(&explicit), &search_dirs),
             Ok(explicit)
         );
 
         // Without override, ../libexec/owo-fetch relative to current_exe wins.
         assert_eq!(
-            resolve_owo_fetch_with(None, Some(&fake_exe), Some(&base)),
+            resolve_owo_fetch_with(None, &search_dirs),
             Ok(fake_fetch.clone())
         );
 
-        // Missing helper fails closed if not in Homebrew/system libexec (never bare "owo-fetch").
+        // Missing helper fails closed (never falls back to bare "owo-fetch" on $PATH).
         fs::remove_file(&fake_fetch).map_err(|e| e.to_string())?;
-        let res = resolve_owo_fetch_with(None, Some(&fake_exe), Some(&base));
-        if let Ok(resolved) = res {
-            assert!(
-                resolved.is_absolute(),
-                "must never fall back to bare PATH name: {}",
-                resolved.display()
-            );
-        }
+        let err = resolve_owo_fetch_with(None, &search_dirs);
+        assert!(err.is_err(), "missing helper must fail closed");
 
         let _ = fs::remove_dir_all(&base);
         Ok(())
