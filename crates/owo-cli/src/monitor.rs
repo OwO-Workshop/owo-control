@@ -1,7 +1,7 @@
 //! Trusted-path `owo monitor` exec wrapper (`libexec/owo-monitor`, never `$PATH` hijack).
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -38,13 +38,18 @@ pub fn trusted_monitor_candidates(
     candidates
 }
 
-/// Checks whether `path` is a non-world-writable executable regular file.
+/// Checks whether `path` is a root- or current-user-owned, non-world-writable executable regular file.
 #[must_use]
 fn is_trusted_executable(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
     if !meta.is_file() {
+        return false;
+    }
+    // SAFETY: `geteuid()` is thread-safe and infallible.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != 0 && meta.uid() != euid {
         return false;
     }
     let mode = meta.permissions().mode();

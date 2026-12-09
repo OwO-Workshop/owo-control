@@ -2,7 +2,7 @@
 //! dynamic service dispatch (`owo <service> <action> [--flag val]`).
 
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
@@ -526,10 +526,4 @@ fn render_health_text(res: &HealthGetResult) -> String {
         );
     }
     out
-}
-
-/// Checks if `<runtime_dir>/cache/abilities/<service_id>.json` exists (helper for tests/CLI).
-#[must_use]
-pub fn has_cached_ability(runtime_dir: &Path, service_id: &str) -> bool {
-    read_cached_ability(runtime_dir, service_id).is_some()
 }

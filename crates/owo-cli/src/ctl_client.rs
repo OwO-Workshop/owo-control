@@ -21,7 +21,7 @@ use owo_ctl::{
     ServiceHealthStatus, UpdateDrainParams, is_valid_service_id, resolve_socket_path,
 };
 use owo_ipc::{HealthStatus, RpcClient, ServiceDescribeResult, ServiceToolDef};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use crate::discovery::{
     SOCKET_PROBE_TIMEOUT, collect_service_sockets, discover_app_bundles, probe_socket,
@@ -600,8 +600,15 @@ pub fn fallback_invoke(
                 ));
             }
             let matches_action = match &card.action {
-                ApprovalKind::ServiceCall { service, tool, .. } => {
-                    service == service_id && (tool == action || tool == call_name)
+                ApprovalKind::ServiceCall {
+                    service,
+                    tool,
+                    arguments: card_args,
+                    ..
+                } => {
+                    service == service_id
+                        && (tool == action || tool == call_name)
+                        && card_args == &args_val
                 }
                 _ => false,
             };
@@ -727,22 +734,6 @@ fn standalone_service_tier(policy: &McpPolicyConfig, service_id: &str) -> Policy
             .map_or(policy.default_action, |s| s.mode),
         _ => policy.default_action,
     }
-}
-
-/// Helper to build a JSON representation of an [`OwodOutcome`] error for `--json` mode.
-#[must_use]
-pub fn json_error_payload(code: &str, message: &str, approval_id: Option<&str>) -> Value {
-    let mut obj = json!({
-        "ok": false,
-        "code": code,
-        "message": message,
-    });
-    if let Some(id) = approval_id
-        && let Some(map) = obj.as_object_mut()
-    {
-        map.insert("approval_id".into(), Value::String(id.to_string()));
-    }
-    obj
 }
 
 #[cfg(test)]
