@@ -20,7 +20,7 @@ use super::policy::{
 use super::{HubRouter, RouteAction};
 
 impl HubRouter {
-    pub(super) fn build_state_delta_broadcast(
+    pub(crate) fn build_state_delta_broadcast(
         &self,
         delta: &StateDeltaParams,
     ) -> Option<RouteAction> {

@@ -68,6 +68,7 @@ pub(crate) fn is_reserved_core_name(id: &str) -> bool {
             | "agents"
             | "security"
             | "updates"
+            | "logging"
             | "profiles"
             | "helper_hotkeys"
             | "helper_actions"
@@ -276,6 +277,22 @@ pub fn default_app_support_dir() -> Result<PathBuf, ConfigError> {
         .join("Library")
         .join("Application Support")
         .join("owo"))
+}
+
+/// Resolves the canonical structured JSONL log directory (`$OWO_LOG_DIR` or `~/Library/Logs/OwO`).
+pub fn default_log_dir() -> Result<PathBuf, ConfigError> {
+    if let Some(override_dir) = env::var_os("OWO_LOG_DIR")
+        && !override_dir.is_empty()
+    {
+        let path = PathBuf::from(override_dir);
+        validate_no_traversal(&path)?;
+        return Ok(path);
+    }
+
+    let home = env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| ConfigError::PathResolution("HOME environment variable is unset".into()))?;
+    Ok(PathBuf::from(home).join("Library").join("Logs").join("OwO"))
 }
 
 /// Validates that a path contains no NUL bytes, control characters, or `..` traversal components.

@@ -46,18 +46,18 @@ pub use manifest::{
 };
 pub use model::{
     ActionDecision, AgentProfile, HardwareConfig, HarnessConfig, HarnessWorkspaceConfig,
-    HotkeysConfig, MacroAction, MacrosConfig, MacrosSettings, MakerBlenderConfig, MakerConfig,
-    MakerDfmConfig, MakerEcadConfig, MakerMcadConfig, McpAuditPolicy, McpControlServicePolicy,
-    McpGenericServicePolicy, McpHardwareServicePolicy, McpHarnessServicePolicy,
-    McpMacrosServicePolicy, McpMakerServicePolicy, McpMuxServicePolicy, McpPolicyConfig,
-    McpPrintServicePolicy, McpProfilePolicy, McpReadOnlyServicePolicy, McpServicesPolicy,
-    McpSpeakServicePolicy, MuxAppPreset, MuxApps, MuxConfig, OwoConfig, PolicyTier, PrintConfig,
-    PrintDaemonConfig, PrintMuxBridgeConfig, PrintPrinterProfile, PrintSafetyConfig,
-    PrintSlicerConfig, ProfileOverlay, SecurityConfig, SpeakConfig, ThemeConfig, UpdatesConfig,
-    validate_mux_app_id, validate_mux_app_preset,
+    HotkeysConfig, LoggingConfig, MacroAction, MacrosConfig, MacrosSettings, MakerBlenderConfig,
+    MakerConfig, MakerDfmConfig, MakerEcadConfig, MakerMcadConfig, McpAuditPolicy,
+    McpControlServicePolicy, McpGenericServicePolicy, McpHardwareServicePolicy,
+    McpHarnessServicePolicy, McpMacrosServicePolicy, McpMakerServicePolicy, McpMuxServicePolicy,
+    McpPolicyConfig, McpPrintServicePolicy, McpProfilePolicy, McpReadOnlyServicePolicy,
+    McpServicesPolicy, McpSpeakServicePolicy, MuxAppPreset, MuxApps, MuxConfig, OwoConfig,
+    PolicyTier, PrintConfig, PrintDaemonConfig, PrintMuxBridgeConfig, PrintPrinterProfile,
+    PrintSafetyConfig, PrintSlicerConfig, ProfileOverlay, SecurityConfig, SpeakConfig, ThemeConfig,
+    UpdatesConfig, validate_mux_app_id, validate_mux_app_preset,
 };
 pub use paths::{
-    ConfigFile, CoreConfigFile, default_app_support_dir, default_config_dir,
+    ConfigFile, CoreConfigFile, default_app_support_dir, default_config_dir, default_log_dir,
     discover_config_files_in_dir, expand_config_path, is_valid_component_id, resolve_owo_home,
     resolve_owo_home_env, validate_no_traversal,
 };

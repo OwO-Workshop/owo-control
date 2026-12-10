@@ -67,7 +67,7 @@ pub fn is_service_visible(
 
 /// Checks both pre-loaded `mcp-policy.toml` visibility and live PTY-ancestry against `mux_pids`.
 #[must_use]
-pub(super) fn is_peer_visible_for_service(
+pub(crate) fn is_peer_visible_for_service(
     policy: Option<&McpPolicyConfig>,
     service_id: &str,
     origin: &CallerOrigin,

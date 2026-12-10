@@ -7,11 +7,11 @@ mod workspace;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use owo_config::{
     ConfigFile, DiscoveredManifest, EffectiveConfig, LkgConfigStore, MuxAppPreset, PolicyTier,
-    remove_mux_app, set_config_key, upsert_mux_app,
+    default_log_dir, remove_mux_app, set_config_key, upsert_mux_app,
 };
 use owo_ctl::{ThemePreset, ThemeSetParams, ThemeSetResult};
 use owo_ipc::{
@@ -27,6 +27,7 @@ use crate::discovery::{
     normalize_wire_tool_name,
 };
 use crate::install::InstallPaths;
+use crate::logs::{LogIngestRequest, ingest_webview_log, parse_api_logs_query, query_logs};
 use crate::mcp_doctor::run_doctor;
 use crate::setup::build_setup_status;
 use crate::status::build_status_report;
@@ -64,6 +65,7 @@ pub struct UiAppState {
     pub runtime_dir: PathBuf,
     pub app_search_dirs: Vec<PathBuf>,
     pub manifest_share_dirs: Option<Vec<PathBuf>>,
+    pub log_dir: Option<PathBuf>,
     pub approvals: ApprovalStore,
     pub svc_rpc_timeout: Duration,
     pub svc_max_response_bytes: usize,
@@ -159,6 +161,7 @@ impl UiAppState {
             runtime_dir,
             app_search_dirs,
             manifest_share_dirs: None,
+            log_dir: None,
             approvals,
             svc_rpc_timeout: DEFAULT_SVC_RPC_TIMEOUT,
             svc_max_response_bytes: DEFAULT_SVC_MAX_RESPONSE_BYTES,
@@ -169,6 +172,13 @@ impl UiAppState {
     #[must_use]
     pub fn with_manifest_share_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
         self.manifest_share_dirs = Some(dirs);
+        self
+    }
+
+    /// Overrides the canonical structured JSONL log directory used by `/api/logs*`.
+    #[must_use]
+    pub fn with_log_dir(mut self, dir: PathBuf) -> Self {
+        self.log_dir = Some(dir);
         self
     }
 
@@ -322,6 +332,8 @@ impl UiAppState {
             ApiEndpoint::ShellNav => self.handle_shell_nav(),
             ApiEndpoint::ConsoleStream => self.handle_console_stream(),
             ApiEndpoint::ConsoleInvoke => self.handle_console_invoke(body_bytes),
+            ApiEndpoint::LogsQuery { query } => self.handle_logs_query(query.as_deref()),
+            ApiEndpoint::LogsIngest => self.handle_logs_ingest(body_bytes),
             ApiEndpoint::MuxTool(tool) => self.handle_mux_tool(tool, body_bytes),
             ApiEndpoint::ServiceCall { service, tool } => {
                 self.handle_service_call(&service, &tool, body_bytes)
@@ -331,6 +343,63 @@ impl UiAppState {
                 body: json!({ "ok": true, "shutting_down": true }),
                 should_shutdown: true,
             },
+        }
+    }
+
+    fn resolved_log_dir(&self) -> Result<PathBuf, ApiReply> {
+        match &self.log_dir {
+            Some(dir) => Ok(dir.clone()),
+            None => default_log_dir().map_err(|e| ApiReply::err(500, e.to_string())),
+        }
+    }
+
+    /// Queries redacted structured JSONL logs (`GET /api/logs`).
+    fn handle_logs_query(&self, raw_query: Option<&str>) -> ApiReply {
+        let log_dir = match self.resolved_log_dir() {
+            Ok(d) => d,
+            Err(reply) => return reply,
+        };
+        let query = match parse_api_logs_query(raw_query, SystemTime::now()) {
+            Ok(q) => q,
+            Err(err) => return ApiReply::err(400, err),
+        };
+        match query_logs(&log_dir, &query) {
+            Ok(entries) => ApiReply::ok(json!({
+                "ok": true,
+                "count": entries.len(),
+                "entries": entries,
+            })),
+            Err(err) => ApiReply::err(500, err),
+        }
+    }
+
+    /// Ingests one structured log record from an authenticated local WebView (`POST /api/logs/ingest`),
+    /// enforcing active `[logging]` level filtering and `ADR-0002` redaction.
+    fn handle_logs_ingest(&self, body_bytes: &[u8]) -> ApiReply {
+        let log_dir = match self.resolved_log_dir() {
+            Ok(d) => d,
+            Err(reply) => return reply,
+        };
+        if !check_json_depth(body_bytes, MAX_JSON_DEPTH) {
+            return ApiReply::err(400, "JSON body exceeds maximum nesting depth");
+        }
+        let val: Value = match serde_json::from_slice(body_bytes) {
+            Ok(v) => v,
+            Err(err) => return ApiReply::err(400, format!("invalid JSON body: {err}")),
+        };
+        let req: LogIngestRequest = match serde_json::from_value(val) {
+            Ok(r) => r,
+            Err(err) => return ApiReply::err(400, format!("invalid log ingest payload: {err}")),
+        };
+        match ingest_webview_log(&self.config_dir, &log_dir, req) {
+            Ok(res) => ApiReply::ok(json!({
+                "ok": true,
+                "accepted": res.accepted,
+                "written": res.written,
+                "service": res.service,
+                "level": res.level,
+            })),
+            Err(err) => ApiReply::err(400, err),
         }
     }
 

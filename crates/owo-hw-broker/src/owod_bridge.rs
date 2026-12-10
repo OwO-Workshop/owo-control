@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 
 use owo_ctl::{
     AbilityManifest, BackoffConfig, ClientIdentity, CommandInvokeParams, CommandSpec, CtlClient,
-    CtlError, Envelope, ErrorCode, ErrorObject, HelloParams, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES,
-    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, PollInterest,
-    ReconnectMachine, RegisterParams, RiskTier, StateDeltaParams, StateEntry, StatePublishParams,
-    StateWatchParams, StateWatchResult, SummaryState, SurfaceSpec, read_frame, wait_ready,
-    write_frame,
+    CtlError, Envelope, ErrorCode, ErrorObject, HelloParams, LogLevel, MAX_FRAME_BYTES,
+    MAX_SUN_PATH_BYTES, MIN_PROTOCOL_VERSION, OwoLogger, PROTOCOL_NAME, PROTOCOL_VERSION,
+    PeerAuthPolicy, PeerRole, PollInterest, ReconnectMachine, RegisterParams, RiskTier,
+    StateDeltaParams, StateEntry, StatePublishParams, StateWatchParams, StateWatchResult,
+    SummaryState, SurfaceSpec, read_frame, wait_ready, write_frame,
 };
 use serde_json::{Map, Value};
 
@@ -57,6 +57,27 @@ impl OwodBridgeConfig {
             presence_poll_interval: DEFAULT_PRESENCE_POLL_INTERVAL,
         }
     }
+}
+
+/// Applies an `owod` `("control", "logging")` `StateTable` payload to `logger` (or
+/// [`OwoLogger::global()`]) using `services.hardware` -> `level` -> `info` precedence.
+pub fn apply_logging_state_payload(
+    payload: &Map<String, Value>,
+    logger: Option<&OwoLogger>,
+) -> Option<LogLevel> {
+    let raw = payload
+        .get("services")
+        .and_then(Value::as_object)
+        .and_then(|svcs| svcs.get(HARDWARE_SERVICE_NAME))
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("level").and_then(Value::as_str))?;
+    let parsed = raw.parse::<LogLevel>().ok()?;
+    if let Some(target) = logger {
+        target.set_level(parsed);
+    } else if let Some(global) = OwoLogger::global() {
+        global.set_level(parsed);
+    }
+    Some(parsed)
 }
 
 /// Maps a canonical `owo-ctl/v1` 6-state [`SummaryState`] to the OwO Terminal avatar state name.
@@ -409,6 +430,12 @@ fn run_single_session<T: HardwareTransport, H: VialHidTransport>(
     let watch_res: StateWatchResult = serde_json::from_value(Value::Object(watch_map))
         .map_err(|e| CtlError::InvalidFrame(format!("invalid state.watch result: {e}")))?;
 
+    for entry in &watch_res.snapshot {
+        if entry.service_id == "control" && entry.key == "logging" {
+            let _ = apply_logging_state_payload(&entry.payload, None);
+        }
+    }
+
     let mut buddy = BuddyMirrorState::new();
     if let Some(initial_state) = buddy.apply_snapshot(&watch_res.snapshot) {
         let _ = broker.mirror_buddy_state(initial_state, None);
@@ -469,9 +496,17 @@ fn run_single_session<T: HardwareTransport, H: VialHidTransport>(
                 if method == "state.delta" {
                     if let Ok(delta) =
                         serde_json::from_value::<StateDeltaParams>(Value::Object(params))
-                        && let Some(next_state) = buddy.apply_delta(&delta)
                     {
-                        let _ = broker.mirror_buddy_state(next_state, Some(&delta.service_id));
+                        if delta.service_id == "control"
+                            && delta.key == "logging"
+                            && !delta.removed
+                            && let Some(ref payload) = delta.payload
+                        {
+                            let _ = apply_logging_state_payload(payload, None);
+                        }
+                        if let Some(next_state) = buddy.apply_delta(&delta) {
+                            let _ = broker.mirror_buddy_state(next_state, Some(&delta.service_id));
+                        }
                     }
                 } else if method == "hub.draining" {
                     break;

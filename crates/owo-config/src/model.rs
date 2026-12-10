@@ -78,6 +78,8 @@ pub struct OwoConfig {
     #[serde(default)]
     pub updates: UpdatesConfig,
     #[serde(default)]
+    pub logging: LoggingConfig,
+    #[serde(default)]
     pub profiles: BTreeMap<String, ProfileOverlay>,
 }
 
@@ -91,9 +93,59 @@ impl Default for OwoConfig {
             hotkeys: HotkeysConfig::default(),
             security: SecurityConfig::default(),
             updates: UpdatesConfig::default(),
+            logging: LoggingConfig::default(),
             profiles: BTreeMap::new(),
         }
     }
+}
+
+/// Centralized structured JSONL logging settings (`~/.config/owo/owo.toml` `[logging]`,
+/// `policies/logging.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoggingConfig {
+    #[serde(default = "default_log_level")]
+    pub level: String,
+    #[serde(default)]
+    pub services: BTreeMap<String, String>,
+    #[serde(default = "default_log_max_file_mb")]
+    pub max_file_mb: u64,
+    #[serde(default = "default_log_max_rotated_files")]
+    pub max_rotated_files: usize,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: default_log_level(),
+            services: BTreeMap::new(),
+            max_file_mb: default_log_max_file_mb(),
+            max_rotated_files: default_log_max_rotated_files(),
+        }
+    }
+}
+
+impl LoggingConfig {
+    /// Returns the configured level string for `service`, falling back to global `level`.
+    #[must_use]
+    pub fn effective_level_for(&self, service: &str) -> &str {
+        self.services
+            .get(service)
+            .map(String::as_str)
+            .unwrap_or(self.level.as_str())
+    }
+}
+
+fn default_log_level() -> String {
+    "info".to_string()
+}
+
+const fn default_log_max_file_mb() -> u64 {
+    10
+}
+
+const fn default_log_max_rotated_files() -> usize {
+    5
 }
 
 /// Opt-in update settings (`~/.config/owo/owo.toml` `[updates]`).
