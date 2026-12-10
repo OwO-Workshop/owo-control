@@ -35,7 +35,7 @@ fn config_usage() -> &'static str {
     "Usage:\n  owo config get <key> [--file <name>] [--profile <name>] [--json]\n  owo config set <key> <value> [--file <name>]\n  owo config profile [list | show [name] | use <name>] [--json]\n  owo config validate [--file <name>] [--json]\n  owo config export-env [--format sh|env] [--profile <name>]\n"
 }
 
-fn split_optional_file_prefix(raw_key: &str) -> (Option<ConfigFile>, &str) {
+pub(crate) fn split_optional_file_prefix(raw_key: &str) -> (Option<ConfigFile>, &str) {
     if let Some((prefix, rest)) = raw_key.split_once('.')
         && let Some(file) = ConfigFile::from_name(prefix)
         && has_schema_for(&file)

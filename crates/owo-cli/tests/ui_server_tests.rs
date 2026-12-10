@@ -654,6 +654,12 @@ fn approval_store_persists_0600_and_deny_fails_closed() -> Result<(), Box<dyn Er
     let store = ApprovalStore::new(env.runtime_dir.join("approvals"));
     let card = store.stage(ApprovalKind::InstallComponent {
         component: "owo-speak".into(),
+        from_file: None,
+        url: None,
+        sha256: None,
+        sha256sums: None,
+        verify_codesign: false,
+        slsa_bundle: None,
     })?;
     assert_eq!(card.status, ApprovalStatus::Pending);
     assert!(card.id.starts_with("apr_"));
@@ -678,6 +684,12 @@ fn approval_store_persists_0600_and_deny_fails_closed() -> Result<(), Box<dyn Er
     // Expired card (expires_at_secs = 0) fails closed to ApprovalStatus::Expired
     let exp_card = store.stage(ApprovalKind::InstallComponent {
         component: "owo-mux".into(),
+        from_file: None,
+        url: None,
+        sha256: None,
+        sha256sums: None,
+        verify_codesign: false,
+        slsa_bundle: None,
     })?;
     let mut expired_json = exp_card.clone();
     expired_json.expires_at_secs = 0;
@@ -1324,6 +1336,12 @@ fn touch_id_presence_is_off_by_default_and_gates_high_risk_approvals_when_enable
     assert!(enabled_store.touch_id_enabled());
     let low_card = enabled_store.stage(ApprovalKind::InstallComponent {
         component: "owo-mux".into(),
+        from_file: None,
+        url: None,
+        sha256: None,
+        sha256sums: None,
+        verify_codesign: false,
+        slsa_bundle: None,
     })?;
     assert!(!low_card.is_high_risk());
     let low_ok = enabled_store.resolve(&low_card.id, ApprovalDecision::Approve, &env.config_dir)?;
@@ -1371,6 +1389,12 @@ fn touch_id_presence_is_off_by_default_and_gates_high_risk_approvals_when_enable
         .with_presence_verifier(ok_verifier.clone());
     let mut custom_hr = ok_store.stage(ApprovalKind::InstallComponent {
         component: "owo-speak".into(),
+        from_file: None,
+        url: None,
+        sha256: None,
+        sha256sums: None,
+        verify_codesign: false,
+        slsa_bundle: None,
     })?;
     assert!(!custom_hr.danger);
     custom_hr.high_risk = true;

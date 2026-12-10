@@ -14,10 +14,10 @@ use owo_config::{ConfigStore, PolicyTier, read_secure_string, scan_json_for_secr
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, AbilityManifest, ClientIdentity, CommandInvokeParams,
     CommandInvokeResult, CommandSpec, CtlClient, CtlError, DEFAULT_UPGRADE_CMD, ErrorCode,
-    HealthGetParams, HelloParams, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
+    EventSpec, HealthGetParams, HelloParams, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
     PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerAuthPolicy, PeerRole, ProductAbilitiesRecord,
     ProtocolCompat, ProtocolTransport, ProtocolVersion, RiskTier, StateGetParams, StateGetResult,
-    StateWatchParams, StateWatchResult, UnsupportedVersionData, classify_compat,
+    StateWatchParams, StateWatchResult, SurfaceSpec, UnsupportedVersionData, classify_compat,
     darwin_user_temp_dir, is_valid_service_id, resolve_socket_path, resolve_socket_path_with,
 };
 use owo_ipc::{HealthStatus, RpcClient, ServiceDescribeResult, ServiceToolDef};
@@ -881,14 +881,58 @@ pub fn abilities_result_to_value(res: &AbilitiesGetResult) -> Value {
                         RiskTier::Physical => "physical",
                         _ => "write",
                     };
-                    json!({
+                    let mut cmd_obj = json!({
                         "name": c.name,
                         "description": c.description,
                         "input_schema": c.input_schema,
                         "output_schema": c.output_schema,
                         "risk_tier": tier,
                         "requires_approval": c.requires_approval,
-                    })
+                        "async_job": c.async_job,
+                        "idempotent": c.idempotent,
+                        "deprecated": c.deprecated,
+                    });
+                    if let (Some(m), Some(sv)) = (cmd_obj.as_object_mut(), c.since_version.as_ref())
+                    {
+                        m.insert("since_version".into(), Value::String(sv.clone()));
+                    }
+                    cmd_obj
+                })
+                .collect();
+            let events: Vec<Value> = p
+                .abilities
+                .events
+                .iter()
+                .map(|e| {
+                    let mut ev = json!({
+                        "topic": e.topic,
+                        "description": e.description,
+                    });
+                    if let (Some(m), Some(ps)) = (ev.as_object_mut(), e.payload_schema.as_ref()) {
+                        m.insert("payload_schema".into(), Value::Object(ps.clone()));
+                    }
+                    ev
+                })
+                .collect();
+            let surfaces: Vec<Value> = p
+                .abilities
+                .surfaces
+                .iter()
+                .map(|s| {
+                    let mut sf = json!({
+                        "surface": s.surface,
+                        "title": s.title,
+                        "description": s.description,
+                    });
+                    if let Some(m) = sf.as_object_mut() {
+                        if let Some(ref path) = s.path {
+                            m.insert("path".into(), Value::String(path.clone()));
+                        }
+                        if !s.route_params.is_empty() {
+                            m.insert("route_params".into(), json!(s.route_params));
+                        }
+                    }
+                    sf
                 })
                 .collect();
             let compat = p.protocol_compat.unwrap_or_else(|| {
@@ -909,8 +953,8 @@ pub fn abilities_result_to_value(res: &AbilitiesGetResult) -> Value {
                 "capabilities": p.capabilities,
                 "abilities": {
                     "commands": commands,
-                    "events": [],
-                    "surfaces": [],
+                    "events": events,
+                    "surfaces": surfaces,
                 }
             });
             if let Some(m) = obj.as_object_mut() {
@@ -942,7 +986,8 @@ pub fn abilities_result_to_value(res: &AbilitiesGetResult) -> Value {
     json!({ "products": products })
 }
 
-fn parse_abilities_result(val: &Value) -> Option<AbilitiesGetResult> {
+/// Parses a JSON value produced by `abilities_result_to_value` back into [`AbilitiesGetResult`].
+pub fn parse_abilities_result(val: &Value) -> Option<AbilitiesGetResult> {
     let arr = val.get("products")?.as_array()?;
     let mut products = Vec::with_capacity(arr.len());
     for item in arr {
@@ -994,6 +1039,20 @@ fn parse_product_record(val: &Value) -> Option<ProductAbilitiesRecord> {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let events = abilities_obj
+        .get("events")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(parse_event_spec).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let surfaces = abilities_obj
+        .get("surfaces")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(parse_surface_spec)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     Some(ProductAbilitiesRecord {
         service_id,
         version,
@@ -1006,9 +1065,42 @@ fn parse_product_record(val: &Value) -> Option<ProductAbilitiesRecord> {
         capabilities,
         abilities: AbilityManifest {
             commands,
-            events: Vec::new(),
-            surfaces: Vec::new(),
+            events,
+            surfaces,
         },
+    })
+}
+
+fn parse_event_spec(val: &Value) -> Option<EventSpec> {
+    let obj = val.as_object()?;
+    Some(EventSpec {
+        topic: obj.get("topic")?.as_str()?.to_string(),
+        description: obj.get("description")?.as_str()?.to_string(),
+        payload_schema: obj
+            .get("payload_schema")
+            .and_then(Value::as_object)
+            .cloned(),
+    })
+}
+
+fn parse_surface_spec(val: &Value) -> Option<SurfaceSpec> {
+    let obj = val.as_object()?;
+    let route_params = obj
+        .get("route_params")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(SurfaceSpec {
+        surface: obj.get("surface")?.as_str()?.to_string(),
+        path: obj.get("path").and_then(Value::as_str).map(String::from),
+        title: obj.get("title")?.as_str()?.to_string(),
+        description: obj.get("description")?.as_str()?.to_string(),
+        route_params,
     })
 }
 

@@ -182,7 +182,7 @@ const WORKSPACES_DIR_NAME: &str = "workspaces";
 const MAX_WORKSPACE_SLUG_BYTES: usize = 64;
 
 /// Maximum Unicode scalar length of a workspace preset label.
-const MAX_WORKSPACE_LABEL_CHARS: usize = 128;
+pub(crate) const MAX_WORKSPACE_LABEL_CHARS: usize = 128;
 
 /// Validates a workspace preset slug strictly matching `^[a-z0-9][a-z0-9_-]{0,63}$`.
 pub fn validate_workspace_slug(raw: &str) -> Result<&str, String> {
@@ -202,6 +202,88 @@ pub fn validate_workspace_slug(raw: &str) -> Result<&str, String> {
         Err(format!(
             "invalid workspace preset slug '{raw}': expected [a-z0-9][a-z0-9_-]{{0,63}}"
         ))
+    }
+}
+
+/// Validates and deletes `<config_dir>/workspaces/<slug>.toml` with strict symlink/mode checks.
+pub(crate) fn delete_workspace_file(
+    config_dir: &Path,
+    raw_slug: &str,
+) -> Result<String, (u16, String)> {
+    let slug = validate_workspace_slug(raw_slug).map_err(|e| (400, e))?;
+    let dir = config_dir.join(WORKSPACES_DIR_NAME);
+    validate_no_traversal(&dir).map_err(|e| (400, e.to_string()))?;
+    match fs::symlink_metadata(&dir) {
+        Ok(_) => verify_dir_permissions(&dir).map_err(|e| (400, e.to_string()))?,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err((404, format!("workspace preset '{slug}' not found")));
+        }
+        Err(err) => {
+            return Err((
+                500,
+                format!(
+                    "cannot inspect workspaces directory {}: {err}",
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    let target = dir.join(format!("{slug}.toml"));
+    validate_no_traversal(&target).map_err(|e| (400, e.to_string()))?;
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err((404, format!("workspace preset '{slug}' not found")));
+        }
+        Err(err) => {
+            return Err((
+                500,
+                format!(
+                    "cannot inspect workspace preset {}: {err}",
+                    target.display()
+                ),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err((
+            400,
+            format!(
+                "refusing to delete symlinked workspace preset {}",
+                target.display()
+            ),
+        ));
+    }
+    if !meta.is_file() {
+        return Err((
+            400,
+            format!(
+                "workspace preset target {} is not a regular file",
+                target.display()
+            ),
+        ));
+    }
+    let expected_uid = current_euid();
+    let mode = meta.mode() & 0o7777;
+    if meta.uid() != expected_uid || (mode & 0o077) != 0 {
+        return Err((
+            400,
+            format!(
+                "refusing to delete workspace preset {} with insecure permissions (mode {:04o}, must be 0600 owned by current user)",
+                target.display(),
+                mode
+            ),
+        ));
+    }
+    match fs::remove_file(&target) {
+        Ok(()) => Ok(slug.to_string()),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            Err((404, format!("workspace preset '{slug}' not found")))
+        }
+        Err(err) => Err((
+            500,
+            format!("failed to delete workspace preset '{slug}': {err}"),
+        )),
     }
 }
 
@@ -781,7 +863,7 @@ impl UiAppState {
         }
     }
 
-    fn handle_mux_workspaces_list(&self) -> ApiReply {
+    pub(crate) fn handle_mux_workspaces_list(&self) -> ApiReply {
         let dir = self.config_dir.join(WORKSPACES_DIR_NAME);
         if let Err(err) = validate_no_traversal(&dir) {
             return ApiReply::err(400, err.to_string());
@@ -859,7 +941,7 @@ impl UiAppState {
         }))
     }
 
-    fn handle_mux_workspaces_save(&self, body_bytes: &[u8]) -> ApiReply {
+    pub(crate) fn handle_mux_workspaces_save(&self, body_bytes: &[u8]) -> ApiReply {
         let req: WorkspaceSaveBody = match serde_json::from_slice(body_bytes) {
             Ok(v) => v,
             Err(err) => return ApiReply::err(400, format!("invalid JSON body: {err}")),
@@ -888,7 +970,7 @@ impl UiAppState {
         self.forward_mux_tool("save_preset", args)
     }
 
-    fn handle_mux_workspaces_launch(&self, body_bytes: &[u8]) -> ApiReply {
+    pub(crate) fn handle_mux_workspaces_launch(&self, body_bytes: &[u8]) -> ApiReply {
         let req: WorkspaceSlugBody = match serde_json::from_slice(body_bytes) {
             Ok(v) => v,
             Err(err) => return ApiReply::err(400, format!("invalid JSON body: {err}")),
@@ -900,106 +982,22 @@ impl UiAppState {
         self.forward_mux_tool("launch_preset", json!({ "slug": slug }))
     }
 
-    fn handle_mux_workspaces_delete(&self, body_bytes: &[u8]) -> ApiReply {
+    pub(crate) fn handle_mux_workspaces_delete(&self, body_bytes: &[u8]) -> ApiReply {
         let req: WorkspaceSlugBody = match serde_json::from_slice(body_bytes) {
             Ok(v) => v,
             Err(err) => return ApiReply::err(400, format!("invalid JSON body: {err}")),
         };
-        let slug = match validate_workspace_slug(req.slug.trim()) {
-            Ok(s) => s,
-            Err(err) => return ApiReply::err(400, err),
-        };
-        let dir = self.config_dir.join(WORKSPACES_DIR_NAME);
-        if let Err(err) = validate_no_traversal(&dir) {
-            return ApiReply::err(400, err.to_string());
-        }
-        match fs::symlink_metadata(&dir) {
-            Ok(_) => {
-                if let Err(err) = verify_dir_permissions(&dir) {
-                    return ApiReply::err(400, err.to_string());
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return ApiReply::err(404, format!("workspace preset '{slug}' not found"));
-            }
-            Err(err) => {
-                return ApiReply::err(
-                    500,
-                    format!(
-                        "cannot inspect workspaces directory {}: {err}",
-                        dir.display()
-                    ),
-                );
-            }
-        }
-
-        let target = dir.join(format!("{slug}.toml"));
-        if let Err(err) = validate_no_traversal(&target) {
-            return ApiReply::err(400, err.to_string());
-        }
-        let meta = match fs::symlink_metadata(&target) {
-            Ok(m) => m,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return ApiReply::err(404, format!("workspace preset '{slug}' not found"));
-            }
-            Err(err) => {
-                return ApiReply::err(
-                    500,
-                    format!(
-                        "cannot inspect workspace preset {}: {err}",
-                        target.display()
-                    ),
-                );
-            }
-        };
-        if meta.file_type().is_symlink() {
-            return ApiReply::err(
-                400,
-                format!(
-                    "refusing to delete symlinked workspace preset {}",
-                    target.display()
-                ),
-            );
-        }
-        if !meta.is_file() {
-            return ApiReply::err(
-                400,
-                format!(
-                    "workspace preset target {} is not a regular file",
-                    target.display()
-                ),
-            );
-        }
-        let expected_uid = current_euid();
-        let mode = meta.mode() & 0o7777;
-        if meta.uid() != expected_uid || (mode & 0o077) != 0 {
-            return ApiReply::err(
-                400,
-                format!(
-                    "refusing to delete workspace preset {} with insecure permissions (mode {:04o}, must be 0600 owned by current user)",
-                    target.display(),
-                    mode
-                ),
-            );
-        }
-
-        match fs::remove_file(&target) {
-            Ok(()) => ApiReply::ok(json!({
+        match delete_workspace_file(&self.config_dir, req.slug.trim()) {
+            Ok(slug) => ApiReply::ok(json!({
                 "ok": true,
                 "slug": slug,
                 "deleted": true,
             })),
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                ApiReply::err(404, format!("workspace preset '{slug}' not found"))
-            }
-            Err(err) => ApiReply::err(
-                500,
-                format!("failed to delete workspace preset '{slug}': {err}"),
-            ),
+            Err((status, msg)) => ApiReply::err(status, msg),
         }
     }
 
-    fn handle_theme_get(&self) -> ApiReply {
+    pub(crate) fn handle_theme_get(&self) -> ApiReply {
         let active_preset = self.current_theme_preset();
         let presets = serde_json::from_str::<Value>(THEMES_JSON)
             .ok()
@@ -1039,26 +1037,31 @@ impl UiAppState {
     /// `propagate_theme_to_mux` / `propagate_theme_to_speak` only in Pillar 1 standalone mode
     /// when `owod` is absent/draining (`OWOD.md` §4.2).
     fn apply_theme_preset(&self, preset: &str) -> Result<(), ApiReply> {
+        self.apply_theme_preset_as(preset, "owo-ui", "origin:ui")
+    }
+
+    pub(crate) fn apply_theme_preset_as(
+        &self,
+        preset: &str,
+        client_name: &str,
+        origin: &str,
+    ) -> Result<(), ApiReply> {
         let preset_enum: Option<ThemePreset> =
             serde_json::from_value(Value::String(preset.to_owned())).ok();
 
         if let Some(theme_preset) = preset_enum {
-            let owod_res = connect_owod_client(
-                &self.runtime_dir,
-                "owo-ui",
-                "origin:ui",
-                SOCKET_PROBE_TIMEOUT,
-            )
-            .and_then(|mut client| {
-                let params = ThemeSetParams {
-                    preset: theme_preset,
-                    follow_system: None,
-                    accent_hex: None,
-                    generation: None,
-                    blake3: None,
-                };
-                owod_call_typed::<_, ThemeSetResult>(&mut client, "theme.set", &params)
-            });
+            let owod_res =
+                connect_owod_client(&self.runtime_dir, client_name, origin, SOCKET_PROBE_TIMEOUT)
+                    .and_then(|mut client| {
+                        let params = ThemeSetParams {
+                            preset: theme_preset,
+                            follow_system: None,
+                            accent_hex: None,
+                            generation: None,
+                            blake3: None,
+                        };
+                        owod_call_typed::<_, ThemeSetResult>(&mut client, "theme.set", &params)
+                    });
 
             match owod_res {
                 Ok(_res) => {
@@ -1108,7 +1111,7 @@ impl UiAppState {
 
     /// `GET /api/console/stream`: returns the redacted 256-entry control-plane stream and
     /// live `abilities.get` catalog for the Control Console / Mini-Terminal panel (`OWOD.md` §4.2).
-    fn handle_console_stream(&self) -> ApiReply {
+    pub(crate) fn handle_console_stream(&self) -> ApiReply {
         let entries = read_redacted_console_entries(&self.runtime_dir);
         let (owod_connected, abilities) = match connect_owod_client(
             &self.runtime_dir,
@@ -1464,7 +1467,7 @@ impl UiAppState {
     /// Returns unified Master UI Shell navigation metadata: core views, dynamically discovered
     /// drop-in component manifests, mounted `ui_surface` metadata, and live 6-state `StateTable`
     /// status badges (with Pillar 1 standalone fallback when `owod` is stopped).
-    fn handle_shell_nav(&self) -> ApiReply {
+    pub(crate) fn handle_shell_nav(&self) -> ApiReply {
         let manifests = self.discover_manifests();
 
         let pending_approvals = self
