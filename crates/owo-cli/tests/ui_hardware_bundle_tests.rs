@@ -560,6 +560,7 @@ impl ServiceHandler for MockBrokerHandler {
                 description: "Read OwO Pad keymap".into(),
                 read_only: true,
                 destructive: false,
+                safety_kill_switch: false,
                 input_schema: json!({ "type": "object" }),
             }],
         })
@@ -622,6 +623,7 @@ impl ServiceHandler for MockHelperHandler {
                 description: "Request macOS Accessibility permission".into(),
                 read_only: false,
                 destructive: false,
+                safety_kill_switch: false,
                 input_schema: json!({ "type": "object" }),
             }],
         })

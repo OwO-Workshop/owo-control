@@ -113,6 +113,7 @@ impl ServiceHandler for FakeSpeakRpcService {
             input_schema: json!({ "type": "object" }),
             read_only,
             destructive: false,
+            safety_kill_switch: false,
         };
         Ok(ServiceDescribeResult {
             service: "speak".to_string(),

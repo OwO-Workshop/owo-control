@@ -82,6 +82,7 @@ impl ServiceHandler for MockService {
                 }),
                 read_only: false,
                 destructive: false,
+                safety_kill_switch: false,
             }],
         })
     }
@@ -244,5 +245,33 @@ fn gap_t1_t2_t3_hardening_delegated_to_owo_ctl() -> Result<(), Box<dyn Error>> {
         )
         .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn service_tool_def_safety_kill_switch_defaults_false_and_roundtrips() -> Result<(), Box<dyn Error>>
+{
+    let legacy_json = json!({
+        "name": "status",
+        "description": "Status",
+        "inputSchema": { "type": "object" },
+        "read_only": true,
+        "destructive": false
+    });
+    let legacy: ServiceToolDef = serde_json::from_value(legacy_json)?;
+    assert!(!legacy.safety_kill_switch);
+
+    let ks_json = json!({
+        "name": "stop_room",
+        "description": "Emergency stop",
+        "inputSchema": { "type": "object" },
+        "read_only": false,
+        "destructive": false,
+        "safety_kill_switch": true
+    });
+    let ks: ServiceToolDef = serde_json::from_value(ks_json)?;
+    assert!(ks.safety_kill_switch);
+    let rt: ServiceToolDef = serde_json::from_str(&serde_json::to_string(&ks)?)?;
+    assert_eq!(rt, ks);
     Ok(())
 }

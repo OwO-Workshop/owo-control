@@ -1666,6 +1666,7 @@ impl ServiceHandler for FakeSpeakService {
                     input_schema: json!({"type": "object"}),
                     read_only: true,
                     destructive: false,
+                    safety_kill_switch: false,
                 },
                 ServiceToolDef {
                     name: "start_dictation".into(),
@@ -1673,6 +1674,7 @@ impl ServiceHandler for FakeSpeakService {
                     input_schema: json!({"type": "object"}),
                     read_only: false,
                     destructive: false,
+                    safety_kill_switch: false,
                 },
                 ServiceToolDef {
                     name: "export_vault".into(),
@@ -1680,6 +1682,7 @@ impl ServiceHandler for FakeSpeakService {
                     input_schema: json!({"type": "object"}),
                     read_only: false,
                     destructive: true,
+                    safety_kill_switch: false,
                 },
                 ServiceToolDef {
                     name: "slow_tool".into(),
@@ -1687,6 +1690,7 @@ impl ServiceHandler for FakeSpeakService {
                     input_schema: json!({"type": "object"}),
                     read_only: true,
                     destructive: false,
+                    safety_kill_switch: false,
                 },
                 ServiceToolDef {
                     name: "big_tool".into(),
@@ -1694,6 +1698,7 @@ impl ServiceHandler for FakeSpeakService {
                     input_schema: json!({"type": "object"}),
                     read_only: true,
                     destructive: false,
+                    safety_kill_switch: false,
                 },
             ],
         })
@@ -2394,6 +2399,7 @@ fn service_proxy_forces_high_risk_approval_for_hardware_factory_wipe_and_espflas
                         input_schema: json!({"type": "object"}),
                         read_only: false,
                         destructive: true,
+                        safety_kill_switch: false,
                     },
                     ServiceToolDef {
                         name: "owo_hardware_espflash".into(),
@@ -2401,6 +2407,7 @@ fn service_proxy_forces_high_risk_approval_for_hardware_factory_wipe_and_espflas
                         input_schema: json!({"type": "object"}),
                         read_only: false,
                         destructive: true,
+                        safety_kill_switch: false,
                     },
                 ],
             })
@@ -3155,6 +3162,7 @@ impl ServiceHandler for MockDropInRoomService {
                 input_schema: json!({ "type": "object" }),
                 read_only: true,
                 destructive: false,
+                safety_kill_switch: false,
             }],
         })
     }

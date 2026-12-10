@@ -209,6 +209,7 @@ impl ServiceHandler for MockControlService {
                 }),
                 read_only: true,
                 destructive: false,
+                safety_kill_switch: false,
             }],
         })
     }
@@ -735,6 +736,7 @@ impl ServiceHandler for MockRoomService {
                 }),
                 read_only: false,
                 destructive: false,
+                safety_kill_switch: false,
             }],
         })
     }

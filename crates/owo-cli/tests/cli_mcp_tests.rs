@@ -8,8 +8,8 @@ use std::thread;
 use std::time::Duration;
 
 use owo_cli::config_cmd::run_config_command;
-use owo_cli::discovery::collect_service_sockets;
-use owo_cli::discovery::is_hard_denied;
+use owo_cli::ctl_client::fallback_invoke;
+use owo_cli::discovery::{collect_service_sockets, is_hard_denied, is_hard_denied_with_safety};
 use owo_cli::mcp::{McpGateway, McpOptions};
 use owo_cli::mcp_doctor::{render_doctor_text, run_doctor};
 use owo_cli::mcp_print::{ALL_AGENTS, render_mcp_print};
@@ -103,6 +103,7 @@ impl ServiceHandler for MockHwService {
                     }),
                     read_only: false,
                     destructive: false,
+                    safety_kill_switch: false,
                 },
                 ServiceToolDef {
                     name: "system_factory_wipe".into(),
@@ -110,6 +111,7 @@ impl ServiceHandler for MockHwService {
                     input_schema: json!({ "type": "object" }),
                     read_only: false,
                     destructive: true,
+                    safety_kill_switch: false,
                 },
                 ServiceToolDef {
                     name: "espflash".into(),
@@ -117,6 +119,7 @@ impl ServiceHandler for MockHwService {
                     input_schema: json!({ "type": "object" }),
                     read_only: false,
                     destructive: false,
+                    safety_kill_switch: false,
                 },
             ],
         })
@@ -172,6 +175,7 @@ impl ServiceHandler for MockSpeakService {
                 input_schema: json!({ "type": "object" }),
                 read_only: true,
                 destructive: false,
+                safety_kill_switch: false,
             }],
         })
     }
@@ -840,6 +844,7 @@ impl ServiceHandler for MockPrintService {
                     input_schema: json!({"type": "object"}),
                     read_only: true,
                     destructive: false,
+                    safety_kill_switch: false,
                 },
                 ServiceToolDef {
                     name: "start_print".into(),
@@ -847,6 +852,7 @@ impl ServiceHandler for MockPrintService {
                     input_schema: json!({"type": "object"}),
                     read_only: false,
                     destructive: false,
+                    safety_kill_switch: false,
                 },
                 ServiceToolDef {
                     name: "wipe_calibration".into(),
@@ -854,6 +860,7 @@ impl ServiceHandler for MockPrintService {
                     input_schema: json!({"type": "object"}),
                     read_only: false,
                     destructive: true,
+                    safety_kill_switch: false,
                 },
             ],
         })
@@ -1612,6 +1619,7 @@ impl ServiceHandler for MockMakerService {
                     input_schema: json!({"type": "object"}),
                     read_only: true,
                     destructive: false,
+                    safety_kill_switch: false,
                 },
                 ServiceToolDef {
                     name: "export_step".into(),
@@ -1619,6 +1627,7 @@ impl ServiceHandler for MockMakerService {
                     input_schema: json!({"type": "object"}),
                     read_only: false,
                     destructive: false,
+                    safety_kill_switch: false,
                 },
                 ServiceToolDef {
                     name: "cloud_upload".into(),
@@ -1626,6 +1635,7 @@ impl ServiceHandler for MockMakerService {
                     input_schema: json!({"type": "object"}),
                     read_only: true,
                     destructive: false,
+                    safety_kill_switch: false,
                 },
                 ServiceToolDef {
                     name: "upload_gerber".into(),
@@ -1633,6 +1643,7 @@ impl ServiceHandler for MockMakerService {
                     input_schema: json!({"type": "object"}),
                     read_only: false,
                     destructive: false,
+                    safety_kill_switch: false,
                 },
                 ServiceToolDef {
                     name: "wipe_workspace".into(),
@@ -1640,6 +1651,7 @@ impl ServiceHandler for MockMakerService {
                     input_schema: json!({"type": "object"}),
                     read_only: false,
                     destructive: true,
+                    safety_kill_switch: false,
                 },
             ],
         })
@@ -1945,6 +1957,7 @@ impl ServiceHandler for MockMacrosService {
                     input_schema: json!({"type": "object"}),
                     read_only: true,
                     destructive: false,
+                    safety_kill_switch: false,
                 },
                 ServiceToolDef {
                     name: "trigger_action".into(),
@@ -1952,6 +1965,7 @@ impl ServiceHandler for MockMacrosService {
                     input_schema: json!({"type": "object"}),
                     read_only: false,
                     destructive: false,
+                    safety_kill_switch: false,
                 },
                 ServiceToolDef {
                     name: "reset_all_macros".into(),
@@ -1959,6 +1973,7 @@ impl ServiceHandler for MockMacrosService {
                     input_schema: json!({"type": "object"}),
                     read_only: false,
                     destructive: true,
+                    safety_kill_switch: false,
                 },
             ],
         })
@@ -2386,6 +2401,7 @@ fn hardware_pillar5_factory_wipe_and_espflash_always_stage_high_risk_approval_an
                         input_schema: json!({"type": "object"}),
                         read_only: false,
                         destructive: false,
+                        safety_kill_switch: false,
                     },
                     ServiceToolDef {
                         name: "system_factory_wipe".into(),
@@ -2393,6 +2409,7 @@ fn hardware_pillar5_factory_wipe_and_espflash_always_stage_high_risk_approval_an
                         input_schema: json!({"type": "object"}),
                         read_only: false,
                         destructive: true,
+                        safety_kill_switch: false,
                     },
                     ServiceToolDef {
                         name: "espflash".into(),
@@ -2400,6 +2417,7 @@ fn hardware_pillar5_factory_wipe_and_espflash_always_stage_high_risk_approval_an
                         input_schema: json!({"type": "object"}),
                         read_only: false,
                         destructive: true,
+                        safety_kill_switch: false,
                     },
                 ],
             })
@@ -2811,6 +2829,7 @@ fn mcp_routes_through_owod_emits_list_changed_and_never_falls_back_on_security_d
                     input_schema: json!({"type": "object"}),
                     read_only: false,
                     destructive: false,
+                    safety_kill_switch: false,
                 }],
             })
         }
@@ -3221,5 +3240,394 @@ mode = "allow"
             .is_some_and(|t| t.contains("SECRET_REJECTED"))
     );
 
+    Ok(())
+}
+
+#[test]
+fn safety_kill_switch_is_hard_denied_rules_enforce_off_and_protected_services() {
+    for action in [
+        "stop_room",
+        "stop",
+        "kick_peer",
+        "reject_knock",
+        "revoke_terminal_share",
+        "mute_local",
+    ] {
+        // Allowed under ReadOnly and PromptUser (even without explicit flag).
+        assert!(
+            !is_hard_denied("room", action, false, false, PolicyTier::ReadOnly, false),
+            "room.{action} should bypass read-only as AllowSafety"
+        );
+        assert!(
+            !is_hard_denied("room", action, false, false, PolicyTier::PromptUser, false),
+            "room.{action} should be allowed under prompt-user"
+        );
+        // Denied under Off even with explicit safety_kill_switch = true.
+        assert!(
+            is_hard_denied_with_safety("room", action, false, false, true, PolicyTier::Off, false),
+            "room.{action} must be denied under Off"
+        );
+    }
+
+    // Non-kill-switch room writes remain denied under ReadOnly.
+    for action in ["start_room", "admit_peer", "share_terminal"] {
+        assert!(
+            is_hard_denied("room", action, false, false, PolicyTier::ReadOnly, false),
+            "room.{action} must stay denied under ReadOnly"
+        );
+    }
+
+    // Opt-in safety_kill_switch works for non-destructive generic service under ReadOnly,
+    // but NEVER for destructive tools or config/harness/speak.
+    assert!(!is_hard_denied_with_safety(
+        "custom",
+        "emergency_halt",
+        false,
+        false,
+        true,
+        PolicyTier::ReadOnly,
+        false
+    ));
+    assert!(is_hard_denied_with_safety(
+        "custom",
+        "emergency_halt",
+        false,
+        true,
+        true,
+        PolicyTier::ReadOnly,
+        false
+    ));
+    for protected in ["config", "harness", "speak"] {
+        assert!(
+            is_hard_denied_with_safety(
+                protected,
+                "stop_room",
+                false,
+                false,
+                true,
+                PolicyTier::ReadOnly,
+                false
+            ),
+            "{protected} must never receive safety_kill_switch bypass"
+        );
+    }
+}
+
+struct MockRoomService {
+    calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl ServiceHandler for MockRoomService {
+    fn ping(&self, _peer: &PeerCredentials) -> Result<PingResult, IpcError> {
+        Ok(PingResult {
+            ok: true,
+            service: "room".into(),
+            version: "0.1.0".into(),
+            pid: std::process::id(),
+        })
+    }
+
+    fn health(&self, _peer: &PeerCredentials) -> Result<HealthResult, IpcError> {
+        Ok(HealthResult {
+            status: HealthStatus::Ok,
+            service: "room".into(),
+            version: "0.1.0".into(),
+            uptime_secs: 1,
+            details: json!({}),
+        })
+    }
+
+    fn describe(&self, _peer: &PeerCredentials) -> Result<ServiceDescribeResult, IpcError> {
+        let mk = |name: &str, read_only: bool, safety_kill_switch: bool| ServiceToolDef {
+            name: name.into(),
+            description: format!("Mock room {name}"),
+            input_schema: json!({"type": "object", "properties": {}}),
+            read_only,
+            destructive: false,
+            safety_kill_switch,
+        };
+        Ok(ServiceDescribeResult {
+            service: "room".into(),
+            version: "0.1.0".into(),
+            protocol_version: SERVICE_RPC_VERSION,
+            tools: vec![
+                mk("status", true, false),
+                mk("stop_room", false, true),
+                mk("kick_peer", false, true),
+                mk("revoke_terminal_share", false, true),
+                mk("start_room", false, false),
+                mk("admit_peer", false, false),
+                mk("share_terminal", false, false),
+            ],
+        })
+    }
+
+    fn call_tool(
+        &self,
+        _peer: &PeerCredentials,
+        params: ToolCallParams,
+    ) -> Result<ToolCallResult, IpcError> {
+        if let Ok(mut guard) = self.calls.lock() {
+            guard.push(params.name.clone());
+        }
+        Ok(ToolCallResult {
+            content: vec![ToolContent::text(format!("room:{}", params.name))],
+            is_error: false,
+        })
+    }
+}
+
+#[test]
+fn room_safety_kill_switches_bypass_read_only_and_prompt_user_in_mcp_and_cli_but_deny_off()
+-> Result<(), Box<dyn Error>> {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let env = ShortEnv::new("roomks")?;
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let sock_dir = env.runtime_dir.join("room");
+    ensure_secure_dir(&sock_dir)?;
+    let sock_path = sock_dir.join("control.sock");
+    let listener = UnixIpcListener::bind(&sock_path)?;
+    let services_dir = env.config_dir.join("services");
+    ensure_secure_dir(&services_dir)?;
+    write_atomic_secure(
+        &services_dir.join("room.json"),
+        serde_json::to_string(&json!({
+            "service": "room",
+            "socket_path": sock_path.to_string_lossy(),
+        }))?
+        .as_bytes(),
+    )?;
+
+    let server_calls = Arc::clone(&calls);
+    let server_stop = Arc::clone(&stop_flag);
+    let server_handle = thread::spawn(move || {
+        while !server_stop.load(Ordering::Relaxed) {
+            if let Ok((stream, peer)) = listener.accept_verified() {
+                let svc = MockRoomService {
+                    calls: Arc::clone(&server_calls),
+                };
+                let _ = serve_rpc_connection(stream, &peer, &svc);
+            }
+        }
+    });
+
+    let write_room_policy = |mode: &str| -> Result<(), Box<dyn Error>> {
+        let body = format!(
+            "schema_version = 1\ndefault_action = \"off\"\n[services.room]\nmode = \"{mode}\"\n"
+        );
+        write_atomic_secure(&env.config_dir.join("mcp-policy.toml"), body.as_bytes())?;
+        Ok(())
+    };
+
+    let gw = McpGateway::new(McpOptions {
+        config_dir: env.config_dir.clone(),
+        runtime_dir: env.runtime_dir.clone(),
+        services_filter: Vec::new(),
+        profile: None,
+        watch_kqueue: false,
+    });
+
+    // 1. Under services.room.mode = "read-only":
+    //    - status + kill-switches exposed & execute immediately without approval cards
+    //    - start_room / admit_peer / share_terminal hidden from MCP and denied by CLI fallback
+    write_room_policy("read-only")?;
+    let ro_res = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "owo_room_stop_room", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "owo_room_kick_peer", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "owo_room_revoke_terminal_share", "arguments": {}}}),
+        ],
+    )?;
+    let ro_names: Vec<&str> = ro_res[0]["result"]["tools"]
+        .as_array()
+        .ok_or("expected tools array")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected in [
+        "owo_room_status",
+        "owo_room_stop_room",
+        "owo_room_kick_peer",
+        "owo_room_revoke_terminal_share",
+    ] {
+        assert!(
+            ro_names.contains(&expected),
+            "missing {expected} under read-only: {ro_names:?}"
+        );
+    }
+    for hidden in [
+        "owo_room_start_room",
+        "owo_room_admit_peer",
+        "owo_room_share_terminal",
+    ] {
+        assert!(
+            !ro_names.contains(&hidden),
+            "{hidden} must be hidden under read-only"
+        );
+    }
+    assert_eq!(
+        ro_res[1]["result"]["content"][0]["text"],
+        json!("room:stop_room")
+    );
+    assert_eq!(
+        ro_res[2]["result"]["content"][0]["text"],
+        json!("room:kick_peer")
+    );
+    assert_eq!(
+        ro_res[3]["result"]["content"][0]["text"],
+        json!("room:revoke_terminal_share")
+    );
+
+    // Direct CLI standalone fallback mirrors the exact rule under read-only.
+    let empty_args = serde_json::Map::new();
+    let app_dirs = vec![env.apps_dir.clone()];
+    let cli_ks = fallback_invoke(
+        &env.config_dir,
+        &env.runtime_dir,
+        &app_dirs,
+        "room",
+        "stop_room",
+        &empty_args,
+        None,
+        Duration::from_secs(2),
+    )?;
+    assert_eq!(cli_ks.service_id, "room");
+    let cli_start_ro = fallback_invoke(
+        &env.config_dir,
+        &env.runtime_dir,
+        &app_dirs,
+        "room",
+        "start_room",
+        &empty_args,
+        None,
+        Duration::from_secs(2),
+    );
+    assert!(
+        cli_start_ro
+            .err()
+            .is_some_and(|e| e.contains("POLICY_DENIED")),
+        "CLI start_room must be POLICY_DENIED under read-only"
+    );
+
+    // 2. Under services.room.mode = "prompt-user":
+    //    - kill-switches execute immediately without staging approval cards
+    //    - start_room / admit_peer / share_terminal stage Pillar 5 approval cards (never execute!)
+    write_room_policy("prompt-user")?;
+    if let Ok(mut guard) = calls.lock() {
+        guard.clear();
+    }
+    let pu_res = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "owo_room_stop_room", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "owo_room_kick_peer", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "owo_room_revoke_terminal_share", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "owo_room_start_room", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "owo_room_admit_peer", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "owo_room_share_terminal", "arguments": {}}}),
+        ],
+    )?;
+    assert_eq!(
+        pu_res[0]["result"]["content"][0]["text"],
+        json!("room:stop_room")
+    );
+    assert_eq!(
+        pu_res[1]["result"]["content"][0]["text"],
+        json!("room:kick_peer")
+    );
+    assert_eq!(
+        pu_res[2]["result"]["content"][0]["text"],
+        json!("room:revoke_terminal_share")
+    );
+    for idx in [3usize, 4, 5] {
+        let txt = pu_res[idx]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing staged approval text")?;
+        assert!(
+            txt.contains("prompt_user_required"),
+            "expected staged Pillar 5 approval card for idx {idx}, got: {txt}"
+        );
+    }
+    {
+        let recorded = calls.lock().map_err(|_| "lock poisoned")?;
+        assert_eq!(
+            recorded.as_slice(),
+            &["stop_room", "kick_peer", "revoke_terminal_share"],
+            "gated actions must NEVER execute without approval"
+        );
+    }
+
+    // CLI standalone fallback under prompt-user: kill-switch runs immediately, start_room stages approval.
+    let cli_pu_ks = fallback_invoke(
+        &env.config_dir,
+        &env.runtime_dir,
+        &app_dirs,
+        "room",
+        "kick_peer",
+        &empty_args,
+        None,
+        Duration::from_secs(2),
+    )?;
+    assert_eq!(cli_pu_ks.service_id, "room");
+    let cli_pu_start = fallback_invoke(
+        &env.config_dir,
+        &env.runtime_dir,
+        &app_dirs,
+        "room",
+        "start_room",
+        &empty_args,
+        None,
+        Duration::from_secs(2),
+    );
+    assert!(
+        cli_pu_start
+            .err()
+            .is_some_and(|e| e.contains("APPROVAL_REQUIRED")),
+        "CLI start_room under prompt-user must stage approval"
+    );
+
+    // 3. Under services.room.mode = "off": ALL actions denied, including kill-switches.
+    write_room_policy("off")?;
+    let off_res = run_mcp_session(
+        &gw,
+        &[json!({"jsonrpc": "2.0", "id": 20, "method": "tools/list"})],
+    )?;
+    let off_names: Vec<&str> = off_res[0]["result"]["tools"]
+        .as_array()
+        .ok_or("expected tools array")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        !off_names.iter().any(|n| n.starts_with("owo_room_")),
+        "mode=off must expose zero owo_room_* tools: {off_names:?}"
+    );
+    let cli_off_ks = fallback_invoke(
+        &env.config_dir,
+        &env.runtime_dir,
+        &app_dirs,
+        "room",
+        "stop_room",
+        &empty_args,
+        None,
+        Duration::from_secs(2),
+    );
+    assert!(
+        cli_off_ks
+            .err()
+            .is_some_and(|e| e.contains("POLICY_DENIED")),
+        "CLI stop_room must be POLICY_DENIED when services.room.mode = off"
+    );
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = owo_ipc::RpcClient::connect(&sock_path, Duration::from_millis(100));
+    let _ = server_handle.join();
     Ok(())
 }

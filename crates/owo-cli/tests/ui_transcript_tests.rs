@@ -122,6 +122,7 @@ impl ServiceHandler for FakeLiveSpeakService {
                 }),
                 read_only: true,
                 destructive: false,
+                safety_kill_switch: false,
             }],
         })
     }
