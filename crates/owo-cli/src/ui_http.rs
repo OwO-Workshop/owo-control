@@ -30,7 +30,8 @@ use crate::ui_api::{
 };
 use crate::ui_approvals::generate_csprng_hex;
 use crate::ui_assets::{
-    embedded_asset, render_hardware_fallback_html, render_index_html_with_title,
+    embedded_asset, render_color_overrides_css, render_hardware_fallback_html,
+    render_index_html_with_options,
 };
 use crate::ui_guard::{
     ApiEndpoint, CORE_SURFACES, Denial, MAX_HEADER_BYTES, Method, Request, Route, STRICT_CSP,
@@ -775,6 +776,7 @@ fn handle_http_stream<S: Read + Write>(
     let mut host_header: Option<&str> = None;
     let mut origin_header: Option<&str> = None;
     let mut token_header: Option<&str> = None;
+    let mut embedded_header: Option<&str> = None;
     let mut content_length_header: Option<&str> = None;
     let mut has_transfer_encoding = false;
 
@@ -810,6 +812,12 @@ fn handle_http_stream<S: Read + Write>(
                 return Ok(false);
             }
             token_header = Some(trimmed);
+        } else if name.eq_ignore_ascii_case("x-owo-embedded") {
+            if embedded_header.is_some() {
+                let _ = write_denial(stream, Denial::BadRequest);
+                return Ok(false);
+            }
+            embedded_header = Some(trimmed);
         } else if name.eq_ignore_ascii_case("content-length") {
             if content_length_header.is_some() {
                 let _ = write_denial(stream, Denial::BadRequest);
@@ -857,26 +865,35 @@ fn handle_http_stream<S: Read + Write>(
 
     match routed {
         Route::Index { surface } => {
+            let embedded = is_embedded_request(mode, target, embedded_header);
             let theme = match mode {
                 TransportMode::UnixSocket => state.current_theme_preset(),
                 TransportMode::Loopback { .. } => "owo_brass",
             };
             let html = match surface.as_str() {
                 "hardware" => match hardware_bundle {
-                    HardwareBundleLoad::Loaded(bundle) => bundle.render_index_html(theme),
-                    HardwareBundleLoad::Invalid(_) => {
-                        render_hardware_fallback_html(theme, "invalid")
+                    HardwareBundleLoad::Loaded(bundle) => {
+                        apply_embedded_attr(bundle.render_index_html(theme), embedded)
                     }
-                    HardwareBundleLoad::Missing => render_hardware_fallback_html(theme, "missing"),
+                    HardwareBundleLoad::Invalid(_) => apply_embedded_attr(
+                        render_hardware_fallback_html(theme, "invalid"),
+                        embedded,
+                    ),
+                    HardwareBundleLoad::Missing => apply_embedded_attr(
+                        render_hardware_fallback_html(theme, "missing"),
+                        embedded,
+                    ),
                 },
                 other if CORE_SURFACES.contains(&other) => {
-                    render_index_html_with_title(other, surface_label(other), theme)
+                    render_index_html_with_options(other, surface_label(other), theme, embedded)
                 }
                 other => {
                     let manifests =
                         discovered_manifests.unwrap_or_else(|| state.discover_manifests());
                     match resolve_surface_bundle_from_manifests(other, &manifests) {
-                        HardwareBundleLoad::Loaded(bundle) => bundle.render_index_html(theme),
+                        HardwareBundleLoad::Loaded(bundle) => {
+                            apply_embedded_attr(bundle.render_index_html(theme), embedded)
+                        }
                         HardwareBundleLoad::Invalid(reason) => {
                             let body = match mode {
                                 TransportMode::UnixSocket => json!({
@@ -908,7 +925,7 @@ fn handle_http_stream<S: Read + Write>(
                                 // Pre-auth loopback HTML never leaks local manifest metadata; client updates title after auth.
                                 TransportMode::Loopback { .. } => surface_label(other).to_string(),
                             };
-                            render_index_html_with_title(other, &title, theme)
+                            render_index_html_with_options(other, &title, theme, embedded)
                         }
                     }
                 }
@@ -923,6 +940,15 @@ fn handle_http_stream<S: Read + Write>(
             Ok(false)
         }
         Route::Static(rel) => {
+            if rel == "theme-overrides.css" {
+                let lkg = owo_config::LkgConfigStore::new(&state.config_dir, None);
+                let css = lkg
+                    .current()
+                    .map(|eff| render_color_overrides_css(&eff.theme.color_overrides))
+                    .unwrap_or_default();
+                write_http_response(stream, 200, "OK", "text/css; charset=utf-8", css.as_bytes())?;
+                return Ok(false);
+            }
             if let Some(asset) = embedded_asset(&rel) {
                 write_http_response(stream, 200, "OK", asset.content_type, asset.bytes)?;
                 return Ok(false);
@@ -1002,6 +1028,43 @@ fn handle_http_stream<S: Read + Write>(
             Ok(reply.should_shutdown)
         }
     }
+}
+
+fn is_embedded_request(
+    mode: TransportMode<'_>,
+    target: &str,
+    embedded_header: Option<&str>,
+) -> bool {
+    if let Some((_, query)) = target.split_once('?') {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == "embedded"
+            {
+                if v == "1" || v.eq_ignore_ascii_case("true") {
+                    return true;
+                }
+                if v == "0" || v.eq_ignore_ascii_case("false") {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(hdr) = embedded_header {
+        if hdr == "1" || hdr.eq_ignore_ascii_case("true") {
+            return true;
+        }
+        if hdr == "0" || hdr.eq_ignore_ascii_case("false") {
+            return false;
+        }
+    }
+    matches!(mode, TransportMode::UnixSocket)
+}
+
+fn apply_embedded_attr(html: String, embedded: bool) -> String {
+    if !embedded || html.contains("data-owo-embedded=\"true\"") {
+        return html;
+    }
+    html.replacen("<html ", "<html data-owo-embedded=\"true\" ", 1)
 }
 
 fn read_header_block<R: Read>(

@@ -49,7 +49,9 @@ pub const MUX_SETTINGS_TOOLS: [&str; 12] = [
 pub const DEFAULT_SURFACE: &str = "overview";
 
 /// Core built-in views always available in the Single Master UI Shell.
-pub const CORE_SURFACES: [&str; 5] = ["overview", "config", "approve", "install", "setup"];
+pub const CORE_SURFACES: [&str; 6] = [
+    "overview", "config", "approve", "install", "setup", "console",
+];
 
 /// Bundled product surfaces shipped in `owo-cli` (also extensible via drop-in manifests).
 pub const BUNDLED_PRODUCT_SURFACES: [&str; 7] = [
@@ -110,6 +112,7 @@ pub fn surface_label(surface: &str) -> &str {
         "approve" => "Approvals",
         "install" => "Install & Updates",
         "setup" => "Setup Wizard",
+        "console" => "Console",
         "mux" => "OwO Mux",
         "speak" => "OwO Speak",
         "hardware" => "OwO Hardware",

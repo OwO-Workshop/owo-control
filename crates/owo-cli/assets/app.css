@@ -490,3 +490,279 @@ pre.owo-mono {
   font-size: 12px;
   color: var(--owo-text-muted, #8c8f96);
 }
+
+/* ---------- UI Overhaul Wave 3: 6-Tab Embedded Mode & Figma Page 07 ---------- */
+
+html[data-owo-embedded="true"] .owo-surface-header,
+html[data-owo-embedded="true"] .owo-nav-heading,
+html[data-owo-embedded="true"] .owo-nav-item[data-owo-nav-kind="product"],
+html[data-owo-embedded="true"] .owo-nav-item .owo-nav-icon,
+html[data-owo-embedded="true"] .owo-console-drawer {
+  display: none;
+}
+
+html[data-owo-embedded="true"] .owo-sidebar {
+  gap: 4px;
+  padding: 0 12px;
+}
+
+html[data-owo-embedded="true"] .owo-sidebar .owo-nav-item {
+  width: auto;
+  min-height: 24px;
+  height: 24px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 6px;
+  gap: 6px;
+}
+
+html[data-owo-embedded="true"] .owo-sidebar .owo-nav-item.is-active,
+html[data-owo-embedded="true"] .owo-sidebar .owo-nav-item[aria-current="page"] {
+  background: rgb(var(--owo-accent-primary-rgb, 200 168 107) / 0.14);
+  border-color: rgb(var(--owo-accent-primary-rgb, 200 168 107) / 0.45);
+  color: var(--owo-accent-text, #c8a86b);
+}
+
+html[data-owo-embedded="true"] .owo-sidebar .owo-nav-item .owo-pill {
+  padding: 0 6px;
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.owo-subnav-status {
+  display: none;
+}
+
+html[data-owo-embedded="true"] .owo-subnav-status {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+html[data-owo-embedded="true"] .owo-main {
+  padding: 14px 16px;
+  gap: 12px;
+}
+
+.owo-metric-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.owo-metric-tile {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--owo-radius-md, 6px);
+  border: 1px solid var(--owo-border-subtle, #262930);
+  background: var(--owo-bg-panel, #17191d);
+}
+
+.owo-metric-label {
+  font-size: 11.5px;
+  color: var(--owo-text-muted, #8c8f96);
+}
+
+.owo-metric-value {
+  font-family: var(--owo-font-mono, 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--owo-text-primary, #eceae4);
+}
+
+.owo-theme-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 720px) {
+  .owo-theme-grid,
+  .owo-metric-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.owo-theme-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 1px solid var(--owo-border-subtle, #262930);
+  border-radius: var(--owo-radius-md, 6px);
+  background: var(--owo-bg-surface, #121417);
+  color: var(--owo-text-primary, #eceae4);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.owo-theme-card:hover {
+  border-color: var(--owo-border-accent, #8db4ff);
+  background: var(--owo-bg-surface-hover, #262a32);
+}
+
+.owo-theme-card.is-active {
+  border-color: var(--owo-accent-primary, #c8a86b);
+  box-shadow: inset 0 0 0 1px rgb(var(--owo-accent-primary-rgb, 200 168 107) / 0.55);
+  background: var(--owo-bg-surface-active, #1f2228);
+}
+
+.owo-theme-bar {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  height: 12px;
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1px solid rgb(255 255 255 / 0.08);
+}
+
+.owo-theme-bar-seg {
+  display: block;
+  height: 100%;
+}
+
+.owo-theme-bar-seg--window {
+  background: var(--owo-bg-window, #101113);
+}
+
+.owo-theme-bar-seg--panel {
+  background: var(--owo-bg-panel, #17191d);
+}
+
+.owo-theme-bar-seg--accent {
+  background: var(--owo-accent-primary, #c8a86b);
+}
+
+.owo-theme-bar-seg--running {
+  background: var(--owo-status-running, #56d364);
+}
+
+.owo-theme-bar-seg--text {
+  background: var(--owo-text-primary, #eceae4);
+}
+
+.owo-theme-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.owo-theme-active-tag {
+  font-family: var(--owo-font-mono, 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  color: var(--owo-accent-text, #c8a86b);
+}
+
+.owo-color-slots-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--owo-border-subtle, #262930);
+}
+
+.owo-color-slots-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 8px;
+}
+
+.owo-color-slot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--owo-radius-md, 6px);
+  border: 1px solid var(--owo-border-subtle, #262930);
+  background: var(--owo-bg-surface, #121417);
+}
+
+.owo-color-slot-row.is-overridden {
+  border-color: rgb(var(--owo-accent-primary-rgb, 200 168 107) / 0.55);
+}
+
+.owo-color-slot-label {
+  font-family: var(--owo-font-mono, 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  color: var(--owo-text-secondary, #b8b6b0);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.owo-color-slot-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.owo-color-swatch-input {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--owo-border-subtle, #262930);
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.owo-color-hex-input {
+  width: 74px;
+  min-height: 24px;
+  padding: 2px 6px;
+  font-size: 11px;
+}
+
+.owo-install-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 720px) {
+  .owo-install-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.owo-console-stream-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--owo-radius-md, 6px);
+  border: 1px solid var(--owo-border-subtle, #262930);
+  background: var(--owo-terminal-bg, #101113);
+  color: var(--owo-terminal-fg, #eceae4);
+  font-family: var(--owo-font-mono, 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  min-height: 220px;
+  max-height: 440px;
+  overflow-y: auto;
+}
+
+.owo-console-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+  border-bottom: 1px solid rgb(255 255 255 / 0.05);
+}
+
+.owo-console-line:last-child {
+  border-bottom: 0;
+}

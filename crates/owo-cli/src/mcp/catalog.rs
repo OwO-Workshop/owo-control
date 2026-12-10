@@ -280,7 +280,7 @@ pub(super) fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
     tools.push(ctrl_tool(
         "open_ui",
         tier,
-        "Open a strict enum owo ui local WebView surface (config|mux|speak|hardware|macros|maker|harness|install|setup|approve|print) with optional subpath deep-link inside OwO Mux or return the standalone CLI command.",
+        "Open a strict enum owo ui local WebView surface (overview|config|approve|install|setup|console|mux|speak|hardware|macros|maker|harness|print) with optional subpath deep-link inside OwO Mux or return the standalone CLI command.",
         schema_with_enum(
             r#"{"type":"object","properties":{"surface":{"type":"string"},"path":{"type":["string","null"]},"dry_run":{"type":"boolean"}},"additionalProperties":false}"#,
             "surface",

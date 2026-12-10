@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use owo_config::{
-    ConfigFile, DiscoveredManifest, EffectiveConfig, LkgConfigStore, MuxAppPreset, PolicyTier,
-    default_log_dir, remove_mux_app, set_config_key, upsert_mux_app,
+    CANONICAL_AMBIENT_PRESETS, CANONICAL_COLOR_SLOTS, ConfigFile, DiscoveredManifest,
+    EffectiveConfig, LkgConfigStore, MuxAppPreset, PolicyTier, default_log_dir, remove_mux_app,
+    set_config_key, unset_config_key, upsert_mux_app,
 };
 use owo_ctl::{ThemePreset, ThemeSetParams, ThemeSetResult};
 use owo_ipc::{
@@ -694,14 +695,26 @@ impl UiAppState {
             }
         }
 
+        let key = req.key.trim();
+        if req.value.is_null() {
+            return match unset_config_key(&self.config_dir, &file, key) {
+                Ok(_) => ApiReply::ok(json!({
+                    "ok": true,
+                    "file": file.filename(),
+                    "key": key,
+                    "unset": true,
+                })),
+                Err(err) => ApiReply::err(400, err.to_string()),
+            };
+        }
+
         let Some(raw_val) = req.value.as_str() else {
             return ApiReply::err(
                 400,
-                "invalid JSON body: 'value' must be a string for TOML config files",
+                "invalid JSON body: 'value' must be a string or null for TOML config files",
             );
         };
 
-        let key = req.key.trim();
         let is_theme_preset = file.is_owo() && key == "theme.preset";
         let value = if is_theme_preset {
             match normalize_theme_preset(raw_val) {
@@ -786,7 +799,19 @@ impl UiAppState {
     }
 
     pub(crate) fn handle_theme_get(&self) -> ApiReply {
-        let active_preset = self.current_theme_preset();
+        let lkg = LkgConfigStore::new(&self.config_dir, None);
+        let (active_preset, color_overrides, ambient_preset) = match lkg.current() {
+            Ok(eff) => (
+                normalize_theme_preset(&eff.theme.preset).unwrap_or("owo_brass"),
+                eff.theme.color_overrides.clone(),
+                eff.theme.ambient_preset.clone(),
+            ),
+            Err(_) => (
+                "owo_brass",
+                std::collections::BTreeMap::new(),
+                "harmonic_ribbons".to_string(),
+            ),
+        };
         let presets = serde_json::from_str::<Value>(themes_json())
             .ok()
             .and_then(|v| v.get("presets").cloned())
@@ -794,6 +819,10 @@ impl UiAppState {
         ApiReply::ok(json!({
             "active_preset": active_preset,
             "presets": presets,
+            "color_overrides": color_overrides,
+            "ambient_preset": ambient_preset,
+            "ambient_presets": CANONICAL_AMBIENT_PRESETS,
+            "color_slots": CANONICAL_COLOR_SLOTS,
         }))
     }
 

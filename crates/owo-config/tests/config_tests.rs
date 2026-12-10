@@ -2122,3 +2122,148 @@ fn lkg_hot_reload_transitions_absent_prompt_deny_corrupt_restored_allow()
 
     Ok(())
 }
+
+#[test]
+fn owo_config_validates_all_24_color_slots_ambient_presets_and_defaults()
+-> Result<(), Box<dyn Error>> {
+    use owo_config::{CANONICAL_AMBIENT_PRESETS, CANONICAL_COLOR_SLOTS, unset_config_key};
+
+    let tmp = TempDir::new("ui_overhaul_slots")?;
+    let owo_file = ConfigFile::owo();
+
+    // 1. All 24 canonical color slots persist and validate cleanly.
+    assert_eq!(CANONICAL_COLOR_SLOTS.len(), 24);
+    for (idx, slot) in CANONICAL_COLOR_SLOTS.iter().enumerate() {
+        let hex = format!("#{:02X}{:02X}{:02X}", (idx * 9) % 256, 0xA8, 0x6B);
+        set_config_key(
+            &tmp.path,
+            &owo_file,
+            &format!("theme.color_overrides.{slot}"),
+            &hex,
+        )?;
+    }
+
+    // 2. Unknown color slot and malformed hex fail closed against owo.schema.json.
+    assert!(
+        set_config_key(
+            &tmp.path,
+            &owo_file,
+            "theme.color_overrides.unknown_slot",
+            "#112233",
+        )
+        .is_err()
+    );
+    assert!(
+        set_config_key(
+            &tmp.path,
+            &owo_file,
+            "theme.color_overrides.canvas_bg",
+            "not-a-hex",
+        )
+        .is_err()
+    );
+
+    // 3. All 6 canonical ambient presets validate; unknown preset fails closed.
+    assert_eq!(CANONICAL_AMBIENT_PRESETS.len(), 6);
+    for preset in CANONICAL_AMBIENT_PRESETS {
+        set_config_key(&tmp.path, &owo_file, "theme.ambient_preset", preset)?;
+    }
+    assert!(set_config_key(&tmp.path, &owo_file, "theme.ambient_preset", "disco_ball").is_err());
+
+    // 4. Canonical defaults.{default_coding_agent,default_model} persist and resolve.
+    set_config_key(
+        &tmp.path,
+        &owo_file,
+        "defaults.default_coding_agent",
+        "claude --model opus",
+    )?;
+    set_config_key(
+        &tmp.path,
+        &owo_file,
+        "defaults.default_model",
+        "claude-opus-4-6",
+    )?;
+
+    let (eff, _) = ConfigStore::new(&tmp.path).load_strict(None)?;
+    assert_eq!(eff.theme.color_overrides.len(), 24);
+    assert_eq!(eff.theme.ambient_preset, "watchmaker_orbital_arcs");
+    assert_eq!(
+        eff.defaults.default_coding_agent.as_deref(),
+        Some("claude --model opus")
+    );
+    assert_eq!(
+        eff.defaults.default_model.as_deref(),
+        Some("claude-opus-4-6")
+    );
+    assert_eq!(
+        get_effective_key(&eff, "defaults.default_model")?,
+        serde_json::json!("claude-opus-4-6")
+    );
+
+    // 5. unset_config_key removes one slot or clears the entire color_overrides table.
+    unset_config_key(&tmp.path, &owo_file, "theme.color_overrides.canvas_bg")?;
+    let (eff2, _) = ConfigStore::new(&tmp.path).load_strict(None)?;
+    assert_eq!(eff2.theme.color_overrides.len(), 23);
+    assert!(!eff2.theme.color_overrides.contains_key("canvas_bg"));
+
+    unset_config_key(&tmp.path, &owo_file, "theme.color_overrides")?;
+    let (eff3, _) = ConfigStore::new(&tmp.path).load_strict(None)?;
+    assert!(eff3.theme.color_overrides.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn profile_overlay_merges_color_overrides_ambient_and_defaults() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("profile_ui_overhaul")?;
+    let owo_path = ConfigFile::owo().path_in(&tmp.path);
+    let raw = r##"schema_version = 1
+active_profile = "studio"
+
+[theme]
+preset = "owo_brass"
+ambient_preset = "harmonic_ribbons"
+
+[theme.color_overrides]
+canvas_bg = "#090A0D"
+accent_primary = "#C8A86B"
+
+[defaults]
+default_coding_agent = "claude"
+default_model = "claude-sonnet-4-5"
+
+[profiles.studio.theme]
+ambient_preset = "watchmaker_orbital_arcs"
+
+[profiles.studio.theme.color_overrides]
+accent_primary = "#88C0D0"
+
+[profiles.studio.defaults]
+default_model = "claude-opus-4-6"
+"##;
+    write_atomic_secure(&owo_path, raw.as_bytes())?;
+
+    let (eff, _) = ConfigStore::new(&tmp.path).load_strict(None)?;
+    assert_eq!(eff.active_profile, "studio");
+    assert_eq!(eff.theme.ambient_preset, "watchmaker_orbital_arcs");
+    assert_eq!(
+        eff.theme
+            .color_overrides
+            .get("canvas_bg")
+            .map(String::as_str),
+        Some("#090A0D")
+    );
+    assert_eq!(
+        eff.theme
+            .color_overrides
+            .get("accent_primary")
+            .map(String::as_str),
+        Some("#88C0D0")
+    );
+    assert_eq!(eff.defaults.default_coding_agent.as_deref(), Some("claude"));
+    assert_eq!(
+        eff.defaults.default_model.as_deref(),
+        Some("claude-opus-4-6")
+    );
+    Ok(())
+}

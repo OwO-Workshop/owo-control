@@ -768,7 +768,9 @@ fn bare_owo_ui_serves_master_shell_at_overview_with_strict_csp_and_deep_links_sa
         .collect();
     assert_eq!(
         core_ids,
-        vec!["overview", "config", "approve", "install", "setup"]
+        vec![
+            "overview", "config", "approve", "install", "setup", "console"
+        ]
     );
 
     // Cleanly shut down detached loopback server.

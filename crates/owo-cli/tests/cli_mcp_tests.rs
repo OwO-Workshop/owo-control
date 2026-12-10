@@ -3852,3 +3852,52 @@ fn default_open_policy_direct_exec_hot_reload_and_adversarial_fail_closed()
 
     Ok(())
 }
+
+#[test]
+fn mcp_enforces_zero_visual_overrides_on_color_slots_and_chrome() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("mcpvis")?;
+    let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
+    write_atomic_secure(
+        &policy_path,
+        b"schema_version = 1\ndefault_action = \"allow\"\n",
+    )?;
+    let gw = McpGateway::new(McpOptions {
+        config_dir: env.config_dir.clone(),
+        runtime_dir: env.runtime_dir.clone(),
+        services_filter: Vec::new(),
+        profile: None,
+        watch_kqueue: false,
+    });
+
+    for (idx, blocked_key) in [
+        "theme.color_overrides",
+        "theme.color_overrides.canvas_bg",
+        "theme.color_overrides.accent_primary",
+        "theme.ambient_preset",
+        "theme.accent_hex",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let res = run_mcp_session(
+            &gw,
+            &[json!({
+                "jsonrpc": "2.0",
+                "id": idx + 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "owo_config_set",
+                    "arguments": { "key": blocked_key, "value": "#123456" }
+                }
+            })],
+        )?;
+        assert_eq!(
+            res[0]["result"]["isError"],
+            json!(true),
+            "MCP must refuse visual override for {blocked_key}: {:?}",
+            res[0]
+        );
+    }
+
+    Ok(())
+}
