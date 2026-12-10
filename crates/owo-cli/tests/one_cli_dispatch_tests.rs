@@ -693,3 +693,257 @@ fn monitor_resolution_prefers_relative_libexec_and_reports_clear_error_when_abse
 
     let _ = fs::remove_dir_all(&base);
 }
+
+struct MockRoomService {
+    invocations: Arc<AtomicUsize>,
+}
+
+impl ServiceHandler for MockRoomService {
+    fn ping(&self, _peer: &PeerCredentials) -> Result<PingResult, IpcError> {
+        Ok(PingResult {
+            ok: true,
+            service: "room".into(),
+            version: "0.1.0-standalone".into(),
+            pid: std::process::id(),
+        })
+    }
+
+    fn health(&self, _peer: &PeerCredentials) -> Result<HealthResult, IpcError> {
+        Ok(HealthResult {
+            status: HealthStatus::Ok,
+            service: "room".into(),
+            version: "0.1.0-standalone".into(),
+            uptime_secs: 7,
+            details: json!({}),
+        })
+    }
+
+    fn describe(&self, _peer: &PeerCredentials) -> Result<ServiceDescribeResult, IpcError> {
+        Ok(ServiceDescribeResult {
+            service: "room".into(),
+            version: "0.1.0-standalone".into(),
+            protocol_version: SERVICE_RPC_VERSION,
+            tools: vec![ServiceToolDef {
+                name: "owo_room_set_scene".into(),
+                description: "Apply a lighting scene".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["scene"],
+                    "properties": {
+                        "scene": { "type": "string", "description": "Scene name" }
+                    }
+                }),
+                read_only: false,
+                destructive: false,
+            }],
+        })
+    }
+
+    fn call_tool(
+        &self,
+        _peer: &PeerCredentials,
+        params: ToolCallParams,
+    ) -> Result<ToolCallResult, IpcError> {
+        self.invocations.fetch_add(1, Ordering::SeqCst);
+        let payload = json!({
+            "via": "room-manifest",
+            "tool": params.name,
+            "arguments": params.arguments,
+        });
+        Ok(ToolCallResult {
+            content: vec![ToolContent::text(payload.to_string())],
+            is_error: false,
+        })
+    }
+}
+
+fn spawn_mock_room_sock(
+    socket_path: &Path,
+    max_conns: usize,
+    invocations: Arc<AtomicUsize>,
+) -> thread::JoinHandle<()> {
+    let listener = match UnixIpcListener::bind(socket_path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("UnixIpcListener::bind failed: {e}");
+            return thread::spawn(|| {});
+        }
+    };
+    thread::spawn(move || {
+        let handler = MockRoomService { invocations };
+        for _ in 0..max_conns {
+            let Ok((stream, peer)) = listener.accept_verified() else {
+                break;
+            };
+            let _ = serve_rpc_connection(stream, &peer, &handler);
+        }
+    })
+}
+
+#[test]
+fn drop_in_manifest_direct_socket_and_extra_policy_tier_work_in_standalone_cli() {
+    use std::process::Command;
+
+    let base = unique_test_dir("room99");
+    let home = base.join("home");
+    let config_dir = base.join("cfg");
+    let runtime_dir = base.join("run");
+    let share_dir = base.join("share");
+    let bin_dir = base.join("bin");
+    for d in [&home, &config_dir, &runtime_dir, &share_dir, &bin_dir] {
+        let _ = ensure_secure_dir(d);
+    }
+
+    let room_bin = bin_dir.join("owo-room");
+    assert!(fs::write(&room_bin, "#!/bin/sh\n").is_ok());
+    assert!(fs::set_permissions(&room_bin, fs::Permissions::from_mode(0o700)).is_ok());
+
+    let manifest = json!({
+        "schema_version": 1,
+        "service_id": "room",
+        "display_name": "OwO Room",
+        "binary_path": room_bin.to_string_lossy(),
+        "direct_socket": "room/control.sock",
+        "default_policy_tier": "read-only",
+        "purge_metadata": {
+            "runtime_dir": "room",
+            "bundle_id": "dev.constdecimalserrno.owo-room"
+        }
+    });
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap_or_default();
+    assert!(write_atomic_secure(&share_dir.join("room.json"), &manifest_bytes).is_ok());
+
+    // Local dev mode: allow unsigned drop-in manifests in owo.toml.
+    assert!(
+        write_atomic_secure(
+            &config_dir.join("owo.toml"),
+            b"schema_version = 1\n\n[security]\nrequire_signed_components = false\n",
+        )
+        .is_ok()
+    );
+
+    // default_action is read-only, while [services.room] is allow -> mutating tool must succeed.
+    assert!(
+        write_atomic_secure(
+            &config_dir.join("mcp-policy.toml"),
+            b"schema_version = 1\ndefault_action = \"read-only\"\n\n[services.room]\nmode = \"allow\"\n",
+        )
+        .is_ok()
+    );
+
+    let room_sock = runtime_dir.join("room").join("control.sock");
+    let _ = ensure_secure_dir(room_sock.parent().unwrap_or(&runtime_dir));
+    let hits = Arc::new(AtomicUsize::new(0));
+    // Expect 2 connections: 1 for allow-tier invoke, 1 for off-tier describe before POLICY_DENIED.
+    let room_handle = spawn_mock_room_sock(&room_sock, 2, Arc::clone(&hits));
+
+    let allow_out = Command::new(env!("CARGO_BIN_EXE_owo"))
+        .args([
+            "run",
+            "room.set_scene",
+            "--args",
+            r#"{"scene":"focus"}"#,
+            "--json",
+        ])
+        .env("HOME", &home)
+        .env("OWO_CONFIG_DIR", &config_dir)
+        .env("OWO_RUNTIME_DIR", &runtime_dir)
+        .env("OWO_COMPONENT_DIRS", &share_dir)
+        .output();
+    assert!(allow_out.is_ok(), "failed to spawn owo: {allow_out:?}");
+    if let Ok(out) = allow_out {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "expected standalone room.set_scene to succeed with [services.room] allow\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        assert!(
+            stdout.contains("\"via\": \"room-manifest\""),
+            "expected mock room response in stdout: {stdout}"
+        );
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Flip [services.room] to off -> must fail closed with POLICY_DENIED.
+    assert!(
+        write_atomic_secure(
+            &config_dir.join("mcp-policy.toml"),
+            b"schema_version = 1\ndefault_action = \"allow\"\n\n[services.room]\nmode = \"off\"\n",
+        )
+        .is_ok()
+    );
+    let deny_out = Command::new(env!("CARGO_BIN_EXE_owo"))
+        .args([
+            "run",
+            "room.set_scene",
+            "--args",
+            r#"{"scene":"focus"}"#,
+            "--json",
+        ])
+        .env("HOME", &home)
+        .env("OWO_CONFIG_DIR", &config_dir)
+        .env("OWO_RUNTIME_DIR", &runtime_dir)
+        .env("OWO_COMPONENT_DIRS", &share_dir)
+        .output();
+    assert!(deny_out.is_ok(), "failed to spawn owo: {deny_out:?}");
+    if let Ok(out) = deny_out {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "expected standalone room.set_scene to fail when [services.room] is off"
+        );
+        assert!(
+            stderr.contains("POLICY_DENIED"),
+            "expected POLICY_DENIED in stderr: {stderr}"
+        );
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Fail-closed signature check: require_signed_components = true ignores unsigned room.json.
+    assert!(
+        write_atomic_secure(
+            &config_dir.join("owo.toml"),
+            b"schema_version = 1\n\n[security]\nrequire_signed_components = true\n",
+        )
+        .is_ok()
+    );
+    assert!(
+        write_atomic_secure(
+            &config_dir.join("mcp-policy.toml"),
+            b"schema_version = 1\ndefault_action = \"allow\"\n\n[services.room]\nmode = \"allow\"\n",
+        )
+        .is_ok()
+    );
+    let unsigned_out = Command::new(env!("CARGO_BIN_EXE_owo"))
+        .args([
+            "run",
+            "room.set_scene",
+            "--args",
+            r#"{"scene":"focus"}"#,
+            "--json",
+        ])
+        .env("HOME", &home)
+        .env("OWO_CONFIG_DIR", &config_dir)
+        .env("OWO_RUNTIME_DIR", &runtime_dir)
+        .env("OWO_COMPONENT_DIRS", &share_dir)
+        .output();
+    assert!(
+        unsigned_out.is_ok(),
+        "failed to spawn owo: {unsigned_out:?}"
+    );
+    if let Ok(out) = unsigned_out {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "expected unsigned room.json to be ignored when require_signed_components = true"
+        );
+        assert!(
+            stderr.contains("no direct control.sock was found"),
+            "expected missing socket error in stderr: {stderr}"
+        );
+    }
+
+    let _ = room_handle.join();
+    let _ = fs::remove_dir_all(&base);
+}

@@ -20,9 +20,9 @@ use owo_cli::ui_guard::{
 use owo_cli::ui_http::{UiLoopbackServer, UiUnixServer};
 use owo_config::{ConfigFile, ensure_secure_dir, write_atomic_secure};
 use owo_ipc::{
-    HealthResult, HealthStatus, MAX_FRAME_BYTES, PeerCredentials, PingResult, SERVICE_RPC_VERSION,
-    ServiceDescribeResult, ServiceHandler, ServiceToolDef, ToolCallParams, ToolCallResult,
-    ToolContent, UnixIpcListener, connect_verified, serve_rpc_connection,
+    HealthResult, HealthStatus, IpcError, MAX_FRAME_BYTES, PeerCredentials, PingResult,
+    SERVICE_RPC_VERSION, ServiceDescribeResult, ServiceHandler, ServiceToolDef, ToolCallParams,
+    ToolCallResult, ToolContent, UnixIpcListener, connect_verified, serve_rpc_connection,
 };
 use serde_json::{Value, json};
 
@@ -3116,6 +3116,162 @@ fn ui_theme_fanout_and_console_invoke_route_through_owod_and_gap2_prefers_canoni
             "expected embedded app.js to contain '{needle}'"
         );
     }
+
+    Ok(())
+}
+
+struct MockDropInRoomService {
+    calls: Arc<AtomicUsize>,
+}
+
+impl ServiceHandler for MockDropInRoomService {
+    fn ping(&self, _peer: &PeerCredentials) -> Result<PingResult, IpcError> {
+        Ok(PingResult {
+            ok: true,
+            service: "room".into(),
+            version: "0.1.0".into(),
+            pid: std::process::id(),
+        })
+    }
+
+    fn health(&self, _peer: &PeerCredentials) -> Result<HealthResult, IpcError> {
+        Ok(HealthResult {
+            status: HealthStatus::Ok,
+            service: "room".into(),
+            version: "0.1.0".into(),
+            uptime_secs: 10,
+            details: json!({}),
+        })
+    }
+
+    fn describe(&self, _peer: &PeerCredentials) -> Result<ServiceDescribeResult, IpcError> {
+        Ok(ServiceDescribeResult {
+            service: "room".into(),
+            version: "0.1.0".into(),
+            protocol_version: SERVICE_RPC_VERSION,
+            tools: vec![ServiceToolDef {
+                name: "owo_room_get_state".into(),
+                description: "Get room lighting state".into(),
+                input_schema: json!({ "type": "object" }),
+                read_only: true,
+                destructive: false,
+            }],
+        })
+    }
+
+    fn call_tool(
+        &self,
+        _peer: &PeerCredentials,
+        params: ToolCallParams,
+    ) -> Result<ToolCallResult, IpcError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let payload = json!({
+            "service": "room",
+            "tool": params.name,
+            "scene": "focus",
+        });
+        Ok(ToolCallResult {
+            content: vec![ToolContent::text(payload.to_string())],
+            is_error: false,
+        })
+    }
+}
+
+#[test]
+fn ui_svc_proxy_resolves_drop_in_manifest_direct_socket() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("rm99")?;
+    let share_dir = env.root.join("share");
+    let bin_dir = env.root.join("bin");
+    ensure_secure_dir(&share_dir)?;
+    ensure_secure_dir(&bin_dir)?;
+
+    let room_bin = bin_dir.join("owo-room");
+    fs::write(&room_bin, b"#!/bin/sh\n")?;
+    fs::set_permissions(&room_bin, fs::Permissions::from_mode(0o700))?;
+
+    let manifest = json!({
+        "schema_version": 1,
+        "service_id": "room",
+        "display_name": "OwO Room",
+        "binary_path": room_bin.to_string_lossy(),
+        "direct_socket": "room/control.sock",
+        "default_policy_tier": "read-only",
+        "purge_metadata": {
+            "runtime_dir": "room",
+            "bundle_id": "dev.constdecimalserrno.owo-room"
+        }
+    });
+    write_atomic_secure(
+        &share_dir.join("room.json"),
+        &serde_json::to_vec_pretty(&manifest)?,
+    )?;
+
+    write_atomic_secure(
+        &env.config_dir.join("owo.toml"),
+        b"schema_version = 1\n\n[security]\nrequire_signed_components = false\n",
+    )?;
+    write_atomic_secure(
+        &env.config_dir.join("mcp-policy.toml"),
+        b"schema_version = 1\ndefault_action = \"off\"\n\n[services.room]\nmode = \"read-only\"\n",
+    )?;
+
+    let room_sock = env.runtime_dir.join("room").join("control.sock");
+    if let Some(parent) = room_sock.parent() {
+        ensure_secure_dir(parent)?;
+    }
+    let listener = UnixIpcListener::bind(&room_sock)?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_bg = Arc::clone(&calls);
+    let srv = thread::spawn(move || {
+        let handler = MockDropInRoomService { calls: calls_bg };
+        if let Ok((stream, peer)) = listener.accept_verified() {
+            let _ = serve_rpc_connection(stream, &peer, &handler);
+        }
+    });
+
+    let state = env
+        .ui_state()
+        .with_manifest_share_dirs(vec![share_dir.clone()]);
+    let reply = state.dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "room".into(),
+            tool: "get_state".into(),
+        },
+        b"{}",
+    );
+    assert_eq!(
+        reply.status, 200,
+        "expected 200 for drop-in room tool: {}",
+        reply.body
+    );
+    assert!(
+        reply.body["content"][0]["text"].as_str().is_some_and(|t| t
+            .contains("\"service\":\"room\"")
+            && t.contains("\"scene\":\"focus\"")),
+        "expected room payload in content[0].text: {}",
+        reply.body
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let _ = srv.join();
+
+    // Flip [services.room] to off -> must return 403 fail-closed.
+    write_atomic_secure(
+        &env.config_dir.join("mcp-policy.toml"),
+        b"schema_version = 1\ndefault_action = \"allow\"\n\n[services.room]\nmode = \"off\"\n",
+    )?;
+    let denied = state.dispatch_api(
+        ApiEndpoint::ServiceCall {
+            service: "room".into(),
+            tool: "get_state".into(),
+        },
+        b"{}",
+    );
+    assert_eq!(
+        denied.status, 403,
+        "expected 403 when [services.room] is off: {}",
+        denied.body
+    );
 
     Ok(())
 }

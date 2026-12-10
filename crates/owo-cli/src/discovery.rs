@@ -273,8 +273,36 @@ pub fn ensure_manifest_schemas_registered(config_dir: &Path) {
     let _ = register_manifest_schemas(&manifests);
 }
 
+/// Overlays validated drop-in manifest `direct_socket` declarations onto a socket map
+/// without shadowing canonical, app-bundle, or explicit `services/*.json` entries.
+pub fn overlay_manifest_sockets(
+    socket_map: &mut BTreeMap<String, (PathBuf, String)>,
+    runtime_dir: &Path,
+    manifests: &[DiscoveredManifest],
+) {
+    for discovered in manifests {
+        if let Some(ref raw_sock) = discovered.manifest.direct_socket
+            && is_valid_service_name(&discovered.manifest.service_id)
+            && let Ok(expanded) = expand_config_path(raw_sock)
+            && validate_no_traversal(&expanded).is_ok()
+        {
+            let resolved = if expanded.is_absolute() {
+                expanded
+            } else {
+                runtime_dir.join(expanded)
+            };
+            socket_map
+                .entry(discovered.manifest.service_id.clone())
+                .or_insert((
+                    resolved,
+                    format!("manifest:{}", discovered.manifest.service_id),
+                ));
+        }
+    }
+}
+
 /// Collects candidate service sockets from canonical Zone 2 paths, `services/*.json` descriptors,
-/// and discovered signed `OwOComponent` app bundles.
+/// discovered signed `OwOComponent` app bundles, and validated drop-in component manifests.
 #[must_use]
 pub fn collect_service_sockets(
     config_dir: &Path,
@@ -340,6 +368,12 @@ pub fn collect_service_sockets(
     for (svc, sock) in load_service_descriptors(config_dir) {
         map.insert(svc, (sock, "service-descriptor".into()));
     }
+
+    // Validated drop-in component manifests (`<service_id>.json` / `.app` bundles) fill in
+    // additional services without shadowing canonical, app-bundle, or descriptor sockets.
+    let require_signed = crate::ui_api::require_signed_components_in(config_dir);
+    let manifests = discover_validated_manifests(&default_app_search_dirs(), require_signed);
+    overlay_manifest_sockets(&mut map, runtime_dir, &manifests);
 
     map
 }
@@ -429,19 +463,7 @@ pub fn discover_system(
     let apps = discover_app_bundles(app_search_dirs);
     let manifests = discover_validated_manifests(app_search_dirs, true);
     let mut socket_map = collect_service_sockets(config_dir, runtime_dir, &apps);
-    for discovered in &manifests {
-        if let Some(ref raw_sock) = discovered.manifest.direct_socket
-            && let Ok(expanded) = expand_config_path(raw_sock)
-            && validate_no_traversal(&expanded).is_ok()
-        {
-            socket_map
-                .entry(discovered.manifest.service_id.clone())
-                .or_insert((
-                    expanded,
-                    format!("manifest:{}", discovered.manifest.service_id),
-                ));
-        }
-    }
+    overlay_manifest_sockets(&mut socket_map, runtime_dir, &manifests);
     let sockets = socket_map
         .into_iter()
         .map(|(svc, (path, source))| probe_socket(&svc, &path, &source))

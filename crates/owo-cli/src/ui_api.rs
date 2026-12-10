@@ -31,7 +31,7 @@ use crate::ctl_client::{connect_owod_client, is_fallback_eligible, owod_call_typ
 use crate::discovery::{
     SOCKET_PROBE_TIMEOUT, SocketProbe, collect_service_sockets, discover_app_bundles,
     discover_validated_manifests, is_hard_denied, is_privileged_hardware_action,
-    normalize_wire_tool_name, probe_socket,
+    normalize_wire_tool_name, overlay_manifest_sockets, probe_socket,
 };
 use crate::install::InstallPaths;
 use crate::mcp_doctor::run_doctor;
@@ -471,7 +471,11 @@ impl UiAppState {
             return Err(ApiReply::err(404, format!("unknown service '{service}'")));
         }
 
-        let sockets = collect_service_sockets(&self.config_dir, &self.runtime_dir, &[]);
+        let mut sockets = collect_service_sockets(&self.config_dir, &self.runtime_dir, &[]);
+        if self.manifest_share_dirs.is_some() {
+            let manifests = self.discover_manifests();
+            overlay_manifest_sockets(&mut sockets, &self.runtime_dir, &manifests);
+        }
         let Some((socket_path, _source)) = sockets.get(service) else {
             return Err(ApiReply::err(404, format!("unknown service '{service}'")));
         };
@@ -1474,19 +1478,7 @@ impl UiAppState {
             let apps = discover_app_bundles(&self.app_search_dirs);
             let mut socket_map =
                 collect_service_sockets(&self.config_dir, &self.runtime_dir, &apps);
-            for discovered in &manifests {
-                if let Some(ref raw_sock) = discovered.manifest.direct_socket
-                    && let Ok(expanded) = expand_config_path(raw_sock)
-                    && validate_no_traversal(&expanded).is_ok()
-                {
-                    socket_map
-                        .entry(discovered.manifest.service_id.clone())
-                        .or_insert((
-                            expanded,
-                            format!("manifest:{}", discovered.manifest.service_id),
-                        ));
-                }
-            }
+            overlay_manifest_sockets(&mut socket_map, &self.runtime_dir, &manifests);
             socket_map
                 .into_iter()
                 .map(|(svc, (path, source))| {
