@@ -359,10 +359,36 @@ pub struct DirFlock {
 }
 
 impl DirFlock {
-    /// Acquires an exclusive advisory `flock` lock inside a verified `0700` directory.
+    /// Acquires a blocking exclusive advisory `flock` lock (`<dir>/.owo-config.lock`) inside a
+    /// verified `0700` directory.
     pub fn acquire(dir: &Path) -> Result<Self, ConfigError> {
+        Self::acquire_named_inner(dir, ".owo-config.lock", false)
+    }
+
+    /// Acquires a non-blocking exclusive advisory `flock(LOCK_EX | LOCK_NB)` lock on
+    /// `<dir>/<lock_name>` (`0600`, `O_NOFOLLOW`) inside a verified `0700` directory.
+    pub fn try_acquire_named(dir: &Path, lock_name: &str) -> Result<Self, ConfigError> {
+        if lock_name.is_empty()
+            || lock_name.contains('/')
+            || lock_name.contains('\\')
+            || lock_name == "."
+            || lock_name == ".."
+        {
+            return Err(ConfigError::InvalidPath {
+                path: lock_name.to_owned(),
+                reason: "invalid lockfile name".into(),
+            });
+        }
+        Self::acquire_named_inner(dir, lock_name, true)
+    }
+
+    fn acquire_named_inner(
+        dir: &Path,
+        lock_name: &str,
+        nonblocking: bool,
+    ) -> Result<Self, ConfigError> {
         ensure_secure_dir(dir)?;
-        let lock_path = dir.join(".owo-config.lock");
+        let lock_path = dir.join(lock_name);
         let c_path = path_to_cstring(&lock_path)?;
 
         // SAFETY: `c_path` is a valid NUL-terminated C string; mode 0o600 is passed for O_CREAT.
@@ -404,8 +430,13 @@ impl DirFlock {
             });
         }
 
-        // SAFETY: `file.as_raw_fd()` is an open fd; LOCK_EX blocks until exclusive lock is held.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        let op = if nonblocking {
+            libc::LOCK_EX | libc::LOCK_NB
+        } else {
+            libc::LOCK_EX
+        };
+        // SAFETY: `file.as_raw_fd()` is an open fd.
+        if unsafe { libc::flock(file.as_raw_fd(), op) } != 0 {
             return Err(ConfigError::Io {
                 path: lock_path,
                 source: std::io::Error::last_os_error(),
@@ -450,11 +481,30 @@ pub fn write_atomic_secure(target: &Path, content: &[u8]) -> Result<FileFingerpr
     write_atomic_secure_locked(target, content)
 }
 
+/// Atomically writes `content` to `target` with explicit POSIX `mode` (e.g. `0o644` for
+/// `launchd` plists), refusing symlinks at target, fsyncing temp + parent directory, and cleaning
+/// up the temp file on error. Does not require the parent directory to be `0700`.
+pub fn write_atomic_mode(
+    target: &Path,
+    content: &[u8],
+    mode: u32,
+) -> Result<FileFingerprint, ConfigError> {
+    write_atomic_with_mode(target, content, mode)
+}
+
 /// Atomically writes `content` to `target` assuming the caller already holds [`DirFlock`] on
 /// `target`'s parent directory.
 pub(crate) fn write_atomic_secure_locked(
     target: &Path,
     content: &[u8],
+) -> Result<FileFingerprint, ConfigError> {
+    write_atomic_with_mode(target, content, 0o600)
+}
+
+fn write_atomic_with_mode(
+    target: &Path,
+    content: &[u8],
+    mode: u32,
 ) -> Result<FileFingerprint, ConfigError> {
     validate_no_traversal(target)?;
     if content.len() > MAX_CONFIG_FILE_BYTES {
@@ -496,12 +546,12 @@ pub(crate) fn write_atomic_secure_locked(
     let tmp_path = parent.join(tmp_name);
     let c_tmp = path_to_cstring(&tmp_path)?;
 
-    // SAFETY: `c_tmp` is NUL-terminated; O_CREAT | O_EXCL | O_NOFOLLOW guarantees a fresh 0600 file.
+    // SAFETY: `c_tmp` is NUL-terminated; O_CREAT | O_EXCL | O_NOFOLLOW guarantees a fresh file.
     let raw_fd = unsafe {
         libc::open(
             c_tmp.as_ptr(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
+            mode as libc::c_uint,
         )
     };
     if raw_fd < 0 {
@@ -514,9 +564,9 @@ pub(crate) fn write_atomic_secure_locked(
     let mut guard = TempFileGuard::new(tmp_path.clone());
     // SAFETY: `raw_fd` is newly created and owned here.
     let mut file = unsafe { File::from_raw_fd(raw_fd) };
-    // Enforce exact 0600 regardless of process umask.
+    // Enforce exact mode regardless of process umask.
     // SAFETY: `file.as_raw_fd()` is valid.
-    if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+    if unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } != 0 {
         return Err(ConfigError::Io {
             path: tmp_path,
             source: std::io::Error::last_os_error(),
@@ -566,4 +616,42 @@ pub(crate) fn write_atomic_secure_locked(
         mtime_nsec: meta.mtime_nsec(),
         blake3: *blake3::hash(content).as_bytes(),
     })
+}
+
+#[cfg(test)]
+mod lock_and_atomic_tests {
+    use super::*;
+
+    #[test]
+    fn try_acquire_named_enforces_exclusive_nonblocking_lock() {
+        let dir = std::env::temp_dir().join(format!("owo-flock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let first = DirFlock::try_acquire_named(&dir, ".test.lock");
+        assert!(first.is_ok());
+        let second = DirFlock::try_acquire_named(&dir, ".test.lock");
+        assert!(second.is_err());
+        drop(first);
+        let third = DirFlock::try_acquire_named(&dir, ".test.lock");
+        assert!(third.is_ok());
+        drop(third);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_mode_applies_mode_and_refuses_symlink() {
+        let dir = std::env::temp_dir().join(format!("owo-mode-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let target = dir.join("agent.plist");
+        let res = write_atomic_mode(&target, b"<plist/>", 0o644);
+        assert!(res.is_ok());
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            assert_eq!(meta.mode() & 0o777, 0o644);
+        }
+        let link = dir.join("link.plist");
+        let _ = std::os::unix::fs::symlink(&target, &link);
+        let sym_res = write_atomic_mode(&link, b"<plist/>", 0o644);
+        assert!(matches!(sym_res, Err(ConfigError::SymlinkRefused(_))));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

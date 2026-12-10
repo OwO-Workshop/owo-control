@@ -28,7 +28,7 @@ pub use export::{ExportFormat, build_env_map, format_env_exports, shell_single_q
 pub use fs_sec::{
     DirFlock, FileFingerprint, MAX_CONFIG_FILE_BYTES, current_euid, ensure_secure_dir,
     open_secure_read, read_secure_string, tighten_dir_permissions, tighten_file_permissions,
-    verify_dir_permissions, write_atomic_secure,
+    verify_dir_permissions, write_atomic_mode, write_atomic_secure,
 };
 pub use helper::{
     ALLOWED_HELPER_BUILTINS, HELPER_ACTIONS_FILENAME, HELPER_HOTKEYS_FILENAME, HelperActionEntry,

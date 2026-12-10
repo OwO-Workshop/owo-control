@@ -1,18 +1,20 @@
 //! `launchd` socket activation (`launch_activate_socket`) and non-`launchd` self-bound fallback.
 
 use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use owo_config::{ConfigError, DirFlock};
 use owo_ctl::{
     CtlError, DEFAULT_LOCK_NAME, MAX_SUN_PATH_BYTES, darwin_user_temp_dir, ensure_socket_dir,
     validate_socket_path, verify_socket_dir, verify_socket_file,
 };
+use owo_ipc::IpcError;
 
 /// Canonical `launchd` socket key for `owod.sock` (`OWOD.md` §2.1).
 pub const LAUNCHD_CTL_SOCKET_NAME: &str = "OwoCtlSocket";
@@ -32,7 +34,7 @@ pub struct ManagedSocket {
     path: Option<PathBuf>,
     owns_socket_file: bool,
     bound_ino: Option<u64>,
-    _lock_file: Option<File>,
+    _lock_file: Option<DirFlock>,
 }
 
 impl ManagedSocket {
@@ -91,7 +93,18 @@ impl ManagedSocket {
         ensure_socket_dir(parent)?;
 
         let lock_file = match lock_name {
-            Some(name) => Some(acquire_exclusive_lock(&parent.join(name))?),
+            Some(name) => Some(DirFlock::try_acquire_named(parent, name).map_err(
+                |err| match err {
+                    ConfigError::SymlinkRefused(p) => CtlError::SymlinkRefused(p),
+                    ConfigError::Io { path, source } => {
+                        CtlError::io(format!("flock {}", path.display()), source)
+                    }
+                    other => CtlError::InvalidPath {
+                        path: parent.join(name).display().to_string(),
+                        reason: other.to_string(),
+                    },
+                },
+            )?),
             None => None,
         };
 
@@ -182,87 +195,32 @@ pub fn resolve_ui_socket_path(ctl_socket_path: &Path) -> Result<PathBuf, CtlErro
     })
 }
 
-/// Adopts `OwoCtlSocket` and `OwoUiSocket` from `launchd` via `launch_activate_socket` (`OWOD.md` §2.2).
-#[cfg(target_os = "macos")]
+/// Adopts `OwoCtlSocket` and `OwoUiSocket` from `launchd` via `owo_ipc::activate_launchd_socket`
+/// (`OWOD.md` §2.2).
 pub fn adopt_launchd_sockets(
     ctl_path: Option<PathBuf>,
     ui_path: Option<PathBuf>,
 ) -> Result<(ManagedSocket, Option<ManagedSocket>), CtlError> {
-    let ctl_fd = activate_single_launchd_socket(LAUNCHD_CTL_SOCKET_NAME)?;
-    // SAFETY: `ctl_fd` is a valid newly adopted socket FD from `launch_activate_socket`.
-    let ctl_listener = unsafe { UnixListener::from_raw_fd(ctl_fd) };
+    let ctl_listener = owo_ipc::activate_launchd_socket(LAUNCHD_CTL_SOCKET_NAME)
+        .map_err(|err| map_launchd_ipc_err(LAUNCHD_CTL_SOCKET_NAME, err))?;
     let ctl_sock = ManagedSocket::from_inherited(ctl_listener, ctl_path)?;
 
-    let ui_sock = match activate_single_launchd_socket(LAUNCHD_UI_SOCKET_NAME) {
-        Ok(ui_fd) => {
-            // SAFETY: `ui_fd` is a valid newly adopted socket FD from `launch_activate_socket`.
-            let ui_listener = unsafe { UnixListener::from_raw_fd(ui_fd) };
-            Some(ManagedSocket::from_inherited(ui_listener, ui_path)?)
-        }
+    let ui_sock = match owo_ipc::activate_launchd_socket(LAUNCHD_UI_SOCKET_NAME) {
+        Ok(ui_listener) => Some(ManagedSocket::from_inherited(ui_listener, ui_path)?),
         Err(_) => None,
     };
 
     Ok((ctl_sock, ui_sock))
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn adopt_launchd_sockets(
-    _ctl_path: Option<PathBuf>,
-    _ui_path: Option<PathBuf>,
-) -> Result<(ManagedSocket, Option<ManagedSocket>), CtlError> {
-    Err(CtlError::PeerAuth(
-        "launchd socket activation is only supported on macOS".into(),
-    ))
-}
-
-#[cfg(target_os = "macos")]
-fn activate_single_launchd_socket(name: &str) -> Result<RawFd, CtlError> {
-    unsafe extern "C" {
-        fn launch_activate_socket(
-            name: *const libc::c_char,
-            fds: *mut *mut libc::c_int,
-            cnt: *mut usize,
-        ) -> libc::c_int;
-    }
-
-    let c_name = CString::new(name).map_err(|_| CtlError::InvalidPath {
-        path: name.to_owned(),
-        reason: "launchd socket name contains NUL".into(),
-    })?;
-    let mut fds_ptr: *mut libc::c_int = std::ptr::null_mut();
-    let mut cnt: usize = 0;
-
-    // SAFETY: `c_name` is NUL-terminated; `fds_ptr` and `cnt` are valid out-pointers.
-    let rc = unsafe { launch_activate_socket(c_name.as_ptr(), &mut fds_ptr, &mut cnt) };
-    if rc != 0 {
-        return Err(CtlError::io(
-            format!("launch_activate_socket({name})"),
-            std::io::Error::from_raw_os_error(rc),
-        ));
-    }
-    if fds_ptr.is_null() || cnt == 0 {
-        if !fds_ptr.is_null() {
-            // SAFETY: `fds_ptr` was allocated by `launch_activate_socket` and must be freed with `free`.
-            unsafe { libc::free(fds_ptr.cast::<libc::c_void>()) };
+fn map_launchd_ipc_err(name: &str, err: IpcError) -> CtlError {
+    match err {
+        IpcError::Io { source, .. } => {
+            CtlError::io(format!("launch_activate_socket({name})"), source)
         }
-        return Err(CtlError::InvalidPath {
-            path: name.to_owned(),
-            reason: "launch_activate_socket returned zero file descriptors".into(),
-        });
+        IpcError::InvalidPath { path, reason } => CtlError::InvalidPath { path, reason },
+        other => CtlError::PeerAuth(other.to_string()),
     }
-
-    // SAFETY: `fds_ptr` points to `cnt >= 1` valid `c_int` descriptors allocated by libSystem.
-    let adopted = unsafe {
-        let slice = std::slice::from_raw_parts(fds_ptr, cnt);
-        let first = slice[0];
-        for &extra in &slice[1..] {
-            libc::close(extra);
-        }
-        libc::free(fds_ptr.cast::<libc::c_void>());
-        first
-    };
-
-    Ok(adopted)
 }
 
 /// Binds both `owod.sock` (under `.owod.lock`) and `ui.sock` in self-bound fallback mode.
@@ -311,39 +269,6 @@ pub fn set_nonblock_cloexec(fd: RawFd) -> Result<(), CtlError> {
         ));
     }
     Ok(())
-}
-
-fn acquire_exclusive_lock(lock_path: &Path) -> Result<File, CtlError> {
-    match fs::symlink_metadata(lock_path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(CtlError::SymlinkRefused(lock_path.to_path_buf()));
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(CtlError::io(format!("lstat {}", lock_path.display()), err));
-        }
-    }
-
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .mode(0o600)
-        .open(lock_path)
-        .map_err(|e| CtlError::io(format!("open {}", lock_path.display()), e))?;
-
-    // SAFETY: `file.as_raw_fd()` is a valid open file descriptor.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        return Err(CtlError::io(
-            format!("flock(LOCK_EX|LOCK_NB) {}", lock_path.display()),
-            std::io::Error::last_os_error(),
-        ));
-    }
-    let _ = fs::set_permissions(lock_path, fs::Permissions::from_mode(0o600));
-    Ok(file)
 }
 
 /// Opens a directory FD with `O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` for `EVFILT_VNODE`.

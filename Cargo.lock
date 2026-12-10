@@ -180,6 +180,7 @@ dependencies = [
  "owo-cli",
  "owo-config",
  "owo-ctl",
+ "owo-ipc",
  "serde",
  "serde_json",
  "toml_edit",

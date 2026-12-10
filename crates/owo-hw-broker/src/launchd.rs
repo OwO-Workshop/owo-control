@@ -1,20 +1,11 @@
 //! macOS `launchd` socket-activated LaunchAgent management (`~/Library/LaunchAgents`,
 //! `Sockets` activation with `SockPathMode=384`, logs under `~/Library/Logs/owo`) for `owo-hw-broker`.
 
-use std::ffi::CString;
-use std::fs::{self, File};
-use std::io::Write;
-#[cfg(target_os = "macos")]
-use std::os::fd::RawFd;
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
-#[cfg(target_os = "macos")]
-use std::os::unix::net::UnixListener;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use owo_config::ensure_secure_dir;
+use owo_config::{ConfigError, ensure_secure_dir, write_atomic_mode};
 use owo_ipc::UnixIpcListener;
 
 use crate::error::BrokerError;
@@ -28,8 +19,6 @@ pub const LAUNCHD_BROKER_SOCKET_NAME: &str = "OwoHwBrokerSocket";
 /// Checked-in LaunchAgent plist template bundled at compile time.
 const LAUNCH_AGENT_PLIST_TEMPLATE: &str =
     include_str!("../../../launchd/dev.constdecimalserrno.owo-hw-broker.plist");
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Resolved host paths for the user's `owo-hw-broker` LaunchAgent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,70 +148,18 @@ fn ensure_launch_agents_dir(dir: &Path) -> Result<(), BrokerError> {
     Ok(())
 }
 
-/// Atomically writes the LaunchAgent plist (`0644`, refusing symlinks at target).
+/// Atomically writes the LaunchAgent plist (`0644`, refusing symlinks at target) via `owo-config`.
 fn write_plist_atomic(plist_path: &Path, contents: &str) -> Result<(), BrokerError> {
-    if let Ok(meta) = fs::symlink_metadata(plist_path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(BrokerError::InvalidArg(format!(
-            "refusing to overwrite symlink plist: {}",
-            plist_path.display()
-        )));
-    }
-    let parent = plist_path.parent().ok_or_else(|| {
-        BrokerError::InvalidArg(format!("invalid plist path: {}", plist_path.display()))
-    })?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(
-        ".{LAUNCH_AGENT_LABEL}.{}.{seq}.tmp",
-        std::process::id()
-    ));
-    let c_tmp = CString::new(tmp_path.as_os_str().as_bytes())
-        .map_err(|_| BrokerError::InvalidArg("plist temp path contains NUL byte".into()))?;
-    // SAFETY: `c_tmp` is a valid NUL-terminated C string; `O_CREAT | O_EXCL | O_NOFOLLOW` refuses symlinks.
-    let raw_fd = unsafe {
-        libc::open(
-            c_tmp.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o644 as libc::c_uint,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(BrokerError::Io {
-            path: tmp_path,
-            source: std::io::Error::last_os_error(),
-        });
-    }
-    // SAFETY: `raw_fd` is a newly opened, valid file descriptor owned by `file`.
-    let mut file = unsafe { File::from_raw_fd(raw_fd) };
-    // SAFETY: `file.as_raw_fd()` is valid; enforce 0644 regardless of process umask.
-    let chmod_rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o644) };
-    if chmod_rc != 0 {
-        let source = std::io::Error::last_os_error();
-        let _ = fs::remove_file(&tmp_path);
-        return Err(BrokerError::Io {
-            path: tmp_path,
-            source,
-        });
-    }
-    if let Err(source) = file
-        .write_all(contents.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(BrokerError::Io {
-            path: tmp_path,
-            source,
-        });
-    }
-    fs::rename(&tmp_path, plist_path).map_err(|source| {
-        let _ = fs::remove_file(&tmp_path);
-        BrokerError::Io {
-            path: plist_path.to_path_buf(),
-            source,
-        }
-    })?;
-    Ok(())
+    write_atomic_mode(plist_path, contents.as_bytes(), 0o644)
+        .map(|_| ())
+        .map_err(|err| match err {
+            ConfigError::SymlinkRefused(p) => BrokerError::InvalidArg(format!(
+                "refusing to overwrite symlink plist: {}",
+                p.display()
+            )),
+            ConfigError::Io { path, source } => BrokerError::Io { path, source },
+            other => BrokerError::InvalidArg(other.to_string()),
+        })
 }
 
 /// Installs the `dev.constdecimalserrno.owo-hw-broker` LaunchAgent plist, creates
@@ -287,64 +224,8 @@ pub fn uninstall_launch_agent(
     }
 }
 
-/// Adopts the `launchd`-managed `OwoHwBrokerSocket` FD via `launch_activate_socket`.
-#[cfg(target_os = "macos")]
+/// Adopts the `launchd`-managed `OwoHwBrokerSocket` FD via `owo_ipc::activate_launchd_socket`.
 pub fn adopt_launchd_socket(socket_path: PathBuf) -> Result<UnixIpcListener, BrokerError> {
-    let fd = activate_single_launchd_socket(LAUNCHD_BROKER_SOCKET_NAME)?;
-    // SAFETY: `fd` is a newly adopted listening socket descriptor from `launch_activate_socket`.
-    let listener = unsafe { UnixListener::from_raw_fd(fd) };
+    let listener = owo_ipc::activate_launchd_socket(LAUNCHD_BROKER_SOCKET_NAME)?;
     Ok(UnixIpcListener::from_inherited(listener, socket_path)?)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn adopt_launchd_socket(_socket_path: PathBuf) -> Result<UnixIpcListener, BrokerError> {
-    Err(BrokerError::Transport(
-        "launchd socket activation is only supported on macOS".into(),
-    ))
-}
-
-#[cfg(target_os = "macos")]
-fn activate_single_launchd_socket(name: &str) -> Result<RawFd, BrokerError> {
-    unsafe extern "C" {
-        fn launch_activate_socket(
-            name: *const libc::c_char,
-            fds: *mut *mut libc::c_int,
-            cnt: *mut usize,
-        ) -> libc::c_int;
-    }
-
-    let c_name = CString::new(name)
-        .map_err(|_| BrokerError::InvalidArg("launchd socket name contains NUL byte".into()))?;
-    let mut fds_ptr: *mut libc::c_int = std::ptr::null_mut();
-    let mut cnt: usize = 0;
-
-    // SAFETY: `c_name` is NUL-terminated; `fds_ptr` and `cnt` are valid out-pointers.
-    let rc = unsafe { launch_activate_socket(c_name.as_ptr(), &mut fds_ptr, &mut cnt) };
-    if rc != 0 {
-        return Err(BrokerError::Io {
-            path: PathBuf::from(name),
-            source: std::io::Error::from_raw_os_error(rc),
-        });
-    }
-    if fds_ptr.is_null() || cnt == 0 {
-        if !fds_ptr.is_null() {
-            // SAFETY: `fds_ptr` was allocated by `launch_activate_socket` and must be freed with `free`.
-            unsafe { libc::free(fds_ptr.cast::<libc::c_void>()) };
-        }
-        return Err(BrokerError::Transport(format!(
-            "launch_activate_socket({name}) returned zero file descriptors"
-        )));
-    }
-
-    // SAFETY: `fds_ptr` points to `cnt >= 1` valid descriptors allocated by libSystem.
-    let adopted = unsafe {
-        let slice = std::slice::from_raw_parts(fds_ptr, cnt);
-        let first = slice[0];
-        for &extra in &slice[1..] {
-            libc::close(extra);
-        }
-        libc::free(fds_ptr.cast::<libc::c_void>());
-        first
-    };
-    Ok(adopted)
 }
