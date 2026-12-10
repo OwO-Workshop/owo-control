@@ -1,6 +1,6 @@
 {
-  "protocol": "owo-ctl/v1",
-  "description": "Golden invalid and adversarial owo-ctl/v1 wire/schema conformance vectors.",
+  "protocol": "owo-ctl/2.0.0",
+  "description": "Golden invalid and adversarial owo-ctl SemVer 2.0.0 wire/schema conformance vectors.",
   "vectors": [
     {
       "id": "wire_zero_length",
@@ -403,50 +403,6 @@
       "expected_error": "SCHEMA_VIOLATION"
     },
     {
-      "id": "schema_abilities_command_unknown_field",
-      "kind": "schema",
-      "description": "CommandSpec with unknown field rejected by additionalProperties: false and deny_unknown_fields",
-      "payload_schema": "abilities.schema.json#/$defs/abilitiesGetResult",
-      "payload_field": "result",
-      "envelope": {
-        "type": "res",
-        "id": 29,
-        "ok": true,
-        "result": {
-          "products": [
-            {
-              "service_id": "print",
-              "version": "0.2.0",
-              "online": true,
-              "capabilities": [
-                "commands"
-              ],
-              "abilities": {
-                "commands": [
-                  {
-                    "name": "print.slice_model",
-                    "description": "Slice model.",
-                    "input_schema": {
-                      "type": "object"
-                    },
-                    "output_schema": {
-                      "type": "object"
-                    },
-                    "risk_tier": "read_only",
-                    "requires_approval": false,
-                    "cli_alias": "sm"
-                  }
-                ],
-                "events": [],
-                "surfaces": []
-              }
-            }
-          ]
-        }
-      },
-      "expected_error": "SCHEMA_VIOLATION"
-    },
-    {
       "id": "schema_command_invoke_invalid_name",
       "kind": "schema",
       "description": "command.invoke with un-namespaced command rejected",
@@ -631,6 +587,101 @@
         }
       },
       "expected_error": "FRAME_TOO_LARGE"
+    },
+    {
+      "id": "schema_envelope_unknown_field",
+      "kind": "schema",
+      "description": "Security-critical Envelope rejects unknown fields via additionalProperties: false and deny_unknown_fields",
+      "envelope": {
+        "type": "ping",
+        "ts_ms": 1765225215000,
+        "smuggled_header": true
+      },
+      "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_error_unknown_field",
+      "kind": "schema",
+      "description": "Security-critical ErrorObject rejects unknown fields via additionalProperties: false and deny_unknown_fields",
+      "payload_schema": "error.schema.json",
+      "payload_field": "error",
+      "envelope": {
+        "type": "res",
+        "id": 1,
+        "ok": false,
+        "error": {
+          "code": "UNSUPPORTED_VERSION",
+          "message": "incompatible",
+          "smuggled_field": "nope"
+        }
+      },
+      "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_command_invoke_unknown_field",
+      "kind": "schema",
+      "description": "Security-critical CommandInvokeParams rejects unknown fields via additionalProperties: false and deny_unknown_fields",
+      "payload_schema": "command.schema.json#/$defs/commandInvokeParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 29,
+        "method": "command.invoke",
+        "params": {
+          "command": "print.slice_model",
+          "arguments": {},
+          "bypass_approval": true
+        }
+      },
+      "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_hello_leading_zero_semver",
+      "kind": "schema",
+      "description": "HelloParams with leading-zero SemVer '02.0.0' rejected",
+      "payload_schema": "hello.schema.json#/$defs/helloParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 1,
+        "method": "hello",
+        "params": {
+          "protocol": "owo-ctl",
+          "protocol_version": "02.0.0",
+          "min_protocol_version": "2.0.0",
+          "role": "client",
+          "client": {
+            "version": "0.1.0",
+            "pid": 100,
+            "instance_id": "cli-100"
+          }
+        }
+      },
+      "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_hello_prerelease_semver",
+      "kind": "schema",
+      "description": "HelloParams with pre-release suffix '2.0.0-alpha.1' rejected",
+      "payload_schema": "hello.schema.json#/$defs/helloParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 1,
+        "method": "hello",
+        "params": {
+          "protocol": "owo-ctl",
+          "protocol_version": "2.0.0-alpha.1",
+          "min_protocol_version": "2.0.0",
+          "role": "client",
+          "client": {
+            "version": "0.1.0",
+            "pid": 100,
+            "instance_id": "cli-100"
+          }
+        }
+      },
+      "expected_error": "SCHEMA_VIOLATION"
     }
   ]
 }

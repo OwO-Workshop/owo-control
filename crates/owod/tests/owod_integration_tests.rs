@@ -93,7 +93,8 @@ fn send_hello(
     let params = owo_ctl::HelloParams {
         protocol: owo_ctl::PROTOCOL_NAME.into(),
         protocol_version: owo_ctl::PROTOCOL_VERSION,
-        min_version: owo_ctl::PROTOCOL_VERSION,
+        min_protocol_version: owo_ctl::MIN_PROTOCOL_VERSION,
+        spec_version: None,
         role,
         client: ClientIdentity {
             service_id: service_id.map(str::to_owned),

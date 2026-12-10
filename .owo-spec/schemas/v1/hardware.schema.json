@@ -108,6 +108,44 @@
           "default": 0
         }
       }
+    },
+    "viewer": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional defaults for owo ui hardware/viewer (runtime declarative state conforms to hardware-viewer-state.schema.json / ViewerStateV1).",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "default_mode": {
+          "type": "string",
+          "enum": ["3d", "schematic", "split"],
+          "default": "3d"
+        },
+        "screenshot_cache_dir": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^~/Library/Caches/owo/hardware/viewer-screenshots(?:/[A-Za-z0-9._-]+)*$",
+          "not": {
+            "pattern": "(^|/)\\.\\.(/|$)|\\u0000|//"
+          },
+          "default": "~/Library/Caches/owo/hardware/viewer-screenshots",
+          "description": "0700 local cache directory where hardware.viewer_capture_screenshot writes 0600 PNG files (path-only IPC per SPEC.md §7)."
+        },
+        "max_cached_screenshots": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256,
+          "default": 32
+        }
+      }
+    }
+  },
+  "$defs": {
+    "viewer_state_v1": {
+      "$ref": "hardware-viewer-state.schema.json"
     }
   }
 }

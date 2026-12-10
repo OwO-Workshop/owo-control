@@ -926,6 +926,10 @@ mod tests {
             version: "0.2.0".into(),
             online: false,
             pid: None,
+            protocol_version: None,
+            negotiated_protocol_version: None,
+            transport: None,
+            protocol_compat: None,
             capabilities: vec![],
             abilities: AbilityManifest {
                 commands: vec![spec.clone()],

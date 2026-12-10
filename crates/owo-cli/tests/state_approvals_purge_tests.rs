@@ -99,7 +99,22 @@ fn spawn_mock_owod(
                             "hello" => {
                                 let mut res = Map::new();
                                 res.insert("protocol".into(), json!(PROTOCOL_NAME));
-                                res.insert("negotiated_version".into(), json!(PROTOCOL_VERSION));
+                                res.insert(
+                                    "negotiated_protocol_version".into(),
+                                    json!(PROTOCOL_VERSION),
+                                );
+                                res.insert(
+                                    "server_protocol_version".into(),
+                                    json!(PROTOCOL_VERSION),
+                                );
+                                res.insert(
+                                    "server_min_protocol_version".into(),
+                                    json!(owo_ctl::MIN_PROTOCOL_VERSION),
+                                );
+                                res.insert(
+                                    "protocol_compat".into(),
+                                    json!(owo_ctl::ProtocolCompat::Current),
+                                );
                                 res.insert(
                                     "daemon_version".into(),
                                     json!(env!("CARGO_PKG_VERSION")),

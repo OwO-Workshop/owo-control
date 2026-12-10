@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::version::UnsupportedVersionData;
+
 /// Canonical stable `owo-ctl/v1` error codes matching `protocols/owo-ctl/v1/schemas/error.schema.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -162,12 +164,7 @@ pub enum CtlError {
     /// Peer sent a non-`hello` frame before completing the mandatory handshake.
     HandshakeRequired,
     /// Protocol version negotiation failed.
-    UnsupportedVersion {
-        client_version: u32,
-        client_min: u32,
-        server_version: u32,
-        server_min: u32,
-    },
+    UnsupportedVersion(UnsupportedVersionData),
     /// Schema or parameter validation failure.
     InvalidParams(String),
     /// Socket path failed validation (`SUN_LEN`, NUL/control bytes, or `..` traversal).
@@ -240,7 +237,11 @@ impl CtlError {
             }
             msg.truncate(end);
         }
-        ErrorObject::new(self.error_code(), msg).with_retryable(retryable)
+        let mut obj = ErrorObject::new(self.error_code(), msg).with_retryable(retryable);
+        if let Self::UnsupportedVersion(data) = self {
+            obj = obj.with_data(data.to_json_map());
+        }
+        obj
     }
 
     /// Wraps an `std::io::Error` with context.
@@ -267,14 +268,10 @@ impl fmt::Display for CtlError {
             Self::HandshakeRequired => {
                 write!(f, "HANDSHAKE_REQUIRED: hello must be the first frame")
             }
-            Self::UnsupportedVersion {
-                client_version,
-                client_min,
-                server_version,
-                server_min,
-            } => write!(
+            Self::UnsupportedVersion(data) => write!(
                 f,
-                "UNSUPPORTED_VERSION: client {client_min}..={client_version} incompatible with server {server_min}..={server_version}"
+                "UNSUPPORTED_VERSION: client {} incompatible with server {}..={} (upgrade: {})",
+                data.client_version, data.server_min_version, data.server_version, data.upgrade_cmd
             ),
             Self::InvalidParams(msg) => write!(f, "INVALID_PARAMS: {msg}"),
             Self::InvalidPath { path, reason } => {

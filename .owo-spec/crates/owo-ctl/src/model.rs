@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{CtlError, ErrorObject, is_valid_approval_id};
+use crate::version::{
+    ProtocolCompat, ProtocolTransport, ProtocolVersion, is_valid_semver_or_legacy,
+};
 use crate::{
     MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, MAX_SUN_PATH_BYTES,
     PROTOCOL_NAME,
@@ -472,7 +475,6 @@ pub enum PeerRole {
 
 /// Client identity metadata carried in `hello` params.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ClientIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_id: Option<String>,
@@ -483,11 +485,12 @@ pub struct ClientIdentity {
 
 /// Mandatory frame #1 `hello` request params (`hello.schema.json#/$defs/helloParams`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HelloParams {
     pub protocol: String,
-    pub protocol_version: u32,
-    pub min_version: u32,
+    pub protocol_version: ProtocolVersion,
+    pub min_protocol_version: ProtocolVersion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_version: Option<String>,
     #[serde(default = "default_max_frame_bytes")]
     pub max_frame_bytes: u32,
     pub role: PeerRole,
@@ -499,7 +502,7 @@ pub struct HelloParams {
 /// Alias matching the issue/spec short name `Hello`.
 pub type Hello = HelloParams;
 
-const fn default_max_frame_bytes() -> u32 {
+pub(crate) const fn default_max_frame_bytes() -> u32 {
     MAX_FRAME_BYTES as u32
 }
 
@@ -512,14 +515,16 @@ impl HelloParams {
                 self.protocol
             )));
         }
-        if self.protocol_version < 1 || self.min_version < 1 {
+        if self.min_protocol_version > self.protocol_version {
             return Err(CtlError::InvalidParams(
-                "protocol_version and min_version must be >= 1".into(),
+                "min_protocol_version must be <= protocol_version".into(),
             ));
         }
-        if self.min_version > self.protocol_version {
+        if let Some(ref sv) = self.spec_version
+            && (sv.is_empty() || sv.len() > 64)
+        {
             return Err(CtlError::InvalidParams(
-                "min_version must be <= protocol_version".into(),
+                "spec_version length must be 1..=64".into(),
             ));
         }
         if self.max_frame_bytes < MIN_NEGOTIATED_FRAME_BYTES
@@ -561,7 +566,6 @@ impl HelloParams {
 
 /// Authoritative daemon state snapshot returned inside `hello` responses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HelloSnapshot {
     pub theme_preset: ThemePreset,
     pub config_rev: u64,
@@ -569,10 +573,13 @@ pub struct HelloSnapshot {
 
 /// `hello` response result (`hello.schema.json#/$defs/helloResult`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HelloResult {
     pub protocol: String,
-    pub negotiated_version: u32,
+    pub negotiated_protocol_version: ProtocolVersion,
+    pub server_protocol_version: ProtocolVersion,
+    pub server_min_protocol_version: ProtocolVersion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_compat: Option<ProtocolCompat>,
     pub daemon_version: String,
     pub session_id: String,
     pub max_frame_bytes: u32,
@@ -591,10 +598,21 @@ impl HelloResult {
                 self.protocol
             )));
         }
-        if self.negotiated_version != 1 {
+        if self.server_min_protocol_version > self.server_protocol_version {
+            return Err(CtlError::InvalidParams(
+                "server_min_protocol_version must be <= server_protocol_version".into(),
+            ));
+        }
+        if self.negotiated_protocol_version.major != self.server_protocol_version.major
+            || self.negotiated_protocol_version < self.server_min_protocol_version
+            || self.negotiated_protocol_version > self.server_protocol_version
+        {
             return Err(CtlError::InvalidParams(format!(
-                "helloResult.negotiated_version must be 1, got {}",
-                self.negotiated_version
+                "negotiated_protocol_version {} outside server range {}..={} (major {})",
+                self.negotiated_protocol_version,
+                self.server_min_protocol_version,
+                self.server_protocol_version,
+                self.server_protocol_version.major
             )));
         }
         if self.daemon_version.is_empty() || self.daemon_version.len() > 64 {
@@ -656,7 +674,6 @@ pub enum RiskTier {
 
 /// Specification of a single command in a product's `AbilityManifest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CommandSpec {
     pub name: String,
     pub description: String,
@@ -668,7 +685,6 @@ pub struct CommandSpec {
 
 /// Specification of an event topic in a product's `AbilityManifest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EventSpec {
     pub topic: String,
     pub description: String,
@@ -678,7 +694,6 @@ pub struct EventSpec {
 
 /// Specification of a UI surface in a product's `AbilityManifest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SurfaceSpec {
     pub surface: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -689,7 +704,6 @@ pub struct SurfaceSpec {
 
 /// Live Ability Manifest advertised by each OwO product (`abilities.schema.json`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AbilityManifest {
     pub commands: Vec<CommandSpec>,
     pub events: Vec<EventSpec>,
@@ -779,7 +793,6 @@ impl AbilityManifest {
 
 /// Product `register` request params (`hello.schema.json#/$defs/registerParams`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RegisterParams {
     pub service_id: String,
     pub version: String,
@@ -818,7 +831,6 @@ impl RegisterParams {
 
 /// Product `register` response result (`hello.schema.json#/$defs/registerResult`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RegisterResult {
     pub registered: bool,
     pub service_id: String,
@@ -854,13 +866,20 @@ impl AbilitiesGetParams {
 
 /// Single product record inside `abilities.get` responses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProductAbilitiesRecord {
     pub service_id: String,
     pub version: String,
     pub online: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negotiated_protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<ProtocolTransport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_compat: Option<ProtocolCompat>,
     pub capabilities: Vec<String>,
     pub abilities: AbilityManifest,
 }
@@ -887,6 +906,22 @@ impl ProductAbilitiesRecord {
                 self.service_id
             )));
         }
+        if let Some(ref pv) = self.protocol_version
+            && !is_valid_semver_or_legacy(pv)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "product '{}' invalid protocol_version '{pv}'",
+                self.service_id
+            )));
+        }
+        if let Some(ref npv) = self.negotiated_protocol_version
+            && !is_valid_semver_or_legacy(npv)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "product '{}' invalid negotiated_protocol_version '{npv}'",
+                self.service_id
+            )));
+        }
         if self.capabilities.len() > 64 {
             return Err(CtlError::InvalidParams(format!(
                 "product '{}' capabilities exceeds maxItems 64",
@@ -899,7 +934,6 @@ impl ProductAbilitiesRecord {
 
 /// `abilities.get` response result (`abilities.schema.json#/$defs/abilitiesGetResult`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AbilitiesGetResult {
     pub products: Vec<ProductAbilitiesRecord>,
 }
@@ -1018,7 +1052,6 @@ pub enum FleetHealthStatus {
 
 /// Subsystem health detail inside `health.report` and `health.get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SubsystemHealth {
     pub name: String,
     pub status: ServiceHealthStatus,
@@ -1028,7 +1061,6 @@ pub struct SubsystemHealth {
 
 /// Last error record inside `health.report` and `health.get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LastError {
     pub code: String,
     pub message: String,
@@ -1037,7 +1069,6 @@ pub struct LastError {
 
 /// `health.report` notification params (`health.schema.json#/$defs/healthReportParams`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HealthReportParams {
     pub service_id: String,
     pub status: ServiceHealthStatus,
@@ -1099,11 +1130,18 @@ impl HealthGetParams {
 
 /// Per-service entry in `health.get` responses (`health.schema.json#/$defs/fleetHealthEntry`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FleetHealthEntry {
     pub service_id: String,
     pub status: FleetHealthStatus,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negotiated_protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<ProtocolTransport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_compat: Option<ProtocolCompat>,
     pub uptime_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heartbeat_age_ms: Option<u64>,
@@ -1116,10 +1154,15 @@ pub struct FleetHealthEntry {
 
 /// `health.get` response result (`health.schema.json#/$defs/healthGetResult`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HealthGetResult {
     pub daemon_status: ServiceHealthStatus,
     pub daemon_uptime_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_protocol_version: Option<ProtocolVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_min_protocol_version: Option<ProtocolVersion>,
     pub services: Vec<FleetHealthEntry>,
 }
 

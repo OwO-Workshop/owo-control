@@ -74,6 +74,12 @@ pub struct ColdStartManifest {
 #[serde(deny_unknown_fields)]
 pub struct ComponentManifest {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_version: Option<String>,
     pub service_id: String,
     pub display_name: String,
     pub binary_path: String,
@@ -85,6 +91,10 @@ pub struct ComponentManifest {
     pub config_schema_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_surface: Option<UiSurfaceManifest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub csp_opt_in: Vec<String>,
+    #[serde(default)]
+    pub supports_mux_metal_stage: bool,
     #[serde(default)]
     pub default_policy_tier: PolicyTier,
     pub purge_metadata: PurgeMetadata,
@@ -323,6 +333,42 @@ pub fn parse_and_validate_manifest_json(
             file: file_label.to_string(),
             message: err.to_string(),
         })?;
+
+    if let Some(ref proto) = manifest.protocol_version
+        && parse_strict_semver(proto).is_none()
+    {
+        return Err(ConfigError::SchemaViolation {
+            file: file_label.to_string(),
+            json_path: "$.protocol_version".into(),
+            message: format!("invalid SemVer 2.0.0 protocol_version '{proto}'"),
+        });
+    }
+    if let Some(ref min_proto) = manifest.min_protocol_version
+        && parse_strict_semver(min_proto).is_none()
+    {
+        return Err(ConfigError::SchemaViolation {
+            file: file_label.to_string(),
+            json_path: "$.min_protocol_version".into(),
+            message: format!("invalid SemVer 2.0.0 min_protocol_version '{min_proto}'"),
+        });
+    }
+    if let (Some(proto), Some(min_proto)) = (
+        manifest
+            .protocol_version
+            .as_deref()
+            .and_then(parse_strict_semver),
+        manifest
+            .min_protocol_version
+            .as_deref()
+            .and_then(parse_strict_semver),
+    ) && min_proto > proto
+    {
+        return Err(ConfigError::SchemaViolation {
+            file: file_label.to_string(),
+            json_path: "$.min_protocol_version".into(),
+            message: "min_protocol_version must be <= protocol_version".into(),
+        });
+    }
 
     if !is_valid_component_id(&manifest.service_id) || is_reserved_core_name(&manifest.service_id) {
         return Err(ConfigError::SchemaViolation {
@@ -595,4 +641,28 @@ pub fn discover_component_manifests(require_signed: bool) -> Vec<DiscoveredManif
         &default_manifest_app_dirs(),
         require_signed,
     )
+}
+
+fn parse_strict_semver(raw: &str) -> Option<(u16, u16, u16)> {
+    if raw.is_empty() || raw.len() > 32 {
+        return None;
+    }
+    let mut parts = raw.split('.');
+    let major = parse_semver_part(parts.next()?)?;
+    let minor = parse_semver_part(parts.next()?)?;
+    let patch = parse_semver_part(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn parse_semver_part(part: &str) -> Option<u16> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        return None;
+    }
+    part.parse::<u16>().ok()
 }

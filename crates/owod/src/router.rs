@@ -13,16 +13,17 @@ use owo_config::{
 };
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, CallerOrigin, CommandInvokeParams, CommandSpec,
-    ConfigGetParams, ConfigGetResult, ErrorCode, ErrorObject, EventEmitParams,
+    ConfigGetParams, ConfigGetResult, CtlError, ErrorCode, ErrorObject, EventEmitParams,
     EventSubscribeParams, EventSubscribeResult, HealthGetParams, HealthGetResult,
     HealthReportParams, HelloParams, HelloResult, HelloSnapshot, HubDrainingReason,
-    MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, MAX_JSON_DEPTH, PeerRole, ProductAbilitiesRecord,
-    RegisterParams, RegisterResult, RiskTier, ServerConfig, ServiceHealthStatus, StateDeltaParams,
-    StateGetParams, StateGetResult, StatePublishParams, StateWatchParams, StateWatchResult,
-    ThemeSetParams, ThemeSetResult, UpdateApplyParams, UpdateCheckParams, UpdateDrainParams,
-    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,
-    UpdateStatusParams, VerifiedPeer, check_json_depth, is_valid_service_id, is_valid_state_key,
-    negotiate_hello,
+    LEGACY_V1_VERSION_STR, MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, MAX_JSON_DEPTH, PeerRole,
+    ProductAbilitiesRecord, ProtocolCompat, ProtocolTransport, ProtocolVersion, RegisterParams,
+    RegisterResult, RiskTier, ServerConfig, ServiceHealthStatus, StateDeltaParams, StateGetParams,
+    StateGetResult, StatePublishParams, StateWatchParams, StateWatchResult, ThemeSetParams,
+    ThemeSetResult, UnsupportedVersionData, UpdateApplyParams, UpdateCheckParams,
+    UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
+    UpdateReadinessParams, UpdateStatusParams, VerifiedPeer, check_json_depth, classify_compat,
+    is_valid_service_id, is_valid_state_key, negotiate_hello,
 };
 use serde_json::{Map, Value, json};
 
@@ -31,8 +32,8 @@ use crate::audit::{ApprovalState, AuditLog, enforce_no_secrets};
 use crate::auth::{classify_caller_origin, is_pty_descendant_blocked};
 use crate::limits::{EventCoalesceKey, PeerRateLimiter};
 use crate::state::{
-    AbilityCache, ConfigGeneration, ConnId, EventBus, HealthTable, Registry, StateTable,
-    StateWatchFilter, UpdateInventory, now_unix_ms,
+    AbilityCache, ConfigGeneration, ConnId, EventBus, HealthTable, PeerProtocolMeta, Registry,
+    StateTable, StateWatchFilter, UpdateInventory, now_unix_ms,
 };
 use crate::updater::UpdateOrchestrator;
 
@@ -85,6 +86,9 @@ pub enum RouteAction {
         origin: CallerOrigin,
         max_frame_bytes: usize,
         instance_id: Option<String>,
+        peer_protocol_version: String,
+        negotiated_protocol_version: String,
+        protocol_compat: ProtocolCompat,
     },
     /// Register PID for `EVFILT_PROC` `NOTE_EXIT` dead-peer reaping.
     WatchPid { conn_id: ConnId, pid: i32 },
@@ -107,6 +111,7 @@ pub struct HubRouter {
     pub updater: UpdateOrchestrator,
     pub config_store: LkgConfigStore,
     pub discovered_manifests: BTreeMap<String, DiscoveredManifest>,
+    pub peer_protocols: HashMap<ConnId, PeerProtocolMeta>,
     pub manifest_share_dirs: Vec<PathBuf>,
     pub manifest_app_dirs: Vec<PathBuf>,
     pub require_signed_manifests: bool,
@@ -192,6 +197,7 @@ impl HubRouter {
             updater: UpdateOrchestrator::default(),
             config_store,
             discovered_manifests,
+            peer_protocols: HashMap::new(),
             manifest_share_dirs,
             manifest_app_dirs,
             require_signed_manifests,
@@ -370,6 +376,7 @@ impl HubRouter {
     pub fn on_disconnect(&mut self, conn_id: ConnId) -> Vec<RouteAction> {
         self.events.remove_conn(conn_id);
         self.state_table.remove_conn(conn_id);
+        self.peer_protocols.remove(&conn_id);
         let mut actions = Vec::new();
         if let Some(svc) = self.registry.unregister_conn(conn_id) {
             self.health.remove(&svc);
@@ -669,6 +676,75 @@ impl HubRouter {
         }
     }
 
+    fn record_protocol_audit(
+        &mut self,
+        req_id: u64,
+        peer: &VerifiedPeer,
+        origin: &CallerOrigin,
+        incompatible: bool,
+        service_id: Option<&str>,
+    ) {
+        let (decision, approval_state, error_code) = if incompatible {
+            (
+                "protocol_incompatible",
+                ApprovalState::Denied,
+                Some(ErrorCode::UnsupportedVersion),
+            )
+        } else {
+            ("protocol_outdated", ApprovalState::Direct, None)
+        };
+        self.audit.record(AuditLog::build_entry(
+            now_unix_ms(),
+            Some(req_id),
+            "hello",
+            service_id.map(str::to_owned),
+            None,
+            peer.pid,
+            peer.pidversion,
+            peer.code_signing
+                .as_ref()
+                .and_then(|c| c.signing_identifier.clone()),
+            origin,
+            decision,
+            approval_state,
+            0,
+            false,
+            error_code,
+            0,
+            None,
+        ));
+    }
+
+    fn build_unsupported_version_error(&self, data: &UnsupportedVersionData) -> ErrorObject {
+        let mut err_obj = CtlError::UnsupportedVersion(data.clone()).to_error_object();
+        let hint = format!(
+            "Run `{}` to align owo-ctl protocol version (client {} vs server {}..={}).",
+            data.upgrade_cmd, data.client_version, data.server_min_version, data.server_version
+        );
+        let mut map = err_obj.data.unwrap_or_default();
+        map.insert("upgrade_hint".into(), Value::String(hint));
+        err_obj.data = Some(map);
+        err_obj
+    }
+
+    fn reject_unsupported_version(
+        &mut self,
+        conn_id: ConnId,
+        req_id: u64,
+        peer: &VerifiedPeer,
+        service_id: Option<&str>,
+        data: UnsupportedVersionData,
+    ) -> Vec<RouteAction> {
+        let safe_service_id = service_id.filter(|s| is_valid_service_id(s));
+        self.record_protocol_audit(req_id, peer, &peer.origin, true, safe_service_id);
+        vec![RouteAction::ReplyErr {
+            conn_id,
+            req_id,
+            error: self.build_unsupported_version_error(&data),
+            close_after: true,
+        }]
+    }
+
     fn handle_hello(
         &mut self,
         conn_id: ConnId,
@@ -676,6 +752,72 @@ impl HubRouter {
         params_val: Value,
         peer: &VerifiedPeer,
     ) -> Vec<RouteAction> {
+        let claimed_service_id = params_val
+            .get("client")
+            .and_then(|c| c.get("service_id"))
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_service_id(s))
+            .map(str::to_owned);
+
+        // Fail closed on legacy integer v1 or malformed SemVer protocol_version strings with
+        // structured UNSUPPORTED_VERSION + audit entry.
+        if let Some(raw_pv) = params_val.get("protocol_version") {
+            match raw_pv {
+                Value::Number(num) => {
+                    let client_ver = if num.as_u64() == Some(1) {
+                        LEGACY_V1_VERSION_STR.to_owned()
+                    } else {
+                        num.to_string()
+                    };
+                    let data = UnsupportedVersionData::new(
+                        self.server_config.protocol_version.to_string(),
+                        self.server_config.min_protocol_version.to_string(),
+                        client_ver,
+                    );
+                    return self.reject_unsupported_version(
+                        conn_id,
+                        req_id,
+                        peer,
+                        claimed_service_id.as_deref(),
+                        data,
+                    );
+                }
+                Value::String(s) if ProtocolVersion::parse(s).is_err() => {
+                    let truncated: String = s.chars().take(64).collect();
+                    let data = UnsupportedVersionData::new(
+                        self.server_config.protocol_version.to_string(),
+                        self.server_config.min_protocol_version.to_string(),
+                        truncated,
+                    );
+                    return self.reject_unsupported_version(
+                        conn_id,
+                        req_id,
+                        peer,
+                        claimed_service_id.as_deref(),
+                        data,
+                    );
+                }
+                _ => {}
+            }
+        }
+        if let Some(Value::String(s)) = params_val.get("min_protocol_version")
+            && ProtocolVersion::parse(s).is_err()
+        {
+            let truncated: String = s.chars().take(64).collect();
+            let data = UnsupportedVersionData::new(
+                self.server_config.protocol_version.to_string(),
+                self.server_config.min_protocol_version.to_string(),
+                truncated,
+            );
+            return self.reject_unsupported_version(
+                conn_id,
+                req_id,
+                peer,
+                claimed_service_id.as_deref(),
+                data,
+            );
+        }
+
         let hello: HelloParams = match serde_json::from_value(params_val) {
             Ok(h) => h,
             Err(e) => {
@@ -699,6 +841,15 @@ impl HubRouter {
         let res: HelloResult =
             match negotiate_hello(&self.server_config, &hello, session_id, snapshot) {
                 Ok(r) => r,
+                Err(CtlError::UnsupportedVersion(data)) => {
+                    return self.reject_unsupported_version(
+                        conn_id,
+                        req_id,
+                        peer,
+                        hello.client.service_id.as_deref(),
+                        data,
+                    );
+                }
                 Err(err) => {
                     return vec![RouteAction::ReplyErr {
                         conn_id,
@@ -717,6 +868,31 @@ impl HubRouter {
             &hello.capabilities,
             &mux_pids,
         );
+        let compat = res.protocol_compat.unwrap_or(ProtocolCompat::Current);
+        if matches!(
+            compat,
+            ProtocolCompat::MinorBehind | ProtocolCompat::MinorAhead | ProtocolCompat::LegacyV1
+        ) {
+            self.record_protocol_audit(
+                req_id,
+                peer,
+                &origin,
+                false,
+                hello.client.service_id.as_deref(),
+            );
+        }
+
+        let peer_protocol_version = hello.protocol_version.to_string();
+        let negotiated_protocol_version = res.negotiated_protocol_version.to_string();
+        self.peer_protocols.insert(
+            conn_id,
+            PeerProtocolMeta {
+                peer_protocol_version: Some(peer_protocol_version.clone()),
+                negotiated_protocol_version: Some(negotiated_protocol_version.clone()),
+                protocol_compat: compat,
+            },
+        );
+
         let max_frame = (res.max_frame_bytes as usize).min(MAX_FRAME_BYTES);
         let result_map = match serde_json::to_value(&res) {
             Ok(Value::Object(m)) => m,
@@ -730,6 +906,9 @@ impl HubRouter {
                 origin,
                 max_frame_bytes: max_frame,
                 instance_id: Some(hello.client.instance_id),
+                peer_protocol_version,
+                negotiated_protocol_version,
+                protocol_compat: compat,
             },
             RouteAction::ReplyOk {
                 conn_id,
@@ -775,11 +954,17 @@ impl HubRouter {
         let mut bound_peer = peer.clone();
         bound_peer.origin = CallerOrigin::Product(reg.service_id.clone());
 
+        let protocol = self
+            .peer_protocols
+            .get(&conn_id)
+            .cloned()
+            .unwrap_or_default();
         let prod = match self.registry.register(
             conn_id,
             bound_peer,
             reg,
             instance_id.map(str::to_owned),
+            protocol,
             now,
         ) {
             Ok(p) => p,
@@ -863,13 +1048,17 @@ impl HubRouter {
                 online: true,
                 version: prod.version.clone(),
                 pid: Some(prod.peer.pid.max(1) as u32),
+                protocol_version: prod.protocol_version.clone(),
+                negotiated_protocol_version: prod.negotiated_protocol_version.clone(),
+                transport: Some(ProtocolTransport::Owod),
+                protocol_compat: Some(prod.protocol_compat),
                 capabilities: prod.capabilities.clone(),
                 abilities: prod.abilities.clone(),
             });
         }
 
         if params.include_offline {
-            for cached in self.ability_cache.read_all() {
+            for mut cached in self.ability_cache.read_all() {
                 if live_ids.contains(&cached.service_id) {
                     continue;
                 }
@@ -878,6 +1067,17 @@ impl HubRouter {
                 {
                     continue;
                 }
+                if cached.protocol_version.is_none()
+                    && let Some(disc) = self.discovered_manifests.get(&cached.service_id)
+                {
+                    cached.protocol_version = disc.manifest.protocol_version.clone();
+                }
+                cached.transport = Some(ProtocolTransport::Offline);
+                cached.protocol_compat = Some(classify_compat(
+                    cached.protocol_version.as_deref(),
+                    self.server_config.protocol_version,
+                    self.server_config.min_protocol_version,
+                ));
                 products.push(cached);
             }
         }
@@ -924,10 +1124,18 @@ impl HubRouter {
             }];
         }
 
-        let offline = self.ability_cache.cached_service_ids();
-        let services =
-            self.health
-                .snapshot(&self.registry, &offline, params.service_id.as_deref(), now);
+        let offline = self.ability_cache.read_all();
+        let services = self.health.snapshot(
+            &self.registry,
+            &offline,
+            &self.discovered_manifests,
+            (
+                self.server_config.protocol_version,
+                self.server_config.min_protocol_version,
+            ),
+            params.service_id.as_deref(),
+            now,
+        );
 
         let reply = HealthGetResult {
             daemon_status: if self.draining {
@@ -936,6 +1144,9 @@ impl HubRouter {
                 ServiceHealthStatus::Healthy
             },
             daemon_uptime_secs: now.saturating_duration_since(self.started_at).as_secs(),
+            daemon_version: Some(self.server_config.daemon_version.clone()),
+            daemon_protocol_version: Some(self.server_config.protocol_version),
+            daemon_min_protocol_version: Some(self.server_config.min_protocol_version),
             services,
         };
         let result_map = match serde_json::to_value(&reply) {

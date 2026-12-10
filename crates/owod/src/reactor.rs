@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 use owo_ctl::{
     CallerOrigin, CtlError, Envelope, ErrorCode, ErrorObject, FrameDecoder, HANDSHAKE_TIMEOUT_MS,
     HubDrainingReason, LIVENESS_TIMEOUT_MS, MAX_CONNECTIONS, MAX_FRAME_BYTES,
-    MAX_INFLIGHT_REQUESTS, PING_INTERVAL_MS, PeerRole, RESERVED_HEALTH_SLOTS, VerifiedPeer,
-    WRITE_TIMEOUT_MS, encode_frame, set_nosigpipe,
+    MAX_INFLIGHT_REQUESTS, MIN_PROTOCOL_VERSION, PING_INTERVAL_MS, PROTOCOL_VERSION, PeerRole,
+    ProtocolCompat, ProtocolVersion, RESERVED_HEALTH_SLOTS, VerifiedPeer, WRITE_TIMEOUT_MS,
+    encode_frame, set_nosigpipe,
 };
 use serde_json::{Map, Value, json};
 
@@ -50,6 +51,8 @@ pub struct ReactorConfig {
     pub app_search_dirs: Vec<PathBuf>,
     pub manifest_share_dirs: Vec<PathBuf>,
     pub daemon_version: String,
+    pub protocol_version: ProtocolVersion,
+    pub min_protocol_version: ProtocolVersion,
     pub idle_timeout: Duration,
     pub verify_code_signing: bool,
     pub required_team_id: Option<String>,
@@ -66,6 +69,8 @@ impl ReactorConfig {
             app_search_dirs: owo_config::default_manifest_app_dirs(),
             manifest_share_dirs: owo_config::default_component_share_dirs(),
             daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: MIN_PROTOCOL_VERSION,
             idle_timeout: Duration::from_secs(idle_timeout_secs),
             verify_code_signing: true,
             required_team_id: None,
@@ -202,6 +207,9 @@ struct PeerConn {
     origin: CallerOrigin,
     role: Option<PeerRole>,
     instance_id: Option<String>,
+    peer_protocol_version: Option<String>,
+    negotiated_protocol_version: Option<String>,
+    protocol_compat: ProtocolCompat,
     handshaken: bool,
     max_frame_bytes: usize,
     decoder: FrameDecoder,
@@ -227,6 +235,9 @@ impl PeerConn {
             origin,
             role: None,
             instance_id: None,
+            peer_protocol_version: None,
+            negotiated_protocol_version: None,
+            protocol_compat: ProtocolCompat::Unknown,
             handshaken: false,
             max_frame_bytes: MAX_FRAME_BYTES,
             decoder: FrameDecoder::new(MAX_FRAME_BYTES),
@@ -400,7 +411,7 @@ impl OwodReactor {
         apply_kevents(kq.as_raw_fd(), &changes)?;
 
         let owns_socket_file = ctl_sock.owns_socket_file();
-        let router = HubRouter::new_with_manifests(
+        let mut router = HubRouter::new_with_manifests(
             config.config_dir.clone(),
             config.runtime_dir.clone(),
             config.daemon_version.clone(),
@@ -409,6 +420,8 @@ impl OwodReactor {
             config.app_search_dirs.clone(),
             config.verify_code_signing,
         );
+        router.server_config.protocol_version = config.protocol_version;
+        router.server_config.min_protocol_version = config.min_protocol_version;
         let ui_ctx = OwodUiContext::with_manifest_share_dirs(
             config.config_dir.clone(),
             config.runtime_dir.clone(),
@@ -1108,6 +1121,9 @@ impl OwodReactor {
                     origin,
                     max_frame_bytes,
                     instance_id,
+                    peer_protocol_version,
+                    negotiated_protocol_version,
+                    protocol_compat,
                 } => {
                     if let Some(conn) = self.peers.get_mut(&conn_id) {
                         conn.handshaken = true;
@@ -1116,6 +1132,9 @@ impl OwodReactor {
                         conn.max_frame_bytes = max_frame_bytes;
                         conn.decoder.set_max_frame_bytes(max_frame_bytes);
                         conn.instance_id = instance_id;
+                        conn.peer_protocol_version = Some(peer_protocol_version);
+                        conn.negotiated_protocol_version = Some(negotiated_protocol_version);
+                        conn.protocol_compat = protocol_compat;
                     }
                 }
                 RouteAction::WatchPid { conn_id, pid } => {

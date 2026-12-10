@@ -2,7 +2,7 @@ use std::io::{self, BufReader};
 use std::process::ExitCode;
 
 use owo_cli::config_cmd::run_config_command;
-use owo_cli::ctl_client::OwodClientConfig;
+use owo_cli::ctl_client::{OwodClientConfig, spec_version};
 use owo_cli::daemon::run_daemon_command;
 use owo_cli::discovery::default_app_search_dirs;
 use owo_cli::doctor::run_doctor_command;
@@ -73,7 +73,12 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "-V" | "--version" => {
-            println!("owo {}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "owo {} (owo-ctl {}, spec {})",
+                env!("CARGO_PKG_VERSION"),
+                owo_ctl::PROTOCOL_VERSION_STR,
+                spec_version()
+            );
             Ok(())
         }
         "status" => {

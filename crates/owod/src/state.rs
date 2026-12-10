@@ -7,18 +7,27 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use owo_config::{ensure_secure_dir, read_secure_string, write_atomic_secure};
+use owo_config::{DiscoveredManifest, ensure_secure_dir, read_secure_string, write_atomic_secure};
 use owo_ctl::{
     AbilityManifest, AuditToken, CallerOrigin, ComponentUpdateRecord, ErrorCode, ErrorObject,
     FleetHealthEntry, FleetHealthStatus, HealthReportParams, ProductAbilitiesRecord,
-    ReadinessState, RegisterParams, ServiceHealthStatus, StateDeltaParams, StateEntry,
-    SummaryState, ThemePreset, UpdateSource, VerifiedPeer, is_valid_config_file,
-    is_valid_service_id, is_valid_topic_pattern,
+    ProtocolCompat, ProtocolTransport, ProtocolVersion, ReadinessState, RegisterParams,
+    ServiceHealthStatus, StateDeltaParams, StateEntry, SummaryState, ThemePreset, UpdateSource,
+    VerifiedPeer, classify_compat, is_valid_config_file, is_valid_service_id,
+    is_valid_topic_pattern,
 };
 use serde_json::{Map, Value};
 
 /// Unique connection identifier assigned by the `kqueue` reactor.
 pub type ConnId = u64;
+
+/// Negotiated `owo-ctl` protocol metadata captured during a peer's `hello` handshake.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerProtocolMeta {
+    pub peer_protocol_version: Option<String>,
+    pub negotiated_protocol_version: Option<String>,
+    pub protocol_compat: ProtocolCompat,
+}
 
 /// Live product registration entry in the authoritative `Registry` table.
 #[derive(Debug, Clone)]
@@ -28,6 +37,9 @@ pub struct RegisteredProduct {
     pub service_id: String,
     pub version: String,
     pub instance_id: Option<String>,
+    pub protocol_version: Option<String>,
+    pub negotiated_protocol_version: Option<String>,
+    pub protocol_compat: ProtocolCompat,
     pub direct_socket_path: Option<String>,
     pub capabilities: Vec<String>,
     pub abilities: AbilityManifest,
@@ -50,6 +62,7 @@ impl Registry {
         peer: VerifiedPeer,
         params: RegisterParams,
         instance_id: Option<String>,
+        protocol: PeerProtocolMeta,
         now: Instant,
     ) -> Result<RegisteredProduct, &'static str> {
         if let Some(existing) = self.by_service.get(&params.service_id)
@@ -71,6 +84,9 @@ impl Registry {
             service_id: params.service_id.clone(),
             version: params.version,
             instance_id,
+            protocol_version: protocol.peer_protocol_version,
+            negotiated_protocol_version: protocol.negotiated_protocol_version,
+            protocol_compat: protocol.protocol_compat,
             direct_socket_path: params.direct_socket_path,
             capabilities: params.capabilities,
             abilities: params.abilities,
@@ -143,15 +159,18 @@ impl HealthTable {
     }
 
     /// Builds the merged fleet health list (live registered services + synthesized `offline`
-    /// entries for cached/stopped services).
+    /// entries for cached/stopped services and discovered manifests).
     #[must_use]
     pub fn snapshot(
         &self,
         registry: &Registry,
-        offline_services: &[String],
+        offline_cached: &[ProductAbilitiesRecord],
+        discovered_manifests: &BTreeMap<String, DiscoveredManifest>,
+        server_versions: (ProtocolVersion, ProtocolVersion),
         filter_service: Option<&str>,
         now: Instant,
     ) -> Vec<FleetHealthEntry> {
+        let (server_version, server_min_version) = server_versions;
         let mut seen = HashSet::new();
         let mut entries = Vec::new();
 
@@ -175,6 +194,10 @@ impl HealthTable {
                         _ => FleetHealthStatus::Degraded,
                     },
                     version: rep.version.clone(),
+                    protocol_version: prod.protocol_version.clone(),
+                    negotiated_protocol_version: prod.negotiated_protocol_version.clone(),
+                    transport: Some(ProtocolTransport::Owod),
+                    protocol_compat: Some(prod.protocol_compat),
                     uptime_secs: rep.uptime_secs,
                     heartbeat_age_ms: Some(rep.heartbeat_age_ms.unwrap_or(age_ms)),
                     ui_hang_count: rep.ui_hang_count,
@@ -186,6 +209,10 @@ impl HealthTable {
                     service_id: service_id.clone(),
                     status: FleetHealthStatus::Healthy,
                     version: prod.version.clone(),
+                    protocol_version: prod.protocol_version.clone(),
+                    negotiated_protocol_version: prod.negotiated_protocol_version.clone(),
+                    transport: Some(ProtocolTransport::Owod),
+                    protocol_compat: Some(prod.protocol_compat),
                     uptime_secs: now.saturating_duration_since(prod.registered_at).as_secs(),
                     heartbeat_age_ms: Some(0),
                     ui_hang_count: None,
@@ -195,8 +222,24 @@ impl HealthTable {
             }
         }
 
-        for svc in offline_services {
-            if seen.contains(svc) {
+        let mut offline_by_id: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+        for cached in offline_cached {
+            offline_by_id.insert(
+                cached.service_id.clone(),
+                (cached.version.clone(), cached.protocol_version.clone()),
+            );
+        }
+        for (svc_id, disc) in discovered_manifests {
+            let entry = offline_by_id
+                .entry(svc_id.clone())
+                .or_insert_with(|| ("0.0.0".to_owned(), None));
+            if disc.manifest.protocol_version.is_some() {
+                entry.1 = disc.manifest.protocol_version.clone();
+            }
+        }
+
+        for (svc, (version, protocol_version)) in offline_by_id {
+            if seen.contains(&svc) {
                 continue;
             }
             if let Some(filter) = filter_service
@@ -204,10 +247,19 @@ impl HealthTable {
             {
                 continue;
             }
+            let compat = classify_compat(
+                protocol_version.as_deref(),
+                server_version,
+                server_min_version,
+            );
             entries.push(FleetHealthEntry {
-                service_id: svc.clone(),
+                service_id: svc,
                 status: FleetHealthStatus::Offline,
-                version: "0.0.0".into(),
+                version,
+                protocol_version,
+                negotiated_protocol_version: None,
+                transport: Some(ProtocolTransport::Offline),
+                protocol_compat: Some(compat),
                 uptime_secs: 0,
                 heartbeat_age_ms: None,
                 ui_hang_count: None,
@@ -894,6 +946,10 @@ impl AbilityCache {
             online: false,
             version: prod.version.clone(),
             pid: None,
+            protocol_version: prod.protocol_version.clone(),
+            negotiated_protocol_version: prod.negotiated_protocol_version.clone(),
+            transport: Some(ProtocolTransport::Offline),
+            protocol_compat: Some(prod.protocol_compat),
             capabilities: prod.capabilities.clone(),
             abilities: prod.abilities.clone(),
         };
@@ -984,6 +1040,9 @@ mod tests {
             service_id: "speak".into(),
             version: "0.2.0".into(),
             instance_id: None,
+            protocol_version: Some(owo_ctl::PROTOCOL_VERSION_STR.into()),
+            negotiated_protocol_version: Some(owo_ctl::PROTOCOL_VERSION_STR.into()),
+            protocol_compat: ProtocolCompat::Current,
             direct_socket_path: None,
             capabilities: vec!["events".into()],
             abilities: AbilityManifest::default(),

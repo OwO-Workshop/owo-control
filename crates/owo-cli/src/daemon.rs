@@ -18,7 +18,8 @@ use owo_ctl::{
 use serde::Serialize;
 
 use crate::ctl_client::{
-    OwodClientConfig, OwodOutcome, format_ctl_error, owod_probe_status, owod_update_drain,
+    ComponentProtocolStatus, OwodClientConfig, OwodOutcome, format_ctl_error, owod_probe_status,
+    owod_update_drain,
 };
 
 /// Canonical macOS LaunchAgent label for `owod`.
@@ -426,9 +427,15 @@ pub struct DaemonStatusReport {
     pub plist_path: PathBuf,
     pub socket_path: PathBuf,
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_protocol_version: Option<String>,
     pub pid: Option<u32>,
     pub uptime_secs: Option<u64>,
     pub connected_services: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components_protocol: Vec<ComponentProtocolStatus>,
 }
 
 /// Report for `owo daemon install|uninstall|drain|restart`.
@@ -590,9 +597,12 @@ pub fn daemon_status(
             plist_path: paths.plist_path.clone(),
             socket_path: ctl_cfg.socket_path.clone(),
             version: Some(probe.daemon_version),
+            protocol_version: Some(probe.protocol_version),
+            min_protocol_version: Some(probe.min_protocol_version),
             pid: probe.daemon_pid,
             uptime_secs: Some(probe.daemon_uptime_secs),
             connected_services: probe.connected_services,
+            components_protocol: probe.components_protocol,
         }),
         OwodOutcome::Fallback(_) => Ok(DaemonStatusReport {
             label: OWOD_LAUNCH_AGENT_LABEL.into(),
@@ -605,9 +615,12 @@ pub fn daemon_status(
             plist_path: paths.plist_path.clone(),
             socket_path: ctl_cfg.socket_path.clone(),
             version: None,
+            protocol_version: None,
+            min_protocol_version: None,
             pid: None,
             uptime_secs: None,
             connected_services: Vec::new(),
+            components_protocol: Vec::new(),
         }),
         OwodOutcome::FailClosed(err) => Err(format_ctl_error(&err)),
     }
@@ -704,6 +717,13 @@ pub fn render_daemon_status_text(r: &DaemonStatusReport) -> String {
     if let Some(ref v) = r.version {
         let _ = writeln!(out, "  Version      : {v}");
     }
+    if let Some(ref pv) = r.protocol_version {
+        let _ = writeln!(
+            out,
+            "  Protocol     : owo-ctl {pv} (min={})",
+            r.min_protocol_version.as_deref().unwrap_or("-")
+        );
+    }
     if let Some(p) = r.pid {
         let _ = writeln!(out, "  PID          : {p}");
     }
@@ -712,6 +732,19 @@ pub fn render_daemon_status_text(r: &DaemonStatusReport) -> String {
     }
     if !r.connected_services.is_empty() {
         let _ = writeln!(out, "  Services     : {}", r.connected_services.join(", "));
+    }
+    if !r.components_protocol.is_empty() {
+        out.push_str("  Protocol Map :\n");
+        for comp in &r.components_protocol {
+            let _ = writeln!(
+                out,
+                "    - {:<12} {:<10} {:<12} [{}]",
+                comp.service_id,
+                comp.protocol_version.as_deref().unwrap_or("-"),
+                comp.protocol_status,
+                comp.transport
+            );
+        }
     }
     out
 }

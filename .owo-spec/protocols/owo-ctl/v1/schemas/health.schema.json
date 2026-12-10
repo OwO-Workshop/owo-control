@@ -19,7 +19,7 @@
     },
     "subsystemHealth": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["name", "status"],
       "properties": {
         "name": { "type": "string", "minLength": 1, "maxLength": 64 },
@@ -29,7 +29,7 @@
     },
     "lastError": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["code", "message", "at_unix_ms"],
       "properties": {
         "code": { "type": "string", "minLength": 1, "maxLength": 64 },
@@ -39,7 +39,7 @@
     },
     "healthReportParams": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["service_id", "status", "version", "uptime_secs", "subsystems"],
       "properties": {
         "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
@@ -66,12 +66,16 @@
     },
     "fleetHealthEntry": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["service_id", "status", "version", "uptime_secs", "subsystems"],
       "properties": {
         "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
         "status": { "$ref": "#/$defs/fleetHealthStatus" },
         "version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "protocol_version": { "$ref": "hello.schema.json#/$defs/semverOrLegacy" },
+        "negotiated_protocol_version": { "$ref": "hello.schema.json#/$defs/semverOrLegacy" },
+        "transport": { "$ref": "hello.schema.json#/$defs/protocolTransport" },
+        "protocol_compat": { "$ref": "hello.schema.json#/$defs/protocolCompat" },
         "uptime_secs": { "type": "integer", "minimum": 0 },
         "heartbeat_age_ms": { "type": "integer", "minimum": 0 },
         "ui_hang_count": { "type": "integer", "minimum": 0 },
@@ -85,11 +89,14 @@
     },
     "healthGetResult": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["daemon_status", "daemon_uptime_secs", "services"],
       "properties": {
         "daemon_status": { "$ref": "#/$defs/serviceHealthStatus" },
         "daemon_uptime_secs": { "type": "integer", "minimum": 0 },
+        "daemon_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "daemon_protocol_version": { "$ref": "hello.schema.json#/$defs/semver" },
+        "daemon_min_protocol_version": { "$ref": "hello.schema.json#/$defs/semver" },
         "services": {
           "type": "array",
           "maxItems": 64,

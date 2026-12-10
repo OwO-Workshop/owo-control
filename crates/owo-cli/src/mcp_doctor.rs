@@ -6,7 +6,11 @@ use owo_config::{
 };
 use serde::Serialize;
 
-use crate::discovery::{SocketProbe, collect_service_sockets, probe_socket};
+use crate::ctl_client::{
+    ComponentProtocolStatus, OwodClientConfig, OwodOutcome, build_fleet_protocol_report,
+    owod_probe_status, resolve_owod_socket_path,
+};
+use crate::discovery::{SocketProbe, collect_service_sockets, discover_system, probe_socket};
 use crate::ui_approvals::allowed_policy_services;
 
 /// Read-only status of a single known third-party agent config file (ADR-0004: never modified).
@@ -31,6 +35,8 @@ pub struct DoctorReport {
     pub owo_home: Option<PathBuf>,
     pub owo_home_exists: bool,
     pub sockets: Vec<SocketProbe>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components_protocol: Vec<ComponentProtocolStatus>,
     pub agent_configs: Vec<AgentConfigCheck>,
     pub recommendations: Vec<String>,
 }
@@ -100,9 +106,58 @@ pub fn run_doctor(config_dir: &Path, runtime_dir: &Path) -> DoctorReport {
         }
     }
 
+    let discovery = discover_system(config_dir, runtime_dir, &[]);
+    let owod_probe = resolve_owod_socket_path(runtime_dir).ok().and_then(|sock| {
+        match owod_probe_status(&OwodClientConfig::for_socket(sock)) {
+            OwodOutcome::Ok(probe) => Some(probe),
+            OwodOutcome::Fallback(_) | OwodOutcome::FailClosed(_) => None,
+        }
+    });
+    let fleet = build_fleet_protocol_report(owod_probe.as_ref(), &discovery);
+    let mut protocol_ok = true;
+    for comp in &fleet.components {
+        let exposed = service_tiers
+            .iter()
+            .find(|(svc, _)| svc == &comp.service_id)
+            .is_some_and(|(_, tier)| tier != "off");
+        if !exposed {
+            continue;
+        }
+        match comp.protocol_status.as_str() {
+            "incompatible" => {
+                if comp.online {
+                    protocol_ok = false;
+                }
+                let hint = comp
+                    .upgrade_hint
+                    .as_deref()
+                    .unwrap_or("Run `owo update` to upgrade this service.");
+                recommendations.push(format!(
+                    "MCP-exposed service '{}' has incompatible owo-ctl protocol ({}): {hint}",
+                    comp.service_id,
+                    comp.protocol_version.as_deref().unwrap_or("unknown")
+                ));
+            }
+            "outdated" => {
+                let hint = comp
+                    .upgrade_hint
+                    .as_deref()
+                    .unwrap_or("Run `owo update` to align this service.");
+                recommendations.push(format!(
+                    "MCP-exposed service '{}' has outdated owo-ctl protocol ({}): {hint}",
+                    comp.service_id,
+                    comp.protocol_version.as_deref().unwrap_or("legacy")
+                ));
+            }
+            _ => {}
+        }
+    }
+
     let agent_configs = inspect_agent_configs_readonly();
-    let healthy =
-        config_dir_ok && policy_valid && sockets.iter().all(|s| !s.exists || s.permissions_ok);
+    let healthy = config_dir_ok
+        && policy_valid
+        && protocol_ok
+        && sockets.iter().all(|s| !s.exists || s.permissions_ok);
 
     DoctorReport {
         healthy,
@@ -115,6 +170,7 @@ pub fn run_doctor(config_dir: &Path, runtime_dir: &Path) -> DoctorReport {
         owo_home,
         owo_home_exists,
         sockets,
+        components_protocol: fleet.components,
         agent_configs,
         recommendations,
     }
@@ -230,6 +286,19 @@ pub fn render_doctor_text(report: &DoctorReport) -> String {
             state,
             s.socket_path.display()
         ));
+    }
+
+    if !report.components_protocol.is_empty() {
+        out.push_str("\nProtocol Compatibility:\n");
+        for comp in &report.components_protocol {
+            out.push_str(&format!(
+                "  - {:<10} : {:<10} {:<12} [{}]\n",
+                comp.service_id,
+                comp.protocol_version.as_deref().unwrap_or("-"),
+                comp.protocol_status,
+                comp.transport
+            ));
+        }
     }
 
     out.push_str("\nAgent Configs (read-only check; run `owo mcp print` for snippets):\n");
