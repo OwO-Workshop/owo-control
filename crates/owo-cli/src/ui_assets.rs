@@ -58,6 +58,7 @@ fn inflate_once(
 
 static TOKENS_CSS_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
 static THEMES_CSS_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static THEMES_JSON_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
 static OWO_UI_CSS_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
 static OWO_UI_JS_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
 static APP_CSS_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
@@ -71,8 +72,13 @@ pub struct EmbeddedAsset {
     pub bytes: &'static [u8],
 }
 
-/// Canonical shared theme catalog synced from `.owo-spec/themes/themes.json`.
-pub const THEMES_JSON: &str = include_str!("../../../.owo-spec/themes/themes.json");
+/// Canonical shared theme catalog synced from `.owo-spec/themes/themes.json` (zlib-compressed).
+#[must_use]
+pub fn themes_json() -> &'static str {
+    inflate_once(&THEMES_JSON_CACHE, THEMES_JSON_Z)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .unwrap_or("{}")
+}
 const FONT_SPACE_GROTESK: &[u8] =
     include_bytes!("../../../.owo-spec/ui-kit/fonts/sub-SpaceGrotesk-700.woff2");
 const FONT_JETBRAINS_MONO: &[u8] =
@@ -191,10 +197,12 @@ pub fn embedded_asset(relative_path: &str) -> Option<EmbeddedAsset> {
                 bytes,
             })
         }
-        "themes/themes.json" => Some(EmbeddedAsset {
-            content_type: "application/json; charset=utf-8",
-            bytes: THEMES_JSON.as_bytes(),
-        }),
+        "themes/themes.json" => {
+            inflate_once(&THEMES_JSON_CACHE, THEMES_JSON_Z).map(|bytes| EmbeddedAsset {
+                content_type: "application/json; charset=utf-8",
+                bytes,
+            })
+        }
         "ui-kit/owo-ui.css" => {
             inflate_once(&OWO_UI_CSS_CACHE, OWO_UI_CSS_Z).map(|bytes| EmbeddedAsset {
                 content_type: "text/css; charset=utf-8",
