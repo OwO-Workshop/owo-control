@@ -1089,6 +1089,11 @@ fn validate_and_describe(
                 value.trim().to_string()
             };
             let key_clean = key.trim().to_string();
+            if let Some(reason) = owo_config::detect_secret_in_str(&key_clean)
+                .or_else(|| owo_config::detect_secret_in_str(&normalized_val))
+            {
+                return Err(format!("RULE-036 secret rejected in ConfigSet: {reason}"));
+            }
             let fname = cfg_file.filename();
             Ok((
                 format!("Update {fname} ({key_clean})"),
@@ -1097,7 +1102,11 @@ fn validate_and_describe(
                 format!("~/.config/owo/{fname} · {key_clean}"),
                 vec![
                     format!("@@ ~/.config/owo/{fname} @@"),
-                    format!("+ {key_clean} = \"{normalized_val}\""),
+                    format!(
+                        "+ {} = \"{}\"",
+                        escape_diff_value(&key_clean),
+                        escape_diff_value(&normalized_val)
+                    ),
                 ],
                 false,
                 ApprovalKind::ConfigSet {

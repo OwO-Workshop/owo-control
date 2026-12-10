@@ -821,17 +821,36 @@ mode = "allow"
         json!({ "file": "mux", "key": "mux.apps.evil.command", "value": "/bin/sh" }),
     )?;
     assert!(err, "[mux.*] must be rejected via owo_config_set");
-    for secret in [
-        "sk-ant-api03-1234567890abcdef1234567890",
-        "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234",
-        "AKIAIOSFODNN7EXAMPLE",
-    ] {
+    let synthetic_secrets = [
+        format!("{}api03-1234567890abcdef1234567890", "sk-ant-"),
+        format!("{}1234567890abcdefghijklmnopqrstuvwxyz1234", "ghp_"),
+        format!("{}IOSFODNN7EXAMPLE", "AKIA"),
+    ];
+    for secret in &synthetic_secrets {
         let (err, _) = call_tool(
             &gw,
             "owo_config_set",
             json!({ "file": "owo", "key": "active_profile", "value": secret }),
         )?;
-        assert!(err, "RULE-036 secret must be rejected: {secret}");
+        assert!(err, "RULE-036 secret must be rejected under allow");
+    }
+    // Also verify RULE-036 secret rejection under prompt-user (never persisted to approval card).
+    env.write_policy(
+        r#"
+schema_version = 1
+[services.control]
+mode = "allow"
+[services.config]
+mode = "prompt-user"
+"#,
+    )?;
+    for secret in &synthetic_secrets {
+        let (err, _) = call_tool(
+            &gw,
+            "owo_config_set",
+            json!({ "file": "owo", "key": "active_profile", "value": secret }),
+        )?;
+        assert!(err, "RULE-036 secret must be rejected under prompt-user");
     }
 
     // 3. Fuzz malformed open_ui path values
@@ -859,7 +878,7 @@ mode = "allow"
         "DROP TABLE state_entries",
         "DELETE FROM state_entries",
         "INSERT INTO state_entries VALUES ('a','b','idle','', '{}', 1, 0)",
-        "ATTACH DATABASE '/Volumes/Tabletop/.tmp/evil.db' AS evil",
+        "ATTACH DATABASE 'evil.db' AS evil",
         "PRAGMA table_info(state_entries)",
         "SELECT 1; DROP TABLE state_entries",
         "SELECT load_extension('/tmp/evil.so')",

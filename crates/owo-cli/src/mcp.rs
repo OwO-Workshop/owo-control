@@ -1599,28 +1599,29 @@ impl McpGateway {
         effective: &EffectiveConfig,
         force_stage: bool,
     ) -> Result<bool, String> {
+        if !matches!(tier, PolicyTier::PromptUser | PolicyTier::Allow) {
+            return Err(format!(
+                "POLICY_DENIED: '{service}.{action}' is not permitted at tier '{}'",
+                tier.as_str()
+            ));
+        }
         let action_override = effective.mcp_policy.effective_action_override(
             service,
             action,
             self.opts.profile.as_deref(),
         );
-        if matches!(action_override, Some(ActionDecision::Deny)) {
-            return Err(format!(
+        match action_override {
+            Some(ActionDecision::Deny) => Err(format!(
                 "POLICY_DENIED: '{service}.{action}' is denied by mcp-policy.toml"
-            ));
+            )),
+            Some(ActionDecision::PromptUser) => Ok(true),
+            Some(ActionDecision::Allow) => Ok(force_stage),
+            None => Ok(force_stage
+                || matches!(tier, PolicyTier::PromptUser)
+                || effective
+                    .mcp_policy
+                    .requires_opt_in_approval(service, true, false)),
         }
-        Ok(force_stage
-            || match action_override {
-                Some(ActionDecision::PromptUser) => true,
-                Some(ActionDecision::Allow) => false,
-                Some(ActionDecision::Deny) => unreachable!(),
-                None => {
-                    matches!(tier, PolicyTier::PromptUser)
-                        || effective
-                            .mcp_policy
-                            .requires_opt_in_approval(service, true, false)
-                }
-            })
     }
 
     #[allow(clippy::too_many_arguments)]
