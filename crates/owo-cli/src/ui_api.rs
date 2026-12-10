@@ -1717,23 +1717,12 @@ fn bundled_surface_description(surface: &str) -> &'static str {
 fn product_icon_for(surface: &str, manifest_icon: Option<&str>) -> String {
     if let Some(raw) = manifest_icon
         && raw.starts_with("/icons/")
-        && static_path(raw).is_some()
+        && let Some(rel) = static_path(raw)
+        && crate::ui_assets::embedded_asset(&rel).is_some()
     {
         return raw.to_string();
     }
-    match surface {
-        "mux" => "/icons/owo-mux.svg",
-        "speak" => "/icons/owo-speak.svg",
-        "hardware" => "/icons/owo-terminal.svg",
-        "macros" => "/icons/owo-macros.svg",
-        "maker" => "/icons/owo-maker.svg",
-        "harness" => "/icons/owo-harness.svg",
-        "print" => "/icons/owo-print.svg",
-        "monitor" => "/icons/owo-monitor.svg",
-        "room" => "/icons/owo-room.svg",
-        _ => "/icons/owo-line.svg",
-    }
-    .to_string()
+    crate::ui_assets::canonical_product_icon(surface).to_string()
 }
 
 fn summary_state_name(state: SummaryState) -> &'static str {
@@ -2268,4 +2257,73 @@ fn parse_workspace_preset_summary(slug: &str, raw: &str) -> Result<Value, String
         "hosts": hosts,
         "host_summary": host_summary,
     }))
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+    use crate::ui_assets::embedded_asset;
+
+    #[test]
+    fn all_manifest_product_icons_are_embedded_and_mapped() -> Result<(), String> {
+        let raw_manifest = include_str!("../../../.owo-spec/assets/product-icons/manifest.json");
+        let parsed: Value = serde_json::from_str(raw_manifest).map_err(|e| e.to_string())?;
+        let icons = parsed
+            .get("icons")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "manifest.json missing icons array".to_string())?;
+        assert_eq!(icons.len(), 15, "expected all 15 canonical product icons");
+
+        for entry in icons {
+            let slug = entry
+                .get("slug")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "manifest icon missing slug".to_string())?;
+            let rel_path = format!("icons/{slug}.svg");
+            let asset = embedded_asset(&rel_path)
+                .ok_or_else(|| format!("missing embedded asset for {rel_path}"))?;
+            assert_eq!(asset.content_type, "image/svg+xml; charset=utf-8");
+            let text = std::str::from_utf8(asset.bytes).map_err(|e| e.to_string())?;
+            assert!(text.contains("<svg"), "{rel_path} must contain <svg");
+
+            let surface = slug.strip_prefix("owo-").unwrap_or(slug);
+            let mapped = product_icon_for(surface, None);
+            let expected = format!("/icons/{slug}.svg");
+            assert_eq!(
+                mapped, expected,
+                "product_icon_for({surface:?}, None) mismatch"
+            );
+            let mapped_rel = mapped.strip_prefix('/').unwrap_or(&mapped);
+            assert!(
+                embedded_asset(mapped_rel).is_some(),
+                "mapped icon {mapped} must be embedded"
+            );
+        }
+
+        assert_eq!(
+            product_icon_for("hardware", None),
+            "/icons/owo-terminal.svg"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn product_icon_for_rejects_unembedded_manifest_paths() {
+        assert_eq!(
+            product_icon_for("custom", Some("/icons/not-embedded.svg")),
+            "/icons/owo-line.svg"
+        );
+        assert_eq!(
+            product_icon_for("room", Some("/icons/does-not-exist.svg")),
+            "/icons/owo-room.svg"
+        );
+        assert_eq!(
+            product_icon_for("custom", Some("/icons/owo-engine.svg")),
+            "/icons/owo-engine.svg"
+        );
+        assert_eq!(
+            product_icon_for("custom", Some("/icons/../app.js")),
+            "/icons/owo-line.svg"
+        );
+    }
 }

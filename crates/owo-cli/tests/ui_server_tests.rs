@@ -307,6 +307,8 @@ fn embedded_ui_assets_contain_zero_external_urls_and_all_spec_files() -> Result<
         "icons/owo-harness.svg",
         "icons/owo-monitor.svg",
         "icons/owo-room.svg",
+        "icons/owo-engine.svg",
+        "icons/owo-pixel.svg",
     ] {
         let asset = embedded_asset(path).ok_or_else(|| format!("missing embedded icon {path}"))?;
         assert_eq!(asset.content_type, "image/svg+xml; charset=utf-8");
@@ -326,8 +328,25 @@ fn embedded_ui_assets_contain_zero_external_urls_and_all_spec_files() -> Result<
     assert!(html_cfg.contains("data-owo-theme=\"owo_brass\""));
     assert!(html_cfg.contains("data-owo-surface=\"config\""));
     assert!(html_cfg.contains("/icons/owo-control.svg"));
+    assert!(html_cfg.contains("class=\"owo-product-badge\""));
     assert!(!html_cfg.contains("meta name=\"owo-token\""));
     assert!(!html_cfg.contains("http://") && !html_cfg.contains("https://"));
+    assert!(!html_cfg.contains("<style"));
+    assert!(!html_cfg.contains("style=\""));
+
+    let app_css = std::str::from_utf8(embedded_asset("app.css").ok_or("missing app.css")?.bytes)?;
+    assert!(!app_css.contains("--owo-bg-elevated"));
+    let app_js_check =
+        std::str::from_utf8(embedded_asset("app.js").ok_or("missing app.js")?.bytes)?;
+    assert!(!app_js_check.contains(".innerHTML"));
+    assert!(!app_js_check.contains(".style."));
+    // PROG-100 ratchet: all surface transitions must route through navigateToSurface() so
+    // URL, data-owo-surface, document.title, and top-right .owo-product-badge never desync.
+    assert_eq!(
+        app_js_check.matches("state.surface = ").count(),
+        1,
+        "expected exactly 1 state.surface assignment (inside navigateToSurface)"
+    );
 
     let html_approve = render_index_html("approve", "nord");
     assert!(html_approve.contains("data-owo-surface=\"approve\""));
@@ -3325,17 +3344,21 @@ fn owo_room_icon_served_over_http_and_resolved_in_shell_nav() -> Result<(), Box<
     let sock_for_client = sock_path.clone();
     let handle = thread::spawn(move || server.serve());
 
-    let r_icon = send_unix_request(
-        &sock_for_client,
-        "GET /icons/owo-room.svg HTTP/1.1\r\nHost: owo-ui\r\nConnection: close\r\n\r\n",
-    )?;
-    assert_eq!(r_icon.status, 200);
-    assert_eq!(
-        r_icon.header("content-type"),
-        Some("image/svg+xml; charset=utf-8")
-    );
-    assert_eq!(r_icon.header("content-security-policy"), Some(STRICT_CSP));
-    assert!(std::str::from_utf8(&r_icon.body)?.contains("<svg"));
+    for icon_url in [
+        "/icons/owo-room.svg",
+        "/icons/owo-engine.svg",
+        "/icons/owo-pixel.svg",
+    ] {
+        let req = format!("GET {icon_url} HTTP/1.1\r\nHost: owo-ui\r\nConnection: close\r\n\r\n");
+        let r_icon = send_unix_request(&sock_for_client, &req)?;
+        assert_eq!(r_icon.status, 200, "expected 200 for {icon_url}");
+        assert_eq!(
+            r_icon.header("content-type"),
+            Some("image/svg+xml; charset=utf-8")
+        );
+        assert_eq!(r_icon.header("content-security-policy"), Some(STRICT_CSP));
+        assert!(std::str::from_utf8(&r_icon.body)?.contains("<svg"));
+    }
 
     let r_nav = send_unix_request(
         &sock_for_client,
@@ -3357,5 +3380,331 @@ fn owo_room_icon_served_over_http_and_resolved_in_shell_nav() -> Result<(), Box<
 
     let join_res = handle.join().map_err(|_| "unix server panicked")?;
     join_res.map_err(|e| format!("unix server error: {e}"))?;
+    Ok(())
+}
+
+#[test]
+fn master_shell_js_badge_sync_focus_polling_and_console_drawer() -> Result<(), Box<dyn Error>> {
+    let owo_ui_js = std::str::from_utf8(
+        embedded_asset("ui-kit/owo-ui.js")
+            .ok_or("missing owo-ui.js")?
+            .bytes,
+    )?;
+    let app_js = std::str::from_utf8(embedded_asset("app.js").ok_or("missing app.js")?.bytes)?;
+
+    let harness = r#"
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+class FakeElement {
+  constructor(tag) {
+    this.tagName = String(tag || 'div').toUpperCase();
+    this.children = [];
+    this.attributes = {};
+    this.dataset = {};
+    this.listeners = {};
+    this.className = '';
+    this.id = '';
+    this.textContent = '';
+    this.value = '';
+    this.hidden = false;
+    this.parentNode = null;
+    this.classList = {
+      add: (...cls) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+        for (const c of cls) set.add(c);
+        this.className = Array.from(set).join(' ');
+      },
+      remove: (...cls) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+        for (const c of cls) set.delete(c);
+        this.className = Array.from(set).join(' ');
+      },
+      toggle: (c, force) => {
+        const has = this.classList.contains(c);
+        const want = force === undefined ? !has : Boolean(force);
+        if (want) this.classList.add(c); else this.classList.remove(c);
+      },
+      contains: (c) => this.className.split(/\s+/).filter(Boolean).includes(c),
+    };
+  }
+  get firstChild() { return this.children[0] || null; }
+  get firstElementChild() { return this.children[0] || null; }
+  appendChild(child) {
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+  insertBefore(child, ref) {
+    child.parentNode = this;
+    const idx = ref ? this.children.indexOf(ref) : -1;
+    if (idx >= 0) this.children.splice(idx, 0, child);
+    else this.children.push(child);
+    return child;
+  }
+  removeChild(child) {
+    const i = this.children.indexOf(child);
+    if (i >= 0) { this.children.splice(i, 1); child.parentNode = null; }
+    return child;
+  }
+  remove() {
+    if (this.parentNode) this.parentNode.removeChild(this);
+  }
+  setAttribute(k, v) {
+    this.attributes[k] = String(v);
+    if (k === 'id') this.id = String(v);
+    if (k.startsWith('data-')) {
+      const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      this.dataset[camel] = String(v);
+    }
+  }
+  getAttribute(k) {
+    if (k === 'id') return this.id || null;
+    return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+  }
+  removeAttribute(k) { delete this.attributes[k]; }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  dispatchEvent(ev) {
+    const type = typeof ev === 'string' ? ev : ev.type;
+    for (const fn of this.listeners[type] || []) fn(ev);
+  }
+  click() { this.dispatchEvent({ type: 'click', preventDefault() {} }); }
+  focus() { document.activeElement = this; }
+  contains(node) {
+    if (node === this) return true;
+    return this.children.some((c) => c.contains(node));
+  }
+  walk(out = []) {
+    out.push(this);
+    for (const c of this.children) c.walk(out);
+    return out;
+  }
+  querySelectorAll(sel) {
+    const all = this.walk().slice(1);
+    if (sel.startsWith('.')) {
+      const cls = sel.slice(1);
+      return all.filter((n) => n.classList.contains(cls));
+    }
+    if (sel.startsWith('#')) {
+      const id = sel.slice(1);
+      return all.filter((n) => n.id === id);
+    }
+    const m = /^\[data-owo-nav-surface="([^"]+)"\]$/.exec(sel);
+    if (m) {
+      return all.filter((n) => n.dataset.owoNavSurface === m[1]);
+    }
+    return [];
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const body = new FakeElement('body');
+const topbarActions = new FakeElement('div');
+topbarActions.id = 'owo-topbar-actions';
+topbarActions.className = 'owo-topbar-actions';
+const consoleToggleBtn = new FakeElement('button');
+consoleToggleBtn.id = 'owo-console-toggle-btn';
+topbarActions.appendChild(consoleToggleBtn);
+const navEl = new FakeElement('nav');
+navEl.id = 'owo-nav';
+const mainEl = new FakeElement('main');
+mainEl.id = 'owo-main';
+const drawerEl = new FakeElement('aside');
+drawerEl.id = 'owo-console-drawer';
+drawerEl.hidden = true;
+const transportPill = new FakeElement('span');
+transportPill.id = 'owo-transport-pill';
+body.appendChild(topbarActions);
+body.appendChild(navEl);
+body.appendChild(mainEl);
+body.appendChild(drawerEl);
+body.appendChild(transportPill);
+
+const docListeners = {};
+const document = {
+  body,
+  title: '',
+  hidden: false,
+  activeElement: null,
+  documentElement: {
+    dataset: { owoSurface: 'overview', owoTheme: 'owo_brass' },
+    dispatchEvent() {},
+  },
+  createElement: (tag) => new FakeElement(tag),
+  getElementById: (id) => body.walk().find((n) => n.id === id) || null,
+  querySelector: (sel) => body.querySelector(sel),
+  querySelectorAll: (sel) => body.querySelectorAll(sel),
+  addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn); },
+  removeEventListener: () => {},
+};
+
+let navPollCb = null;
+let navPayload = {
+  active_profile: 'default',
+  owod_connected: true,
+  pending_approvals: 0,
+  products: [
+    { service_id: 'mux', surface: 'mux', label: 'OwO Mux', icon: '/icons/owo-mux.svg', description: 'Mux', status_badge: 'running', panel_kind: 'builtin', tools: [], state_entries: [] },
+    { service_id: 'speak', surface: 'speak', label: 'OwO Speak', icon: '/icons/owo-speak.svg', description: 'Speak', status_badge: 'idle', panel_kind: 'builtin', tools: [], state_entries: [] },
+    { service_id: 'print', surface: 'print', label: 'OwO Print', icon: '/icons/owo-print.svg', description: 'Print', status_badge: 'busy', panel_kind: 'builtin', tools: [], state_entries: [] },
+    { service_id: 'room', surface: 'room', label: 'OwO Room', icon: '/icons/owo-room.svg', description: 'Room', status_badge: 'running', panel_kind: 'schema_rpc', source: 'manifest', tools: [], state_entries: [] },
+  ],
+};
+
+let lastHistoryUrl = '/overview';
+const windowObj = {
+  Element: FakeElement,
+  document,
+  location: { protocol: 'owo-ui:', hostname: 'owo-ui', pathname: '/overview', search: '', hash: '' },
+  history: { replaceState: (_s, _t, url) => { lastHistoryUrl = url; } },
+  setInterval: (fn) => { navPollCb = fn; return 1; },
+  clearInterval: () => {},
+  setTimeout,
+  clearTimeout,
+  addEventListener: () => {},
+};
+
+const ctx = vm.createContext({
+  window: windowObj,
+  globalThis: windowObj,
+  document,
+  Element: FakeElement,
+  location: windowObj.location,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  CustomEvent: function CustomEvent(type, init) { this.type = type; this.detail = init && init.detail; },
+  fetch: async (path) => {
+    let payload = {};
+    if (path === '/api/shell/nav') payload = navPayload;
+    else if (path === '/api/theme') payload = { active_preset: 'owo_brass', presets: [{ id: 'owo_brass', label: 'OwO Brass', appearance: 'dark' }] };
+    else if (path === '/api/status') payload = { ok: true };
+    else if (path === '/api/config') payload = { effective: { active_profile: 'default', theme: { font_size_pt: 13 } }, diagnostics: [] };
+    else if (path === '/api/mux/apps') payload = { apps: {} };
+    else if (path === '/api/mux/workspaces') payload = { presets: [] };
+    else if (path === '/api/mcp/doctor') payload = { policy_valid: true, service_tiers: [] };
+    else if (path === '/api/approve/list') payload = { approvals: [] };
+    else if (path === '/api/setup/status') payload = { ready: true, components: [], suites: [], tcc_permissions: [], agent_registrations: [], summary_checks: [] };
+    else if (path === '/api/console/stream') payload = {
+      owod_connected: true,
+      entries: [],
+      abilities: [{ command: 'speak.health', description: 'Check Speak health', risk_tier: 'read_only' }],
+    };
+    return { ok: true, status: 200, text: async () => JSON.stringify(payload) };
+  },
+  console,
+});
+
+vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx, { filename: 'owo-ui.js' });
+vm.runInContext(fs.readFileSync(process.argv[3], 'utf8'), ctx, { filename: 'app.js' });
+
+async function flush() {
+  for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
+}
+
+(async () => {
+  for (const fn of docListeners.DOMContentLoaded || []) fn();
+  await flush();
+
+  // 1. Badge & document.title sync across Overview, Mux, Speak, Print, Room
+  assert.strictEqual(document.title, 'OwO Control — Overview');
+  let badge = topbarActions.querySelector('.owo-product-badge');
+  assert(badge, 'expected top-right .owo-product-badge on Overview');
+  assert.strictEqual(badge.querySelector('.owo-product-badge-icon').getAttribute('src'), '/icons/owo-line.svg');
+
+  const clickNav = async (surface) => {
+    const btn = navEl.querySelector(`[data-owo-nav-surface="${surface}"]`);
+    assert(btn, `missing nav button for ${surface}`);
+    btn.click();
+    await flush();
+  };
+
+  for (const [surface, label, icon] of [
+    ['mux', 'OwO Mux', '/icons/owo-mux.svg'],
+    ['speak', 'OwO Speak', '/icons/owo-speak.svg'],
+    ['print', 'OwO Print', '/icons/owo-print.svg'],
+    ['room', 'OwO Room', '/icons/owo-room.svg'],
+  ]) {
+    await clickNav(surface);
+    assert.strictEqual(document.title, `OwO Control — ${label}`);
+    assert.strictEqual(document.documentElement.dataset.owoSurface, surface);
+    assert.strictEqual(lastHistoryUrl, `/${surface}`);
+    const badges = topbarActions.querySelectorAll('.owo-product-badge');
+    assert.strictEqual(badges.length, 1, 'must never duplicate product badge');
+    assert.strictEqual(badges[0].querySelector('.owo-product-badge-title').textContent, label);
+    assert.strictEqual(badges[0].querySelector('.owo-product-badge-icon').getAttribute('src'), icon);
+  }
+
+  // 2. 3s nav polling preserves focus when unchanged AND restores focus when updated
+  await clickNav('overview');
+  const speakNavBtn = navEl.querySelector('[data-owo-nav-surface="speak"]');
+  speakNavBtn.focus();
+  assert.strictEqual(document.activeElement, speakNavBtn);
+  assert(typeof navPollCb === 'function', 'expected 3s poll callback');
+  navPollCb();
+  await flush();
+  assert.strictEqual(document.activeElement, speakNavBtn, 'unchanged poll must not replace focused nav button');
+
+  navPayload = JSON.parse(JSON.stringify(navPayload));
+  navPayload.pending_approvals = 2;
+  navPollCb();
+  await flush();
+  assert(document.activeElement && document.activeElement.dataset.owoNavSurface === 'speak', 'changed poll must restore focus to same nav surface');
+
+  // 3. Console drawer works outside config, updates #owo-console-spec-hint live, and zero duplicate IDs on config
+  consoleToggleBtn.click();
+  await flush();
+  assert.strictEqual(drawerEl.hidden, false);
+  const sendBtn = drawerEl.walk().find((n) => n.tagName === 'BUTTON' && n.textContent === 'Interactive Send');
+  assert(sendBtn, 'expected Interactive Send button in drawer');
+  sendBtn.click();
+  await flush();
+  const cmdInput = drawerEl.walk().find((n) => n.tagName === 'INPUT' && n.getAttribute('list') === 'owo-console-abilities');
+  assert(cmdInput, 'expected command input in drawer after Interactive Send click');
+  const specHint = drawerEl.querySelector('#owo-console-spec-hint');
+  assert(specHint && specHint.hidden === true, 'spec hint starts hidden');
+  cmdInput.value = 'speak.health';
+  cmdInput.dispatchEvent({ type: 'input' });
+  assert.strictEqual(specHint.hidden, false);
+  assert(specHint.textContent.includes('Check Speak health'));
+
+  await clickNav('config');
+  const datalists = body.querySelectorAll('#owo-console-abilities');
+  assert.strictEqual(datalists.length, 1, 'must never have duplicate #owo-console-abilities IDs on config');
+
+  console.log('MASTER_SHELL_JS_OK');
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+    let tmp_dir = std::env::temp_dir().join(format!("owo-shell-js-test-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let ui_path = tmp_dir.join("owo-ui.js");
+    let app_path = tmp_dir.join("app.js");
+    let harness_path = tmp_dir.join("harness.js");
+    std::fs::write(&ui_path, owo_ui_js)?;
+    std::fs::write(&app_path, app_js)?;
+    std::fs::write(&harness_path, harness)?;
+
+    let out = std::process::Command::new("node")
+        .arg(&harness_path)
+        .arg(&ui_path)
+        .arg(&app_path)
+        .output()?;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        out.status.success(),
+        "node master shell harness failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("MASTER_SHELL_JS_OK"),
+        "missing MASTER_SHELL_JS_OK marker"
+    );
     Ok(())
 }
