@@ -929,7 +929,21 @@ pub fn fallback_invoke(
     let tier = standalone_service_tier(&policy, service_id);
     let privileged_hw = service_id == "hardware"
         && crate::discovery::is_privileged_hardware_action(action, destructive);
+    let mux_allow_orch = policy
+        .services
+        .mux
+        .as_ref()
+        .is_some_and(|m| m.allow_orchestrate);
     let safety_kill_switch = !privileged_hw
+        && !crate::discovery::is_hard_denied_with_safety(
+            service_id,
+            action,
+            read_only,
+            destructive,
+            explicit_kill_switch,
+            tier,
+            mux_allow_orch,
+        )
         && crate::discovery::is_allowed_safety_kill_switch(
             service_id,
             action,
