@@ -273,13 +273,46 @@ pub fn ensure_manifest_schemas_registered(config_dir: &Path) {
     let _ = register_manifest_schemas(&manifests);
 }
 
+/// Overlays validated drop-in manifest `direct_socket` declarations onto a socket map
+/// without shadowing built-in core, canonical, app-bundle, or explicit `services/*.json` entries.
+pub fn overlay_manifest_sockets(
+    socket_map: &mut BTreeMap<String, (PathBuf, String)>,
+    runtime_dir: &Path,
+    manifests: &[DiscoveredManifest],
+) {
+    for discovered in manifests {
+        let id = discovered.manifest.service_id.as_str();
+        if matches!(id, "control" | "config" | "harness") {
+            continue;
+        }
+        if let Some(ref raw_sock) = discovered.manifest.direct_socket
+            && is_valid_service_name(id)
+            && let Ok(expanded) = expand_config_path(raw_sock)
+            && validate_no_traversal(&expanded).is_ok()
+        {
+            let resolved = if expanded.is_absolute() {
+                expanded
+            } else {
+                runtime_dir.join(expanded)
+            };
+            socket_map
+                .entry(discovered.manifest.service_id.clone())
+                .or_insert((
+                    resolved,
+                    format!("manifest:{}", discovered.manifest.service_id),
+                ));
+        }
+    }
+}
+
 /// Collects candidate service sockets from canonical Zone 2 paths, `services/*.json` descriptors,
-/// and discovered signed `OwOComponent` app bundles.
+/// discovered signed `OwOComponent` app bundles, and an explicit slice of validated manifests.
 #[must_use]
-pub fn collect_service_sockets(
+pub fn collect_service_sockets_with_manifests(
     config_dir: &Path,
     runtime_dir: &Path,
     apps: &[DiscoveredApp],
+    manifests: &[DiscoveredManifest],
 ) -> BTreeMap<String, (PathBuf, String)> {
     let mut map: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
 
@@ -341,7 +374,24 @@ pub fn collect_service_sockets(
         map.insert(svc, (sock, "service-descriptor".into()));
     }
 
+    // Validated drop-in component manifests (`<service_id>.json` / `.app` bundles) fill in
+    // additional services without shadowing canonical, app-bundle, or descriptor sockets.
+    overlay_manifest_sockets(&mut map, runtime_dir, manifests);
+
     map
+}
+
+/// Collects candidate service sockets from canonical Zone 2 paths, `services/*.json` descriptors,
+/// discovered signed `OwOComponent` app bundles, and validated drop-in component manifests.
+#[must_use]
+pub fn collect_service_sockets(
+    config_dir: &Path,
+    runtime_dir: &Path,
+    apps: &[DiscoveredApp],
+) -> BTreeMap<String, (PathBuf, String)> {
+    let require_signed = crate::ui_api::require_signed_components_in(config_dir);
+    let manifests = discover_validated_manifests(&default_app_search_dirs(), require_signed);
+    collect_service_sockets_with_manifests(config_dir, runtime_dir, apps, &manifests)
 }
 
 /// Performs a live `lstat` + `getpeereid()` + `ping`/`health` probe on one `0600` socket.
@@ -428,20 +478,8 @@ pub fn discover_system(
     let owo_home_exists = owo_home.as_ref().is_some_and(|p| p.is_dir());
     let apps = discover_app_bundles(app_search_dirs);
     let manifests = discover_validated_manifests(app_search_dirs, true);
-    let mut socket_map = collect_service_sockets(config_dir, runtime_dir, &apps);
-    for discovered in &manifests {
-        if let Some(ref raw_sock) = discovered.manifest.direct_socket
-            && let Ok(expanded) = expand_config_path(raw_sock)
-            && validate_no_traversal(&expanded).is_ok()
-        {
-            socket_map
-                .entry(discovered.manifest.service_id.clone())
-                .or_insert((
-                    expanded,
-                    format!("manifest:{}", discovered.manifest.service_id),
-                ));
-        }
-    }
+    let socket_map =
+        collect_service_sockets_with_manifests(config_dir, runtime_dir, &apps, &manifests);
     let sockets = socket_map
         .into_iter()
         .map(|(svc, (path, source))| probe_socket(&svc, &path, &source))

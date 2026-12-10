@@ -1047,54 +1047,7 @@ pub fn fallback_invoke(
 }
 
 fn standalone_service_tier(policy: &McpPolicyConfig, service_id: &str) -> PolicyTier {
-    match service_id {
-        "control" => policy
-            .services
-            .control
-            .as_ref()
-            .map_or(policy.default_action, |s| s.mode),
-        "mux" => policy
-            .services
-            .mux
-            .as_ref()
-            .map_or(policy.default_action, |s| s.mode),
-        "speak" => policy
-            .services
-            .speak
-            .as_ref()
-            .map_or(policy.default_action, |s| s.mode),
-        "hardware" => policy
-            .services
-            .hardware
-            .as_ref()
-            .map_or(policy.default_action, |s| s.mode),
-        "macros" => policy
-            .services
-            .macros
-            .as_ref()
-            .map_or(policy.default_action, |s| s.mode),
-        "print" => policy
-            .services
-            .print
-            .as_ref()
-            .map_or(policy.default_action, |s| s.mode),
-        "maker" => policy
-            .services
-            .maker
-            .as_ref()
-            .map_or(policy.default_action, |s| s.mode),
-        "config" => policy
-            .services
-            .config
-            .as_ref()
-            .map_or(policy.default_action, |s| s.mode),
-        "harness" => policy
-            .services
-            .harness
-            .as_ref()
-            .map_or(policy.default_action, |s| s.mode),
-        _ => policy.default_action,
-    }
+    policy.effective_tier(service_id, None)
 }
 
 #[cfg(test)]
@@ -1166,5 +1119,24 @@ mod tests {
         assert!(msg.contains("apr_0123456789abcdef"));
         assert!(msg.contains("owo ui approve"));
         assert!(msg.contains("--approval-token apr_0123456789abcdef"));
+    }
+
+    #[test]
+    fn standalone_service_tier_honors_services_extra_and_speak_default_off() {
+        let mut policy = McpPolicyConfig::fail_closed_all_off();
+        policy.default_action = PolicyTier::ReadOnly;
+        policy.services.extra.insert(
+            "room".into(),
+            owo_config::McpGenericServicePolicy {
+                mode: PolicyTier::Allow,
+                require_approval_for_writes: true,
+            },
+        );
+        assert_eq!(standalone_service_tier(&policy, "room"), PolicyTier::Allow);
+        assert_eq!(standalone_service_tier(&policy, "speak"), PolicyTier::Off);
+        assert_eq!(
+            standalone_service_tier(&policy, "unknown"),
+            PolicyTier::ReadOnly
+        );
     }
 }
