@@ -16,6 +16,6 @@ pub use rpc::{
     ToolCallResult, ToolContent, serve_rpc_connection,
 };
 pub use transport::{
-    MAX_SUN_PATH_BYTES, UnixIpcListener, connect_verified, validate_socket_path, verify_socket_dir,
-    verify_socket_file,
+    MAX_SUN_PATH_BYTES, UnixIpcListener, activate_launchd_socket, connect_verified,
+    validate_socket_path, verify_socket_dir, verify_socket_file,
 };

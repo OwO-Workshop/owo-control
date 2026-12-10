@@ -21,6 +21,7 @@ libc.workspace = true
 owo-cli.workspace = true
 owo-config.workspace = true
 owo-ctl.workspace = true
+owo-ipc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml_edit.workspace = true

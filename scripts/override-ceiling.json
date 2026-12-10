@@ -1,8 +1,8 @@
 {
   "max_file_loc": 4750,
   "max_rust_src_file_loc": 3129,
-  "max_prod_unsafe": 161,
-  "max_silent_drops": 32,
+  "max_prod_unsafe": 150,
+  "max_silent_drops": 31,
   "unsafe_file_allowlist": [
     "crates/owo-cli/src/daemon.rs",
     "crates/owo-cli/src/install.rs",
@@ -21,7 +21,6 @@
     "crates/owo-fetch/src/sha256.rs",
     "crates/owo-fetch/src/verify.rs",
     "crates/owo-hw-broker/src/approval.rs",
-    "crates/owo-hw-broker/src/launchd.rs",
     "crates/owo-hw-broker/src/main.rs",
     "crates/owo-hw-broker/src/serial.rs",
     "crates/owo-hw-broker/src/vial.rs",

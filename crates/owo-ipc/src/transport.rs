@@ -260,3 +260,78 @@ pub fn connect_verified(
         .map(|(stream, peer)| (stream, PeerCredentials::from(peer)))
         .map_err(|err| IpcError::from_ctl_with_path(err, path))
 }
+
+/// Adopts a single `launchd`-managed listening `AF_UNIX` socket by its `Sockets` dictionary key
+/// via `launch_activate_socket(3)`. Any extra file descriptors returned by `launchd` are closed.
+#[cfg(target_os = "macos")]
+pub fn activate_launchd_socket(name: &str) -> Result<UnixListener, IpcError> {
+    unsafe extern "C" {
+        fn launch_activate_socket(
+            name: *const libc::c_char,
+            fds: *mut *mut libc::c_int,
+            cnt: *mut usize,
+        ) -> libc::c_int;
+    }
+
+    let c_name = CString::new(name).map_err(|_| IpcError::InvalidPath {
+        path: name.to_owned(),
+        reason: "launchd socket name contains NUL byte".into(),
+    })?;
+    let mut fds_ptr: *mut libc::c_int = std::ptr::null_mut();
+    let mut cnt: usize = 0;
+
+    // SAFETY: `c_name` is NUL-terminated; `fds_ptr` and `cnt` are valid out-pointers.
+    let rc = unsafe { launch_activate_socket(c_name.as_ptr(), &mut fds_ptr, &mut cnt) };
+    if rc != 0 {
+        return Err(IpcError::Io {
+            path: PathBuf::from(name),
+            source: std::io::Error::from_raw_os_error(rc),
+        });
+    }
+    if fds_ptr.is_null() || cnt == 0 {
+        if !fds_ptr.is_null() {
+            // SAFETY: `fds_ptr` was allocated by `launch_activate_socket` and must be freed with `free`.
+            unsafe { libc::free(fds_ptr.cast::<libc::c_void>()) };
+        }
+        return Err(IpcError::InvalidPath {
+            path: name.to_owned(),
+            reason: "launch_activate_socket returned zero file descriptors".into(),
+        });
+    }
+
+    // SAFETY: `fds_ptr` points to `cnt >= 1` valid descriptors allocated by libSystem; ownership of
+    // `first` transfers to `UnixListener::from_raw_fd`.
+    let listener = unsafe {
+        let slice = std::slice::from_raw_parts(fds_ptr, cnt);
+        let first = slice[0];
+        for &extra in &slice[1..] {
+            libc::close(extra);
+        }
+        libc::free(fds_ptr.cast::<libc::c_void>());
+        UnixListener::from_raw_fd(first)
+    };
+    Ok(listener)
+}
+
+/// Non-macOS stub for [`activate_launchd_socket`].
+#[cfg(not(target_os = "macos"))]
+pub fn activate_launchd_socket(name: &str) -> Result<UnixListener, IpcError> {
+    Err(IpcError::InvalidPath {
+        path: name.to_owned(),
+        reason: "launchd socket activation is only supported on macOS".into(),
+    })
+}
+
+#[cfg(test)]
+mod launchd_tests {
+    use super::*;
+
+    #[test]
+    fn activate_launchd_socket_rejects_interior_nul_and_unmanaged_name() {
+        let nul_err = activate_launchd_socket("bad\0name");
+        assert!(matches!(nul_err, Err(IpcError::InvalidPath { .. })));
+
+        let missing = activate_launchd_socket("OwOUnitTestNonExistentSocketKey");
+        assert!(missing.is_err());
+    }
+}
