@@ -36,6 +36,8 @@ jobs:
 
           print(f"OK: workspace Cargo.toml versions synced at {pkg_ver}")
           PY
+      - name: Check structural override ratchet (ADR-0001)
+        run: python3 scripts/check-override-ratchet.py
 
   verify:
     name: Verify (Apple Silicon macOS)
