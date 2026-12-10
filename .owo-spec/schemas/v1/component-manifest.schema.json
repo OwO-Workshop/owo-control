@@ -18,6 +18,24 @@
       "const": 1,
       "description": "Component manifest schema version. Must be 1."
     },
+    "protocol_version": {
+      "type": "string",
+      "maxLength": 32,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+      "description": "Optional strict SemVer 2.0.0 owo-ctl wire protocol version supported by this component (e.g. '2.0.0') for offline fleet compatibility checks in owo doctor / owo status."
+    },
+    "min_protocol_version": {
+      "type": "string",
+      "maxLength": 32,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+      "description": "Optional minimum SemVer 2.0.0 owo-ctl wire protocol version accepted by this component."
+    },
+    "spec_version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Optional owo-spec release tag or commit identifier this component was built against."
+    },
     "service_id": {
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
@@ -63,6 +81,22 @@
     },
     "ui_surface": {
       "$ref": "#/$defs/uiSurface"
+    },
+    "csp_opt_in": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["wasm-unsafe-eval"]
+      },
+      "uniqueItems": true,
+      "maxItems": 1,
+      "default": [],
+      "description": "Optional scoped Content-Security-Policy directive opt-ins for the component's mounted `owo ui` surface. Strictly limited to 'wasm-unsafe-eval'; JS 'unsafe-eval' and 'unsafe-inline' are forbidden. Omitted or empty defaults to strict default-deny `script-src 'self'` (zero opt-in needed under OwO Mux Docked Metal Stage)."
+    },
+    "supports_mux_metal_stage": {
+      "type": "boolean",
+      "default": false,
+      "description": "When true, the component supports docking a native 120 Hz Metal viewport surface inside OwO Mux (Path B Mux Metal Stage) without WebView WASM or CSP relaxation."
     },
     "default_policy_tier": {
       "$ref": "#/$defs/policyTier",

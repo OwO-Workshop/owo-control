@@ -266,13 +266,155 @@
               "description": "Never silently auto-applied: Zone B MCP router never executes Zone A scripts without explicit human 'prompt-user' Micro-Approval Card confirmation."
             }
           }
+        },
+        "engine": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/policyTier",
+              "default": "read-only",
+              "description": "OwO Engine (`owo_engine_*` / `owo_engine_play_*`) local-only deterministic low-poly 3D engine & authoring daemon. Read-only queries, headless sims, replay verification, and play sessions run per tier; privileged baseline updates, WASM publish, and config writes always resolve to 'prompt-user' Micro-Approval Cards."
+            },
+            "allow_unapproved_baseline_update": {
+              "const": false,
+              "default": false,
+              "description": "Never silently auto-applied: agent-invoked golden visual or replay baseline updates always resolve to 'prompt-user' Micro-Approval Card confirmation."
+            },
+            "allow_unapproved_publish_wasm": {
+              "const": false,
+              "default": false,
+              "description": "Never silently auto-applied: agent-invoked WASM/WebGPU build publication always resolves to 'prompt-user' Micro-Approval Card confirmation."
+            },
+            "allow_unapproved_config_write": {
+              "const": false,
+              "default": false,
+              "description": "Never silently auto-applied: agent-invoked writes to ~/.config/owo/engine.toml always resolve to 'prompt-user' Micro-Approval Card confirmation."
+            },
+            "allow_network_access": {
+              "const": false,
+              "default": false,
+              "description": "Hard Zone B1 zero-network denial: libexec/owo-engined never makes outbound network requests or cloud uploads over MCP."
+            }
+          }
+        },
+        "pixel": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/policyTier",
+              "default": "read-only",
+              "description": "OwO Pixel (`owo_pixel_*`) local-only pixel art, animation, and retro texture daemon. Read-only inspection and frame renders execute per tier; workspace writes obey Instant Human Takeover Lock; baseline overwrites, outside-workspace exports, and config writes always resolve to 'prompt-user' Micro-Approval Cards."
+            },
+            "allow_unapproved_baseline_overwrite": {
+              "const": false,
+              "default": false,
+              "description": "Never silently auto-applied: agent-invoked golden sprite or texture baseline overwrites always resolve to 'prompt-user' Micro-Approval Card confirmation."
+            },
+            "allow_unapproved_outside_workspace_export": {
+              "const": false,
+              "default": false,
+              "description": "Never silently auto-applied: agent-invoked exports outside configured workspace roots always resolve to 'prompt-user' Micro-Approval Card confirmation."
+            },
+            "allow_unapproved_config_write": {
+              "const": false,
+              "default": false,
+              "description": "Never silently auto-applied: agent-invoked writes to ~/.config/owo/pixel.toml always resolve to 'prompt-user' Micro-Approval Card confirmation."
+            },
+            "allow_network_access": {
+              "const": false,
+              "default": false,
+              "description": "Hard Zone B1 zero-network denial: libexec/owo-pixeld never makes outbound network requests or remote asset fetches over MCP."
+            }
+          }
+        },
+        "room": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/policyTier",
+              "default": "read-only",
+              "description": "OwO Room (`owo_room_*`) zero-cloud direct P2P WebRTC room and Phase 3 terminal co-working daemon. Read-only status, peer/knock lists, and join-link queries execute per tier; starting a room, admitting peers, sharing terminals, and config writes always resolve to 'prompt-user' Micro-Approval Cards; kill-switches remain 'AllowSafety'."
+            },
+            "allow_unapproved_start_room": {
+              "const": false,
+              "default": false,
+              "description": "Never silently auto-applied: agent-invoked owo_room_start always resolves to 'prompt-user' Micro-Approval Card confirmation showing ingress mode and max_peers."
+            },
+            "allow_unapproved_admit_peer": {
+              "const": false,
+              "default": false,
+              "description": "Never silently auto-applied: agent-invoked owo_room_admit_peer always resolves to 'prompt-user' Micro-Approval Card confirmation showing guest identity and fingerprint."
+            },
+            "allow_unapproved_share_terminal": {
+              "const": false,
+              "default": false,
+              "description": "Never silently auto-applied: agent-invoked owo_room_share_terminal and owo_room_grant_terminal_input always resolve to 'prompt-user' Micro-Approval Card confirmation."
+            },
+            "allow_unapproved_config_write": {
+              "const": false,
+              "default": false,
+              "description": "Never silently auto-applied: agent-invoked writes to ~/.config/owo/room.toml always resolve to 'prompt-user' Micro-Approval Card confirmation."
+            },
+            "allow_cloud_relay": {
+              "const": false,
+              "default": false,
+              "description": "Hard zero-cloud denial: libexec/owo-roomd never uses OwO-hosted cloud signaling, SFU, or relay servers."
+            }
+          }
         }
       }
     },
     "profiles": {
       "type": "object",
-      "description": "Named MCP client profiles selectable via `owo mcp --profile <name>`, including the 3 canonical Persona Suite profiles (`dev`, `maker`, `hardware`).",
+      "description": "Named MCP client profiles selectable via `owo mcp --profile <name>`, including the 4 canonical Persona Suite profiles (`dev`, `maker`, `hardware`, `engine`).",
       "additionalProperties": false,
+      "properties": {
+        "engine": {
+          "type": "object",
+          "description": "Canonical OwO Engine Persona Suite profile (`owo mcp --profile engine`), defaulting `engine` to `read-only` while supporting composition with sibling services (`control`, `maker`, `mux`, etc.).",
+          "additionalProperties": false,
+          "properties": {
+            "description": {
+              "type": "string",
+              "maxLength": 256
+            },
+            "services": {
+              "type": "object",
+              "description": "Per-profile capability tier overrides keyed by valid service_id (^[a-z0-9][a-z0-9_-]{0,31}$), supporting both core services and drop-in components.",
+              "additionalProperties": false,
+              "patternProperties": {
+                "^[a-z0-9][a-z0-9_-]{0,31}$": {
+                  "$ref": "#/$defs/policyTier"
+                }
+              }
+            },
+            "tool_allowlist": {
+              "type": "array",
+              "maxItems": 128,
+              "items": {
+                "type": "string",
+                "pattern": "^owo_[a-z0-9]+_[a-z0-9_]+$"
+              },
+              "description": "Optional explicit underscore-delimited MCP wire tool allowlist (owo_<service>_<action>)."
+            },
+            "tool_denylist": {
+              "type": "array",
+              "maxItems": 128,
+              "items": {
+                "type": "string",
+                "pattern": "^owo_[a-z0-9]+_[a-z0-9_]+$"
+              },
+              "description": "Optional explicit wire tool denylist (always wins over allowlist)."
+            }
+          }
+        }
+      },
       "patternProperties": {
         "^[a-z0-9][a-z0-9_-]{0,31}$": {
           "type": "object",
@@ -353,6 +495,11 @@
       "type": "string",
       "enum": ["off", "read-only", "prompt-user", "allow"],
       "description": "Fail-closed capability tier: 'off' (disabled), 'read-only' (safe queries only), 'prompt-user' (stages exact diff/action in a 1-click human Micro-Approval Card or Touch ID confirmation), 'allow' (non-destructive service operations execute directly; privileged mutations still escalate to 'prompt-user')."
+    },
+    "canonicalProfile": {
+      "type": "string",
+      "enum": ["dev", "maker", "hardware", "engine"],
+      "description": "Canonical Persona Suite MCP profile names selectable via `owo mcp --profile <name>`."
     },
     "genericServicePolicy": {
       "type": "object",

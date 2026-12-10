@@ -434,3 +434,57 @@ auto_check = "yes"
     );
     Ok(())
 }
+
+#[test]
+fn component_manifest_parses_semver_protocol_versions_and_rejects_malformed_or_inverted()
+-> Result<(), Box<dyn Error>> {
+    let valid = serde_json::json!({
+        "schema_version": 1,
+        "protocol_version": "2.0.0",
+        "min_protocol_version": "2.0.0",
+        "spec_version": "fd089a6",
+        "service_id": "synthproto",
+        "display_name": "OwO SynthProto",
+        "binary_path": "/usr/local/libexec/owo-synthproto",
+        "default_policy_tier": "read-only",
+        "purge_metadata": {
+            "runtime_dir": "synthproto"
+        }
+    });
+    let parsed = parse_and_validate_manifest_json("synthproto.json", &valid.to_string())?;
+    assert_eq!(parsed.protocol_version.as_deref(), Some("2.0.0"));
+    assert_eq!(parsed.min_protocol_version.as_deref(), Some("2.0.0"));
+    assert_eq!(parsed.spec_version.as_deref(), Some("fd089a6"));
+
+    for bad_ver in ["1", "2.0", "02.0.0", "2.0.0-alpha", "2.0.0.1", "99999.0.0"] {
+        let mut obj = valid.clone();
+        if let Some(map) = obj.as_object_mut() {
+            map.insert(
+                "protocol_version".into(),
+                serde_json::Value::String(bad_ver.into()),
+            );
+        }
+        assert!(
+            parse_and_validate_manifest_json("bad.json", &obj.to_string()).is_err(),
+            "malformed SemVer '{bad_ver}' must be rejected"
+        );
+    }
+
+    // Inverted range: min_protocol_version > protocol_version must fail closed.
+    let mut inverted = valid;
+    if let Some(map) = inverted.as_object_mut() {
+        map.insert(
+            "protocol_version".into(),
+            serde_json::Value::String("2.0.0".into()),
+        );
+        map.insert(
+            "min_protocol_version".into(),
+            serde_json::Value::String("2.1.0".into()),
+        );
+    }
+    assert!(
+        parse_and_validate_manifest_json("inverted.json", &inverted.to_string()).is_err(),
+        "inverted min_protocol_version > protocol_version must be rejected"
+    );
+    Ok(())
+}

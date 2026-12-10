@@ -1,9 +1,9 @@
 [package]
 name = "owo-ctl"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Zero-async handrolled owo-ctl/v1 bidirectional control protocol and hardened UDS client/server crate"
+description = "Zero-async handrolled owo-ctl SemVer 2.0.0 bidirectional control protocol and hardened UDS client/server crate"
 publish = false
 
 [features]

@@ -9,15 +9,15 @@ use std::time::Duration;
 
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, CommandInvokeParams, CommandInvokeResult, CommandSpec,
-    HealthGetParams, ProductAbilitiesRecord, is_valid_approval_id, is_valid_command_name,
-    is_valid_service_id,
+    HealthGetParams, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ProductAbilitiesRecord,
+    classify_compat, is_valid_approval_id, is_valid_command_name, is_valid_service_id,
 };
 use serde_json::{Map, Value};
 
 use crate::ctl_client::{
     OWOD_CONNECT_TIMEOUT, OwodClientConfig, OwodOutcome, abilities_result_to_value,
     fallback_abilities, fallback_health, fallback_invoke, format_ctl_error, owod_abilities_get,
-    owod_command_invoke, owod_health_get, read_cached_ability,
+    owod_command_invoke, owod_health_get, protocol_status_label, read_cached_ability,
 };
 use crate::discovery::{DiscoveredApp, discover_app_bundles};
 use crate::schema_cli::{
@@ -487,9 +487,23 @@ fn render_abilities_text(res: &AbilitiesGetResult) -> String {
     for prod in &res.products {
         let state = if prod.online { "online" } else { "offline" };
         let pid_str = prod.pid.map(|p| format!(" pid={p}")).unwrap_or_default();
+        let compat = prod.protocol_compat.unwrap_or_else(|| {
+            classify_compat(
+                prod.protocol_version.as_deref(),
+                PROTOCOL_VERSION,
+                MIN_PROTOCOL_VERSION,
+            )
+        });
+        let proto_status = protocol_status_label(compat, prod.transport);
+        let proto_ver = prod.protocol_version.as_deref().unwrap_or("-");
+        let caps = if prod.capabilities.is_empty() {
+            String::new()
+        } else {
+            format!(" caps=[{}]", prod.capabilities.join(","))
+        };
         let _ = writeln!(
             out,
-            "{} v{} ({state}{pid_str})",
+            "{} v{} ({state}{pid_str}, owo-ctl={proto_ver} [{proto_status}]{caps})",
             prod.service_id, prod.version
         );
         for cmd in &prod.abilities.commands {

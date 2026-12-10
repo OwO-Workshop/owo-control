@@ -4,7 +4,7 @@
   "title": "owo-ctl/v1 Ability Manifest & abilities.get",
   "description": "Schemas for product Ability Manifests (commands, events, surfaces) and abilities.get discovery requests/responses.",
   "type": "object",
-  "additionalProperties": false,
+  "additionalProperties": true,
   "required": ["commands", "events", "surfaces"],
   "properties": {
     "commands": {
@@ -39,7 +39,7 @@
     },
     "commandAbility": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["name", "description", "input_schema", "output_schema", "risk_tier", "requires_approval"],
       "properties": {
         "name": {
@@ -69,7 +69,7 @@
     },
     "eventAbility": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["topic", "description"],
       "properties": {
         "topic": { "$ref": "event.schema.json#/$defs/eventTopic" },
@@ -86,7 +86,7 @@
     },
     "surfaceAbility": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["surface", "title", "description"],
       "properties": {
         "surface": { "$ref": "#/$defs/surfaceId" },
@@ -120,13 +120,17 @@
     },
     "productAbilitiesRecord": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["service_id", "version", "online", "capabilities", "abilities"],
       "properties": {
         "service_id": { "$ref": "#/$defs/serviceId" },
         "version": { "type": "string", "minLength": 1, "maxLength": 64 },
         "online": { "type": "boolean" },
         "pid": { "type": "integer", "minimum": 1 },
+        "protocol_version": { "$ref": "hello.schema.json#/$defs/semverOrLegacy" },
+        "negotiated_protocol_version": { "$ref": "hello.schema.json#/$defs/semverOrLegacy" },
+        "transport": { "$ref": "hello.schema.json#/$defs/protocolTransport" },
+        "protocol_compat": { "$ref": "hello.schema.json#/$defs/protocolCompat" },
         "capabilities": {
           "type": "array",
           "maxItems": 64,
@@ -137,7 +141,7 @@
     },
     "abilitiesGetResult": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["products"],
       "properties": {
         "products": {

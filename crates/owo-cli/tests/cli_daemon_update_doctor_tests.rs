@@ -110,7 +110,10 @@ impl SystemOps for MockSystemOps {
 fn hello_result_map(version: &str) -> Map<String, Value> {
     let res = HelloResult {
         protocol: PROTOCOL_NAME.into(),
-        negotiated_version: 1,
+        negotiated_protocol_version: owo_ctl::PROTOCOL_VERSION,
+        server_protocol_version: owo_ctl::PROTOCOL_VERSION,
+        server_min_protocol_version: owo_ctl::MIN_PROTOCOL_VERSION,
+        protocol_compat: Some(owo_ctl::ProtocolCompat::Current),
         daemon_version: version.into(),
         session_id: "ses_0123456789abcdef".into(),
         max_frame_bytes: MAX_FRAME_BYTES as u32,
@@ -132,11 +135,18 @@ fn health_result_map() -> Map<String, Value> {
     let res = HealthGetResult {
         daemon_status: ServiceHealthStatus::Healthy,
         daemon_uptime_secs: 42,
+        daemon_version: Some(env!("CARGO_PKG_VERSION").into()),
+        daemon_protocol_version: Some(owo_ctl::PROTOCOL_VERSION),
+        daemon_min_protocol_version: Some(owo_ctl::MIN_PROTOCOL_VERSION),
         services: vec![
             FleetHealthEntry {
                 service_id: "mux".into(),
                 version: "0.2.0".into(),
                 status: FleetHealthStatus::Healthy,
+                protocol_version: Some(owo_ctl::PROTOCOL_VERSION_STR.into()),
+                negotiated_protocol_version: Some(owo_ctl::PROTOCOL_VERSION_STR.into()),
+                transport: Some(owo_ctl::ProtocolTransport::Owod),
+                protocol_compat: Some(owo_ctl::ProtocolCompat::Current),
                 uptime_secs: 30,
                 heartbeat_age_ms: Some(100),
                 ui_hang_count: Some(0),
@@ -147,6 +157,10 @@ fn health_result_map() -> Map<String, Value> {
                 service_id: "speak".into(),
                 version: "0.2.0".into(),
                 status: FleetHealthStatus::Healthy,
+                protocol_version: Some(owo_ctl::PROTOCOL_VERSION_STR.into()),
+                negotiated_protocol_version: Some(owo_ctl::PROTOCOL_VERSION_STR.into()),
+                transport: Some(owo_ctl::ProtocolTransport::Owod),
+                protocol_compat: Some(owo_ctl::ProtocolCompat::Current),
                 uptime_secs: 15,
                 heartbeat_age_ms: Some(50),
                 ui_hang_count: Some(0),

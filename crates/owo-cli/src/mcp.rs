@@ -17,16 +17,22 @@ use owo_config::{
 };
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, CommandInvokeParams, CommandInvokeResult, CtlError,
-    Envelope, ErrorCode, EventSubscribeParams, PollInterest, RiskTier, StateGetParams,
-    StateGetResult, is_valid_service_id, is_valid_state_key, wait_ready,
+    Envelope, ErrorCode, EventSubscribeParams, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_STR, PollInterest, ProtocolCompat, ProtocolTransport, RiskTier,
+    StateGetParams, StateGetResult, classify_compat, is_valid_service_id, is_valid_state_key,
+    wait_ready,
 };
 use owo_ipc::{RpcClient, ToolCallResult, ToolContent, read_frame_bytes, write_frame};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::ctl_client::{connect_owod_client, is_fallback_eligible, owod_call_typed};
+use crate::ctl_client::{
+    OwodClientConfig, OwodOutcome, build_fleet_protocol_report, connect_owod_client,
+    is_fallback_eligible, owod_call_typed, owod_probe_status, protocol_status_label,
+    protocol_upgrade_hint, resolve_owod_socket_path,
+};
 use crate::discovery::{
-    SOCKET_PROBE_TIMEOUT, collect_service_sockets, default_app_search_dirs,
+    SOCKET_PROBE_TIMEOUT, collect_service_sockets, default_app_search_dirs, discover_system,
     ensure_manifest_schemas_registered, is_allowed_safety_kill_switch, is_hard_denied_with_safety,
     is_privileged_hardware_action, normalize_wire_tool_name,
 };
@@ -267,7 +273,8 @@ impl McpGateway {
                         },
                         "serverInfo": {
                             "name": "owo-mcp",
-                            "version": env!("CARGO_PKG_VERSION")
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "owoCtlProtocolVersion": PROTOCOL_VERSION_STR
                         }
                     }
                 })
@@ -318,6 +325,22 @@ impl McpGateway {
             .unwrap_or_else(|_| Arc::new(EffectiveConfig::default()));
         let allowed = self.resolve_allowed_tools();
         let Some(tool) = allowed.get(name) else {
+            if let Some((svc, hint)) = self.find_incompatible_service_for_tool(name) {
+                self.write_audit(&effective, name, &svc, "incompatible_protocol", arg_bytes);
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32004,
+                        "message": format!("INCOMPATIBLE_PROTOCOL: service '{svc}' is incompatible with owo-ctl {PROTOCOL_VERSION_STR}. {hint}"),
+                        "data": {
+                            "code": "INCOMPATIBLE_PROTOCOL",
+                            "service": svc,
+                            "upgrade_hint": hint,
+                        }
+                    }
+                });
+            }
             self.write_audit(&effective, name, "unknown", "denied", arg_bytes);
             return jsonrpc_error(
                 id,
@@ -506,6 +529,24 @@ impl McpGateway {
                     if matches!(svc.as_str(), "control" | "config" | "harness") {
                         continue;
                     }
+                    let compat = prod.protocol_compat.unwrap_or_else(|| {
+                        classify_compat(
+                            prod.protocol_version.as_deref(),
+                            PROTOCOL_VERSION,
+                            MIN_PROTOCOL_VERSION,
+                        )
+                    });
+                    if compat == ProtocolCompat::Incompatible {
+                        owod_services.insert(svc);
+                        continue;
+                    }
+                    let drift_suffix =
+                        if protocol_status_label(compat, prod.transport) == "outdated" {
+                            protocol_upgrade_hint(&svc, compat, prod.transport)
+                                .map(|h| format!(" [owo-ctl outdated: {h}]"))
+                        } else {
+                            None
+                        };
                     let tier = service_permitted(&svc);
                     if !tier.is_enabled() {
                         continue;
@@ -579,7 +620,10 @@ impl McpGateway {
                                 service: svc.clone(),
                                 descriptor: McpToolDescriptor {
                                     name: wire_name,
-                                    description: cmd.description,
+                                    description: match &drift_suffix {
+                                        Some(suffix) => format!("{}{suffix}", cmd.description),
+                                        None => cmd.description,
+                                    },
                                     input_schema: Value::Object(cmd.input_schema),
                                 },
                                 backend: ToolBackend::OwodCommand {
@@ -699,6 +743,30 @@ impl McpGateway {
         tools
     }
 
+    fn find_incompatible_service_for_tool(&self, wire_name: &str) -> Option<(String, String)> {
+        let rest = wire_name.strip_prefix("owo_")?;
+        let (svc_prefix, _) = rest.split_once('_')?;
+        let abilities = query_owod_abilities(&self.opts.runtime_dir).ok()?;
+        for prod in abilities.products {
+            if !prod.online || prod.service_id != svc_prefix {
+                continue;
+            }
+            let compat = prod.protocol_compat.unwrap_or_else(|| {
+                classify_compat(
+                    prod.protocol_version.as_deref(),
+                    PROTOCOL_VERSION,
+                    MIN_PROTOCOL_VERSION,
+                )
+            });
+            if compat == ProtocolCompat::Incompatible {
+                let hint = protocol_upgrade_hint(&prod.service_id, compat, prod.transport)
+                    .unwrap_or_else(|| "Run `owo update` to upgrade this service.".into());
+                return Some((prod.service_id, hint));
+            }
+        }
+        None
+    }
+
     fn exec_builtin_control(
         &self,
         action: &str,
@@ -712,6 +780,22 @@ impl McpGateway {
             "list_services" => {
                 let sockets =
                     collect_service_sockets(&self.opts.config_dir, &self.opts.runtime_dir, &[]);
+                let discovery = discover_system(&self.opts.config_dir, &self.opts.runtime_dir, &[]);
+                let owod_probe = resolve_owod_socket_path(&self.opts.runtime_dir)
+                    .ok()
+                    .and_then(|sock| {
+                        match owod_probe_status(&OwodClientConfig::for_socket(sock)) {
+                            OwodOutcome::Ok(probe) => Some(probe),
+                            OwodOutcome::Fallback(_) | OwodOutcome::FailClosed(_) => None,
+                        }
+                    });
+                let fleet = build_fleet_protocol_report(owod_probe.as_ref(), &discovery);
+                let proto_by_svc: BTreeMap<String, _> = fleet
+                    .components
+                    .into_iter()
+                    .map(|c| (c.service_id.clone(), c))
+                    .collect();
+
                 let services: Vec<Value> = allowed_policy_services()
                     .into_iter()
                     .map(|svc| {
@@ -725,15 +809,50 @@ impl McpGateway {
                                 "exists": p.exists(),
                             })
                         });
+                        let (protocol_version, protocol_compat, protocol_status, upgrade_hint) =
+                            if let Some(comp) = proto_by_svc.get(&svc) {
+                                (
+                                    comp.protocol_version.clone(),
+                                    comp.protocol_compat.as_str().to_owned(),
+                                    comp.protocol_status.clone(),
+                                    comp.upgrade_hint.clone(),
+                                )
+                            } else if matches!(svc.as_str(), "control" | "config" | "harness") {
+                                (
+                                    Some(PROTOCOL_VERSION_STR.to_owned()),
+                                    ProtocolCompat::Current.as_str().to_owned(),
+                                    "in-date".to_owned(),
+                                    None,
+                                )
+                            } else {
+                                (
+                                    None,
+                                    ProtocolCompat::Unknown.as_str().to_owned(),
+                                    protocol_status_label(
+                                        ProtocolCompat::Unknown,
+                                        Some(ProtocolTransport::Offline),
+                                    )
+                                    .to_owned(),
+                                    None,
+                                )
+                            };
                         json!({
                             "service": svc,
                             "tier": eff_tier.as_str(),
                             "socket": socket,
+                            "protocol_version": protocol_version,
+                            "protocol_compat": protocol_compat,
+                            "protocol_status": protocol_status,
+                            "upgrade_hint": upgrade_hint,
                         })
                     })
                     .collect();
-                let text = serde_json::to_string_pretty(&json!({ "services": services }))
-                    .map_err(|e| e.to_string())?;
+                let text = serde_json::to_string_pretty(&json!({
+                    "owo_ctl_protocol_version": fleet.protocol_version,
+                    "owo_ctl_min_protocol_version": fleet.min_protocol_version,
+                    "services": services
+                }))
+                .map_err(|e| e.to_string())?;
                 Ok(ToolCallResult {
                     content: vec![ToolContent::text(text)],
                     is_error: false,

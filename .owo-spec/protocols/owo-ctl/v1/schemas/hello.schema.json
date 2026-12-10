@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/hello.schema.json",
-  "title": "owo-ctl/v1 hello & register Payloads",
-  "description": "Schemas for mandatory hello version negotiation and product register Ability Manifest payloads.",
+  "title": "owo-ctl SemVer 2.0.0 hello & register Payloads",
+  "description": "Schemas for mandatory SemVer 2.0.0 hello version negotiation and product register Ability Manifest payloads.",
   "oneOf": [
     { "$ref": "#/$defs/helloParams" },
     { "$ref": "#/$defs/helloResult" },
@@ -10,13 +10,35 @@
     { "$ref": "#/$defs/registerResult" }
   ],
   "$defs": {
+    "semver": {
+      "type": "string",
+      "maxLength": 32,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+      "description": "Strict SemVer 2.0.0 MAJOR.MINOR.PATCH string with no leading zeros or pre-release suffix."
+    },
+    "semverOrLegacy": {
+      "type": "string",
+      "maxLength": 32,
+      "pattern": "^((0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)|1\\.0\\.0-legacy)$",
+      "description": "Strict SemVer 2.0.0 MAJOR.MINOR.PATCH string or the 1-release legacy bridge sentinel '1.0.0-legacy'."
+    },
+    "protocolCompat": {
+      "type": "string",
+      "enum": ["current", "minor_behind", "minor_ahead", "legacy_v1", "incompatible", "unknown"],
+      "description": "Fleet protocol compatibility verdict between a peer/manifest and owod."
+    },
+    "protocolTransport": {
+      "type": "string",
+      "enum": ["owod", "legacy_control_sock", "offline"],
+      "description": "Transport path by which a service is currently reachable or discovered."
+    },
     "capability": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9_.-]{1,63}$"
     },
     "clientIdentity": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["version", "pid", "instance_id"],
       "properties": {
         "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
@@ -27,12 +49,13 @@
     },
     "helloParams": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["protocol", "protocol_version", "min_version", "role", "client"],
+      "additionalProperties": true,
+      "required": ["protocol", "protocol_version", "min_protocol_version", "role", "client"],
       "properties": {
         "protocol": { "const": "owo-ctl" },
-        "protocol_version": { "type": "integer", "minimum": 1 },
-        "min_version": { "type": "integer", "minimum": 1 },
+        "protocol_version": { "$ref": "#/$defs/semver" },
+        "min_protocol_version": { "$ref": "#/$defs/semver" },
+        "spec_version": { "type": "string", "minLength": 1, "maxLength": 64 },
         "max_frame_bytes": {
           "type": "integer",
           "minimum": 4096,
@@ -53,7 +76,7 @@
     },
     "helloSnapshot": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["theme_preset", "config_rev"],
       "properties": {
         "theme_preset": { "$ref": "theme-config.schema.json#/$defs/themePreset" },
@@ -62,10 +85,12 @@
     },
     "helloResult": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": [
         "protocol",
-        "negotiated_version",
+        "negotiated_protocol_version",
+        "server_protocol_version",
+        "server_min_protocol_version",
         "daemon_version",
         "session_id",
         "max_frame_bytes",
@@ -76,7 +101,10 @@
       ],
       "properties": {
         "protocol": { "const": "owo-ctl" },
-        "negotiated_version": { "const": 1 },
+        "negotiated_protocol_version": { "$ref": "#/$defs/semver" },
+        "server_protocol_version": { "$ref": "#/$defs/semver" },
+        "server_min_protocol_version": { "$ref": "#/$defs/semver" },
+        "protocol_compat": { "$ref": "#/$defs/protocolCompat" },
         "daemon_version": { "type": "string", "minLength": 1, "maxLength": 64 },
         "session_id": { "type": "string", "pattern": "^ses_[0-9a-f]{16,64}$" },
         "max_frame_bytes": { "type": "integer", "minimum": 4096, "maximum": 262144 },
@@ -92,7 +120,7 @@
     },
     "registerParams": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["service_id", "version", "pid", "capabilities", "abilities"],
       "properties": {
         "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
@@ -113,7 +141,7 @@
     },
     "registerResult": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["registered", "service_id", "registry_rev"],
       "properties": {
         "registered": { "const": true },

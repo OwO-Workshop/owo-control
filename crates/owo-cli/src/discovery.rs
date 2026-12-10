@@ -26,6 +26,8 @@ pub struct DiscoveredApp {
     pub version: Option<String>,
     pub product_id: Option<String>,
     pub schema_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
     pub socket_path: Option<PathBuf>,
     pub capabilities: Vec<String>,
     pub code_signed: bool,
@@ -142,6 +144,13 @@ pub fn inspect_app_bundle(app_path: &Path) -> Option<DiscoveredApp> {
     let schema_version = component
         .and_then(|c| c.get("schema_version").or_else(|| c.get("SchemaVersion")))
         .and_then(Value::as_u64);
+    let protocol_version = component
+        .and_then(|c| {
+            c.get("protocol_version")
+                .or_else(|| c.get("ProtocolVersion"))
+        })
+        .and_then(Value::as_str)
+        .map(String::from);
     let socket_path = component
         .and_then(|c| c.get("socket_path").or_else(|| c.get("SocketPath")))
         .and_then(Value::as_str)
@@ -166,6 +175,7 @@ pub fn inspect_app_bundle(app_path: &Path) -> Option<DiscoveredApp> {
         version,
         product_id,
         schema_version,
+        protocol_version,
         socket_path,
         capabilities,
         code_signed,

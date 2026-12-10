@@ -11,7 +11,10 @@ use owo_config::{ConfigStore, discover_config_files_in_dir, verify_dir_permissio
 use owo_ctl::{MAX_SUN_PATH_BYTES, verify_socket_dir, verify_socket_file};
 use serde::Serialize;
 
-use crate::ctl_client::{OwodClientConfig, OwodOutcome, owod_probe_status};
+use crate::ctl_client::{
+    ComponentProtocolStatus, OwodClientConfig, OwodOutcome, build_fleet_protocol_report,
+    owod_probe_status,
+};
 use crate::daemon::{
     DaemonPaths, PlistInspection, default_libexec_search_dirs, inspect_owod_plist,
     resolve_libexec_binary,
@@ -65,9 +68,15 @@ pub struct OwodDoctorReport {
     pub owod_socket: OwodSocketCheck,
     pub ui_socket: OwodSocketCheck,
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_protocol_version: Option<String>,
     pub pid: Option<u32>,
     pub uptime_secs: Option<u64>,
     pub connected_services: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components_protocol: Vec<ComponentProtocolStatus>,
     pub libexec_helpers: Vec<LibexecHelperCheck>,
     pub ok: bool,
 }
@@ -137,6 +146,7 @@ fn inspect_owod_health(
     daemon_paths: &DaemonPaths,
     ctl_cfg: &OwodClientConfig,
     libexec_dirs: &[PathBuf],
+    discovery: &DiscoverySnapshot,
     recommendations: &mut Vec<String>,
 ) -> OwodDoctorReport {
     let launch_agent = inspect_owod_plist(&daemon_paths.plist_path);
@@ -182,17 +192,26 @@ fn inspect_owod_health(
         })
         .collect();
 
+    let mut live_probe = None;
     let (state, note, version, pid, uptime_secs, connected_services, probe_ok) =
         match owod_probe_status(ctl_cfg) {
-            OwodOutcome::Ok(probe) => (
-                "running".to_string(),
-                format!("live ({})", probe.daemon_status),
-                Some(probe.daemon_version),
-                probe.daemon_pid,
-                Some(probe.daemon_uptime_secs),
-                probe.connected_services,
-                true,
-            ),
+            OwodOutcome::Ok(probe) => {
+                let version = probe.daemon_version.clone();
+                let pid = probe.daemon_pid;
+                let uptime_secs = probe.daemon_uptime_secs;
+                let status = probe.daemon_status.clone();
+                let connected = probe.connected_services.clone();
+                live_probe = Some(probe);
+                (
+                    "running".to_string(),
+                    format!("live ({status})"),
+                    Some(version),
+                    pid,
+                    Some(uptime_secs),
+                    connected,
+                    true,
+                )
+            }
             OwodOutcome::Fallback(_) => {
                 if launch_agent.installed {
                     (
@@ -231,6 +250,37 @@ fn inspect_owod_health(
             }
         };
 
+    let fleet = build_fleet_protocol_report(live_probe.as_ref(), discovery);
+    let mut protocol_ok = true;
+    for comp in &fleet.components {
+        match comp.protocol_status.as_str() {
+            "incompatible" => {
+                protocol_ok = false;
+                let hint = comp
+                    .upgrade_hint
+                    .as_deref()
+                    .unwrap_or("Run `owo update` to upgrade this component.");
+                recommendations.push(format!(
+                    "Incompatible owo-ctl protocol for '{}' ({}): {hint}",
+                    comp.service_id,
+                    comp.protocol_version.as_deref().unwrap_or("unknown")
+                ));
+            }
+            "outdated" => {
+                let hint = comp
+                    .upgrade_hint
+                    .as_deref()
+                    .unwrap_or("Run `owo update` to align this component.");
+                recommendations.push(format!(
+                    "Outdated owo-ctl protocol for '{}' ({}): {hint}",
+                    comp.service_id,
+                    comp.protocol_version.as_deref().unwrap_or("legacy")
+                ));
+            }
+            _ => {}
+        }
+    }
+
     let plist_ok = launch_agent.error.is_none()
         && (!launch_agent.installed
             || (!launch_agent.is_symlink && launch_agent.sock_path_mode_ok));
@@ -246,11 +296,14 @@ fn inspect_owod_health(
         owod_socket,
         ui_socket,
         version,
+        protocol_version: Some(fleet.protocol_version),
+        min_protocol_version: Some(fleet.min_protocol_version),
         pid,
         uptime_secs,
         connected_services,
+        components_protocol: fleet.components,
         libexec_helpers,
-        ok: plist_ok && sockets_ok && probe_ok,
+        ok: plist_ok && sockets_ok && probe_ok && protocol_ok,
     }
 }
 
@@ -420,7 +473,13 @@ pub fn run_system_doctor_with_owod(
     }
 
     // 3. `owod` LaunchAgent, sockets (`0600`/`0700` & `SUN_LEN <= 103`), live health, and `libexec/`.
-    let owod = inspect_owod_health(daemon_paths, ctl_cfg, libexec_dirs, &mut recommendations);
+    let owod = inspect_owod_health(
+        daemon_paths,
+        ctl_cfg,
+        libexec_dirs,
+        &discovery,
+        &mut recommendations,
+    );
 
     // 4. MCP doctor (fail-closed policy + ADR-0004 read-only agent config inspection).
     let mcp = run_mcp_doctor(config_dir, runtime_dir);
@@ -522,6 +581,26 @@ pub fn render_system_doctor_text(report: &SystemDoctorReport) -> String {
                 .unwrap_or_else(|| "-".into()),
             report.owod.uptime_secs.unwrap_or(0)
         );
+    }
+    if let Some(ref pv) = report.owod.protocol_version {
+        let _ = writeln!(
+            out,
+            "  Protocol     : owo-ctl {pv} (min={})",
+            report.owod.min_protocol_version.as_deref().unwrap_or("-")
+        );
+    }
+    if !report.owod.components_protocol.is_empty() {
+        out.push_str("  Fleet Compat :\n");
+        for comp in &report.owod.components_protocol {
+            let _ = writeln!(
+                out,
+                "    - {:<12} {:<10} {:<12} [{}]",
+                comp.service_id,
+                comp.protocol_version.as_deref().unwrap_or("-"),
+                comp.protocol_status,
+                comp.transport
+            );
+        }
     }
     let _ = writeln!(
         out,

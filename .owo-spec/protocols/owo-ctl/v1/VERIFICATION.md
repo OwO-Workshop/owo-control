@@ -57,8 +57,8 @@ Must execute with zero filesystem/socket syscalls and zero wall-clock sleeps:
    - Depth `64` (`MAX_JSON_DEPTH`) -> `Ok`; depth `65` -> `Err(CtlError::JsonDepthExceeded { max_depth: 64 })` (`ErrorCode::JsonDepthExceeded`) **before** invoking `serde_json`.
    - Escaped quotes and `{`/`[` characters inside JSON string literals MUST NOT increment depth.
 3. **Version Negotiation & Handshake (`server.rs` — `negotiate_hello`, `CtlServerSession`):**
-   - Exact `v1` <-> `v1` -> `Ok(negotiated_version = 1)` and `negotiated_max_frame_bytes = min(client, 262_144)` (`>= MIN_NEGOTIATED_FRAME_BYTES`).
-   - Forward-compatible minor extension (unknown optional fields in newer minor) vs strict incompatible major (`v0`, `v2`) -> `Err(CtlError::UnsupportedVersion { .. })` (`ErrorCode::UnsupportedVersion`).
+   - Exact `2.0.0` <-> `2.0.0` -> `Ok(negotiated_protocol_version = 2.0.0, protocol_compat = current)` and `negotiated_max_frame_bytes = min(client, 262_144)` (`>= MIN_NEGOTIATED_FRAME_BYTES`).
+   - Forward-compatible minor extension (`2.0.0` <-> `2.1.0` with unknown optional fields on evolving payloads) vs strict incompatible major (`1.0.0`, `3.0.0`) -> `Err(CtlError::UnsupportedVersion(UnsupportedVersionData))` (`ErrorCode::UnsupportedVersion` + structured `error.data`); opt-in `allow_legacy_v1 = true` dual-accept bridge tags integer `1` peers as `legacy_v1` (`1.0.0-legacy`).
    - Any non-`hello` frame sent as frame #1 -> `Err(CtlError::HandshakeRequired)` (`ErrorCode::HandshakeRequired`).
 4. **Envelope Correlation IDs & Parity (`model.rs`, `client.rs`, `server.rs`):**
    - Client-initiated `req.id` is odd (`1, 3, 5, ...`); daemon-initiated `req.id` is even (`2, 4, 6, ...`); `id == 0` rejected (`ErrorCode::InvalidFrame`).

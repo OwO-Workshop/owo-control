@@ -15,19 +15,21 @@ use owo_config::{
 };
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, AbilityManifest, ClientIdentity, CommandInvokeParams,
-    CommandInvokeResult, CommandSpec, CtlClient, CtlError, ErrorCode, HealthGetParams, HelloParams,
-    MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole,
-    ProductAbilitiesRecord, RiskTier, StateGetParams, StateGetResult, StateWatchParams,
-    StateWatchResult, darwin_user_temp_dir, is_valid_service_id, resolve_socket_path,
-    resolve_socket_path_with,
+    CommandInvokeResult, CommandSpec, CtlClient, CtlError, DEFAULT_UPGRADE_CMD, ErrorCode,
+    HealthGetParams, HelloParams, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerAuthPolicy, PeerRole, ProductAbilitiesRecord,
+    ProtocolCompat, ProtocolTransport, ProtocolVersion, RiskTier, StateGetParams, StateGetResult,
+    StateWatchParams, StateWatchResult, UnsupportedVersionData, classify_compat,
+    darwin_user_temp_dir, is_valid_service_id, resolve_socket_path, resolve_socket_path_with,
 };
 use owo_ipc::{HealthStatus, RpcClient, ServiceDescribeResult, ServiceToolDef};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::discovery::{
-    SOCKET_PROBE_TIMEOUT, collect_service_sockets, discover_app_bundles, probe_socket,
+    DiscoverySnapshot, SOCKET_PROBE_TIMEOUT, collect_service_sockets, discover_app_bundles,
+    probe_socket,
 };
 use crate::ui_approvals::{ApprovalKind, ApprovalStatus, ApprovalStore, summarize_service_args};
 
@@ -112,6 +114,232 @@ pub(crate) fn resolve_owod_socket_path(runtime_dir: &Path) -> Result<PathBuf, Ct
     )
 }
 
+/// Returns the synced `.owo-spec/SPEC_VERSION` commit/tag identifier.
+#[must_use]
+pub fn spec_version() -> &'static str {
+    include_str!("../../../.owo-spec/SPEC_VERSION").trim()
+}
+
+/// Maps `owo-ctl`'s [`ProtocolCompat`] and [`ProtocolTransport`] into the canonical CLI/MCP
+/// fleet status label (`"in-date" | "outdated" | "incompatible" | "unknown"`).
+#[must_use]
+pub const fn protocol_status_label(
+    compat: ProtocolCompat,
+    transport: Option<ProtocolTransport>,
+) -> &'static str {
+    match compat {
+        ProtocolCompat::Current => "in-date",
+        ProtocolCompat::MinorBehind | ProtocolCompat::MinorAhead | ProtocolCompat::LegacyV1 => {
+            "outdated"
+        }
+        ProtocolCompat::Incompatible => "incompatible",
+        ProtocolCompat::Unknown => match transport {
+            Some(ProtocolTransport::LegacyControlSock) => "outdated",
+            _ => "unknown",
+        },
+        _ => "unknown",
+    }
+}
+
+/// Returns an actionable upgrade hint when a component is `outdated` or `incompatible`.
+#[must_use]
+pub fn protocol_upgrade_hint(
+    service_id: &str,
+    compat: ProtocolCompat,
+    transport: Option<ProtocolTransport>,
+) -> Option<String> {
+    match compat {
+        ProtocolCompat::Current => None,
+        ProtocolCompat::MinorBehind | ProtocolCompat::MinorAhead => Some(format!(
+            "Run `{DEFAULT_UPGRADE_CMD}` to align '{service_id}' with owo-ctl {PROTOCOL_VERSION_STR}."
+        )),
+        ProtocolCompat::LegacyV1 => Some(format!(
+            "Run `{DEFAULT_UPGRADE_CMD}` to upgrade '{service_id}' from legacy v1 to owo-ctl {PROTOCOL_VERSION_STR}."
+        )),
+        ProtocolCompat::Incompatible => Some(format!(
+            "Run `{DEFAULT_UPGRADE_CMD}` to upgrade '{service_id}' to a compatible owo-ctl {PROTOCOL_VERSION_STR} release."
+        )),
+        ProtocolCompat::Unknown => match transport {
+            Some(ProtocolTransport::LegacyControlSock) => Some(format!(
+                "Run `{DEFAULT_UPGRADE_CMD}` to upgrade '{service_id}' from legacy owo-ipc to owo-ctl {PROTOCOL_VERSION_STR}."
+            )),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Canonical wire label for [`ProtocolTransport`].
+#[must_use]
+pub const fn protocol_transport_label(transport: ProtocolTransport) -> &'static str {
+    match transport {
+        ProtocolTransport::Owod => "owod",
+        ProtocolTransport::LegacyControlSock => "legacy_control_sock",
+        ProtocolTransport::Offline => "offline",
+        _ => "offline",
+    }
+}
+
+/// Per-component protocol compatibility record shared by `status`, `doctor`, `daemon`, and `mcp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentProtocolStatus {
+    pub service_id: String,
+    pub online: bool,
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negotiated_protocol_version: Option<String>,
+    pub protocol_compat: ProtocolCompat,
+    pub protocol_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_hint: Option<String>,
+}
+
+/// Fleet-wide `owo-ctl` protocol version & compatibility report (`owo status`, `owo doctor`, `owo mcp`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetProtocolReport {
+    pub owod_running: bool,
+    pub protocol_version: String,
+    pub min_protocol_version: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    pub components: Vec<ComponentProtocolStatus>,
+}
+
+/// Merges live `owod` probe results (when running) with offline manifests, `.app` `Info.plist`
+/// metadata, and live legacy `owo-ipc` control sockets into one deterministic fleet report.
+#[must_use]
+pub fn build_fleet_protocol_report(
+    probe: Option<&OwodStatusProbe>,
+    discovery: &DiscoverySnapshot,
+) -> FleetProtocolReport {
+    let (owod_running, server_ver, server_min_ver, capabilities) = match probe {
+        Some(p) => (
+            true,
+            ProtocolVersion::parse(&p.protocol_version).unwrap_or(PROTOCOL_VERSION),
+            ProtocolVersion::parse(&p.min_protocol_version).unwrap_or(MIN_PROTOCOL_VERSION),
+            p.capabilities.clone(),
+        ),
+        None => (false, PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, Vec::new()),
+    };
+
+    let mut by_service: BTreeMap<String, ComponentProtocolStatus> = BTreeMap::new();
+    if let Some(p) = probe {
+        for comp in &p.components_protocol {
+            by_service.insert(comp.service_id.clone(), comp.clone());
+        }
+    }
+
+    for disc in &discovery.manifests {
+        let svc = &disc.manifest.service_id;
+        let manifest_pv = disc.manifest.protocol_version.as_deref();
+        if let Some(existing) = by_service.get_mut(svc) {
+            if existing.protocol_version.is_none()
+                && let Some(pv) = manifest_pv
+            {
+                let compat = classify_compat(Some(pv), server_ver, server_min_ver);
+                let transport = if existing.online {
+                    Some(ProtocolTransport::Owod)
+                } else {
+                    Some(ProtocolTransport::Offline)
+                };
+                existing.protocol_version = Some(pv.to_owned());
+                existing.protocol_compat = compat;
+                existing.protocol_status = protocol_status_label(compat, transport).to_owned();
+                existing.upgrade_hint = protocol_upgrade_hint(svc, compat, transport);
+            }
+            continue;
+        }
+        let compat = classify_compat(manifest_pv, server_ver, server_min_ver);
+        let transport = Some(ProtocolTransport::Offline);
+        by_service.insert(
+            svc.clone(),
+            ComponentProtocolStatus {
+                service_id: svc.clone(),
+                online: false,
+                transport: protocol_transport_label(ProtocolTransport::Offline).to_owned(),
+                protocol_version: manifest_pv.map(str::to_owned),
+                negotiated_protocol_version: None,
+                protocol_compat: compat,
+                protocol_status: protocol_status_label(compat, transport).to_owned(),
+                upgrade_hint: protocol_upgrade_hint(svc, compat, transport),
+            },
+        );
+    }
+
+    for app in &discovery.apps {
+        let Some(ref svc) = app.product_id else {
+            continue;
+        };
+        let app_pv = app.protocol_version.as_deref();
+        if let Some(existing) = by_service.get_mut(svc) {
+            if existing.protocol_version.is_none()
+                && let Some(pv) = app_pv
+            {
+                let compat = classify_compat(Some(pv), server_ver, server_min_ver);
+                let transport = Some(ProtocolTransport::Offline);
+                existing.protocol_version = Some(pv.to_owned());
+                existing.protocol_compat = compat;
+                existing.protocol_status = protocol_status_label(compat, transport).to_owned();
+                existing.upgrade_hint = protocol_upgrade_hint(svc, compat, transport);
+            }
+            continue;
+        }
+        let compat = classify_compat(app_pv, server_ver, server_min_ver);
+        let transport = Some(ProtocolTransport::Offline);
+        by_service.insert(
+            svc.clone(),
+            ComponentProtocolStatus {
+                service_id: svc.clone(),
+                online: false,
+                transport: protocol_transport_label(ProtocolTransport::Offline).to_owned(),
+                protocol_version: app_pv.map(str::to_owned),
+                negotiated_protocol_version: None,
+                protocol_compat: compat,
+                protocol_status: protocol_status_label(compat, transport).to_owned(),
+                upgrade_hint: protocol_upgrade_hint(svc, compat, transport),
+            },
+        );
+    }
+
+    for sock in &discovery.sockets {
+        if !sock.reachable || sock.service == "owod" {
+            continue;
+        }
+        if by_service
+            .get(&sock.service)
+            .is_some_and(|existing| existing.online && existing.transport == "owod")
+        {
+            continue;
+        }
+        let transport = Some(ProtocolTransport::LegacyControlSock);
+        let compat = ProtocolCompat::Unknown;
+        by_service.insert(
+            sock.service.clone(),
+            ComponentProtocolStatus {
+                service_id: sock.service.clone(),
+                online: true,
+                transport: protocol_transport_label(ProtocolTransport::LegacyControlSock)
+                    .to_owned(),
+                protocol_version: None,
+                negotiated_protocol_version: None,
+                protocol_compat: compat,
+                protocol_status: protocol_status_label(compat, transport).to_owned(),
+                upgrade_hint: protocol_upgrade_hint(&sock.service, compat, transport),
+            },
+        );
+    }
+
+    FleetProtocolReport {
+        owod_running,
+        protocol_version: server_ver.to_string(),
+        min_protocol_version: server_min_ver.to_string(),
+        capabilities,
+        components: by_service.into_values().collect(),
+    }
+}
+
 /// Connects to `owod.sock` and completes the mandatory `hello` handshake with `origin_cap`.
 pub(crate) fn connect_owod_client(
     runtime_dir: &Path,
@@ -124,7 +352,8 @@ pub(crate) fn connect_owod_client(
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
         protocol_version: PROTOCOL_VERSION,
-        min_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(spec_version().to_owned()),
         max_frame_bytes: MAX_FRAME_BYTES as u32,
         role: PeerRole::Client,
         client: ClientIdentity {
@@ -139,7 +368,14 @@ pub(crate) fn connect_owod_client(
             vec![origin_cap.to_owned()]
         },
     };
-    let _ = client.handshake(&hello)?;
+    let hello_res = client.handshake(&hello)?;
+    if hello_res.protocol_compat == Some(ProtocolCompat::Incompatible) {
+        return Err(CtlError::UnsupportedVersion(UnsupportedVersionData::new(
+            hello_res.server_protocol_version.to_string(),
+            hello_res.server_min_protocol_version.to_string(),
+            hello.protocol_version.to_string(),
+        )));
+    }
     Ok(client)
 }
 
@@ -207,7 +443,8 @@ fn build_hello_params(expected_version: &str) -> HelloParams {
     HelloParams {
         protocol: PROTOCOL_NAME.to_string(),
         protocol_version: PROTOCOL_VERSION,
-        min_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(spec_version().to_owned()),
         max_frame_bytes: owo_ctl::MAX_FRAME_BYTES as u32,
         role: PeerRole::Client,
         client: ClientIdentity {
@@ -228,6 +465,14 @@ pub fn connect_owod(cfg: &OwodClientConfig) -> OwodOutcome<CtlClient<UnixStream>
         Err(err) => return classify_ctl_error(err),
     };
 
+    if hello_res.protocol_compat == Some(ProtocolCompat::Incompatible) {
+        return OwodOutcome::FailClosed(CtlError::UnsupportedVersion(UnsupportedVersionData::new(
+            hello_res.server_protocol_version.to_string(),
+            hello_res.server_min_protocol_version.to_string(),
+            PROTOCOL_VERSION_STR,
+        )));
+    }
+
     if hello_res.daemon_version != cfg.expected_version {
         // Version mismatch self-heal (`OWOD.md` §4.3 rule 5): send `update.drain` and retry once.
         let mut params = Map::new();
@@ -245,7 +490,19 @@ pub fn connect_owod(cfg: &OwodClientConfig) -> OwodOutcome<CtlClient<UnixStream>
             thread::sleep(cfg.version_heal_retry_delay);
         }
         return match connect_once(cfg) {
-            Ok((retried_client, _)) => OwodOutcome::Ok(retried_client),
+            Ok((retried_client, retried_hello)) => {
+                if retried_hello.protocol_compat == Some(ProtocolCompat::Incompatible) {
+                    OwodOutcome::FailClosed(CtlError::UnsupportedVersion(
+                        UnsupportedVersionData::new(
+                            retried_hello.server_protocol_version.to_string(),
+                            retried_hello.server_min_protocol_version.to_string(),
+                            PROTOCOL_VERSION_STR,
+                        ),
+                    ))
+                } else {
+                    OwodOutcome::Ok(retried_client)
+                }
+            }
             Err(err) => classify_ctl_error(err),
         };
     }
@@ -391,7 +648,11 @@ pub struct OwodStatusProbe {
     pub daemon_pid: Option<u32>,
     pub daemon_status: String,
     pub daemon_uptime_secs: u64,
+    pub protocol_version: String,
+    pub min_protocol_version: String,
+    pub capabilities: Vec<String>,
     pub connected_services: Vec<String>,
+    pub components_protocol: Vec<ComponentProtocolStatus>,
 }
 
 /// Probes `owod.sock` read-only via `hello` + `health.get` (no version-mismatch self-heal).
@@ -412,33 +673,76 @@ pub fn owod_probe_status(cfg: &OwodClientConfig) -> OwodOutcome<OwodStatusProbe>
                 .get("daemon_uptime_secs")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let connected_services = res_map
-                .get("services")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|entry| {
-                            let status = entry
-                                .get("status")
-                                .and_then(Value::as_str)
-                                .unwrap_or("healthy");
-                            if matches!(status, "offline" | "stopped") {
-                                return None;
-                            }
-                            entry
-                                .get("service_id")
-                                .and_then(Value::as_str)
-                                .map(String::from)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let server_ver = res_map
+                .get("daemon_protocol_version")
+                .and_then(Value::as_str)
+                .and_then(|s| ProtocolVersion::parse(s).ok())
+                .unwrap_or(hello_res.server_protocol_version);
+            let server_min_ver = res_map
+                .get("daemon_min_protocol_version")
+                .and_then(Value::as_str)
+                .and_then(|s| ProtocolVersion::parse(s).ok())
+                .unwrap_or(hello_res.server_min_protocol_version);
+
+            let mut connected_services = Vec::new();
+            let mut components_protocol = Vec::new();
+            if let Some(arr) = res_map.get("services").and_then(Value::as_array) {
+                for entry in arr {
+                    let Some(service_id) = entry.get("service_id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let status = entry
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("healthy");
+                    let online = !matches!(status, "offline" | "stopped");
+                    if online {
+                        connected_services.push(service_id.to_owned());
+                    }
+                    let protocol_version = entry
+                        .get("protocol_version")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let negotiated_protocol_version = entry
+                        .get("negotiated_protocol_version")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let transport = entry
+                        .get("transport")
+                        .and_then(|v| serde_json::from_value::<ProtocolTransport>(v.clone()).ok())
+                        .unwrap_or(if online {
+                            ProtocolTransport::Owod
+                        } else {
+                            ProtocolTransport::Offline
+                        });
+                    let compat = entry
+                        .get("protocol_compat")
+                        .and_then(|v| serde_json::from_value::<ProtocolCompat>(v.clone()).ok())
+                        .unwrap_or_else(|| {
+                            classify_compat(protocol_version.as_deref(), server_ver, server_min_ver)
+                        });
+                    components_protocol.push(ComponentProtocolStatus {
+                        service_id: service_id.to_owned(),
+                        online,
+                        transport: protocol_transport_label(transport).to_owned(),
+                        protocol_version,
+                        negotiated_protocol_version,
+                        protocol_compat: compat,
+                        protocol_status: protocol_status_label(compat, Some(transport)).to_owned(),
+                        upgrade_hint: protocol_upgrade_hint(service_id, compat, Some(transport)),
+                    });
+                }
+            }
             OwodOutcome::Ok(OwodStatusProbe {
                 daemon_version: hello_res.daemon_version,
                 daemon_pid,
                 daemon_status,
                 daemon_uptime_secs,
+                protocol_version: server_ver.to_string(),
+                min_protocol_version: server_min_ver.to_string(),
+                capabilities: hello_res.capabilities,
                 connected_services,
+                components_protocol,
             })
         }
         Err(err) => classify_ctl_error(err),
@@ -602,10 +906,21 @@ pub fn abilities_result_to_value(res: &AbilitiesGetResult) -> Value {
                     })
                 })
                 .collect();
+            let compat = p.protocol_compat.unwrap_or_else(|| {
+                classify_compat(
+                    p.protocol_version.as_deref(),
+                    PROTOCOL_VERSION,
+                    MIN_PROTOCOL_VERSION,
+                )
+            });
+            let status_label = protocol_status_label(compat, p.transport);
+            let upgrade_hint = protocol_upgrade_hint(&p.service_id, compat, p.transport);
             let mut obj = json!({
                 "service_id": p.service_id,
                 "version": p.version,
                 "online": p.online,
+                "protocol_compat": compat.as_str(),
+                "protocol_status": status_label,
                 "capabilities": p.capabilities,
                 "abilities": {
                     "commands": commands,
@@ -613,10 +928,28 @@ pub fn abilities_result_to_value(res: &AbilitiesGetResult) -> Value {
                     "surfaces": [],
                 }
             });
-            if let Some(pid) = p.pid
-                && let Some(m) = obj.as_object_mut()
-            {
-                m.insert("pid".into(), Value::from(pid));
+            if let Some(m) = obj.as_object_mut() {
+                if let Some(pid) = p.pid {
+                    m.insert("pid".into(), Value::from(pid));
+                }
+                if let Some(ref pv) = p.protocol_version {
+                    m.insert("protocol_version".into(), Value::String(pv.clone()));
+                }
+                if let Some(ref npv) = p.negotiated_protocol_version {
+                    m.insert(
+                        "negotiated_protocol_version".into(),
+                        Value::String(npv.clone()),
+                    );
+                }
+                if let Some(tr) = p.transport {
+                    m.insert(
+                        "transport".into(),
+                        Value::String(protocol_transport_label(tr).to_owned()),
+                    );
+                }
+                if let Some(hint) = upgrade_hint {
+                    m.insert("upgrade_hint".into(), Value::String(hint));
+                }
             }
             obj
         })
@@ -642,6 +975,20 @@ fn parse_product_record(val: &Value) -> Option<ProductAbilitiesRecord> {
         .get("pid")
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok());
+    let protocol_version = obj
+        .get("protocol_version")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let negotiated_protocol_version = obj
+        .get("negotiated_protocol_version")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let transport = obj
+        .get("transport")
+        .and_then(|v| serde_json::from_value::<ProtocolTransport>(v.clone()).ok());
+    let protocol_compat = obj
+        .get("protocol_compat")
+        .and_then(|v| serde_json::from_value::<ProtocolCompat>(v.clone()).ok());
     let capabilities = obj
         .get("capabilities")
         .and_then(Value::as_array)
@@ -667,6 +1014,10 @@ fn parse_product_record(val: &Value) -> Option<ProductAbilitiesRecord> {
         version,
         online,
         pid,
+        protocol_version,
+        negotiated_protocol_version,
+        transport,
+        protocol_compat,
         capabilities,
         abilities: AbilityManifest {
             commands,
@@ -724,6 +1075,10 @@ pub fn describe_to_abilities_record(
         version: desc.version.clone(),
         online: true,
         pid,
+        protocol_version: None,
+        negotiated_protocol_version: None,
+        transport: Some(ProtocolTransport::LegacyControlSock),
+        protocol_compat: Some(ProtocolCompat::Unknown),
         capabilities: vec!["service_rpc_v1".into()],
         abilities: AbilityManifest {
             commands,

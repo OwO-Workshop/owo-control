@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 use owo_ctl::{
     AbilityManifest, BackoffConfig, ClientIdentity, CommandInvokeParams, CommandSpec, CtlClient,
     CtlError, Envelope, ErrorCode, ErrorObject, HelloParams, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, PollInterest, ReconnectMachine,
-    RegisterParams, RiskTier, StateDeltaParams, StateEntry, StatePublishParams, StateWatchParams,
-    StateWatchResult, SummaryState, SurfaceSpec, read_frame, wait_ready, write_frame,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, PollInterest,
+    ReconnectMachine, RegisterParams, RiskTier, StateDeltaParams, StateEntry, StatePublishParams,
+    StateWatchParams, StateWatchResult, SummaryState, SurfaceSpec, read_frame, wait_ready,
+    write_frame,
 };
 use serde_json::{Map, Value};
 
@@ -306,7 +307,8 @@ fn run_single_session<T: HardwareTransport, H: VialHidTransport>(
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.into(),
         protocol_version: PROTOCOL_VERSION,
-        min_version: 1,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: None,
         max_frame_bytes: MAX_FRAME_BYTES as u32,
         role: PeerRole::Product,
         client: ClientIdentity {

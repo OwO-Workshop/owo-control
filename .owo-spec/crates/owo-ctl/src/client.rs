@@ -1,4 +1,4 @@
-//! Synchronous bidirectional `owo-ctl/v1` client primitives.
+//! Synchronous bidirectional `owo-ctl` SemVer 2.0.0 client primitives.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -13,8 +13,9 @@ use crate::error::CtlError;
 use crate::model::{Envelope, HelloParams, HelloResult};
 use crate::peer::{PeerAuthPolicy, VerifiedPeer};
 use crate::transport::{connect_verified, connect_verified_with_policy};
+use crate::version::UnsupportedVersionData;
 
-/// Bidirectional `owo-ctl/v1` client using odd request IDs (`1, 3, 5, ...`).
+/// Bidirectional `owo-ctl` client using odd request IDs (`1, 3, 5, ...`).
 pub struct CtlClient<S> {
     stream: S,
     peer: VerifiedPeer,
@@ -99,6 +100,16 @@ impl<S: Read + Write> CtlClient<S> {
         let res: HelloResult = serde_json::from_value(Value::Object(result_map))
             .map_err(|err| CtlError::InvalidFrame(format!("invalid hello result: {err}")))?;
         res.validate()?;
+        if res.negotiated_protocol_version.major != hello.protocol_version.major
+            || res.negotiated_protocol_version < hello.min_protocol_version
+            || res.negotiated_protocol_version > hello.protocol_version
+        {
+            return Err(CtlError::UnsupportedVersion(UnsupportedVersionData::new(
+                res.server_protocol_version.to_string(),
+                res.server_min_protocol_version.to_string(),
+                hello.protocol_version.to_string(),
+            )));
+        }
         self.max_frame_bytes = (res.max_frame_bytes as usize).min(MAX_FRAME_BYTES);
         self.handshaken = true;
         Ok(res)

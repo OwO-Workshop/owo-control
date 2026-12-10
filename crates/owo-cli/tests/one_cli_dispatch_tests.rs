@@ -100,6 +100,14 @@ fn sample_abilities_record(online: bool) -> ProductAbilitiesRecord {
         version: "0.2.0".into(),
         online,
         pid: online.then_some(4242),
+        protocol_version: Some(owo_ctl::PROTOCOL_VERSION_STR.into()),
+        negotiated_protocol_version: online.then(|| owo_ctl::PROTOCOL_VERSION_STR.into()),
+        transport: Some(if online {
+            owo_ctl::ProtocolTransport::Owod
+        } else {
+            owo_ctl::ProtocolTransport::Offline
+        }),
+        protocol_compat: Some(owo_ctl::ProtocolCompat::Current),
         capabilities: vec!["command.invoke".into()],
         abilities: AbilityManifest {
             commands: vec![sample_command_spec()],
@@ -112,7 +120,10 @@ fn sample_abilities_record(online: bool) -> ProductAbilitiesRecord {
 fn hello_result(version: &str) -> Map<String, Value> {
     let res = HelloResult {
         protocol: PROTOCOL_NAME.into(),
-        negotiated_version: 1,
+        negotiated_protocol_version: owo_ctl::PROTOCOL_VERSION,
+        server_protocol_version: owo_ctl::PROTOCOL_VERSION,
+        server_min_protocol_version: owo_ctl::MIN_PROTOCOL_VERSION,
+        protocol_compat: Some(owo_ctl::ProtocolCompat::Current),
         daemon_version: version.into(),
         session_id: "ses_0123456789abcdef".into(),
         max_frame_bytes: MAX_FRAME_BYTES as u32,
@@ -310,10 +321,17 @@ fn live_owod_dispatch_abilities_health_run_and_help() {
             let res = HealthGetResult {
                 daemon_status: ServiceHealthStatus::Healthy,
                 daemon_uptime_secs: 99,
+                daemon_version: Some(env!("CARGO_PKG_VERSION").into()),
+                daemon_protocol_version: Some(owo_ctl::PROTOCOL_VERSION),
+                daemon_min_protocol_version: Some(owo_ctl::MIN_PROTOCOL_VERSION),
                 services: vec![FleetHealthEntry {
                     service_id: "mux".into(),
                     status: FleetHealthStatus::Healthy,
                     version: "0.2.0".into(),
+                    protocol_version: Some(owo_ctl::PROTOCOL_VERSION_STR.into()),
+                    negotiated_protocol_version: Some(owo_ctl::PROTOCOL_VERSION_STR.into()),
+                    transport: Some(owo_ctl::ProtocolTransport::Owod),
+                    protocol_compat: Some(owo_ctl::ProtocolCompat::Current),
                     uptime_secs: 50,
                     heartbeat_age_ms: Some(10),
                     ui_hang_count: None,

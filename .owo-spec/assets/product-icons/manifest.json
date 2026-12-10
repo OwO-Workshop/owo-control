@@ -87,6 +87,30 @@
       "png": null
     },
     {
+      "slug": "owo-engine",
+      "name": "OwO Engine",
+      "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+      "nodeId": null,
+      "svg": "svg/owo-engine.svg",
+      "png": null
+    },
+    {
+      "slug": "owo-pixel",
+      "name": "OwO Pixel",
+      "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+      "nodeId": null,
+      "svg": "svg/owo-pixel.svg",
+      "png": null
+    },
+    {
+      "slug": "owo-room",
+      "name": "OwO Room",
+      "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+      "nodeId": null,
+      "svg": "svg/owo-room.svg",
+      "png": null
+    },
+    {
       "slug": "owo-harness",
       "name": "OwO Harness",
       "fileKey": "QxpkEf3wXU7xgzUz5RWovq",

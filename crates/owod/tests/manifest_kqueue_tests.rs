@@ -151,7 +151,8 @@ mode = "read-only"
     let hello = owo_ctl::HelloParams {
         protocol: owo_ctl::PROTOCOL_NAME.into(),
         protocol_version: owo_ctl::PROTOCOL_VERSION,
-        min_version: owo_ctl::PROTOCOL_VERSION,
+        min_protocol_version: owo_ctl::MIN_PROTOCOL_VERSION,
+        spec_version: None,
         role: PeerRole::Client,
         client: ClientIdentity {
             service_id: None,
@@ -391,7 +392,8 @@ mode = "read-only"
     let hello = owo_ctl::HelloParams {
         protocol: owo_ctl::PROTOCOL_NAME.into(),
         protocol_version: owo_ctl::PROTOCOL_VERSION,
-        min_version: owo_ctl::PROTOCOL_VERSION,
+        min_protocol_version: owo_ctl::MIN_PROTOCOL_VERSION,
+        spec_version: None,
         role: PeerRole::Product,
         client: ClientIdentity {
             service_id: Some("synthwave".to_string()),

@@ -117,14 +117,33 @@ Failed responses (`"ok": false`) carry an `error` object:
 
 All payloads are normatively defined by Draft 2020-12 JSON Schemas under [`schemas/`](schemas/).
 
-### 6.1 Handshake & Registration ([`hello.schema.json`](schemas/hello.schema.json))
+### 6.1 Handshake, SemVer 2.0.0 Negotiation & Registration ([`hello.schema.json`](schemas/hello.schema.json))
 
 1. **`hello` (`req`/`res`, Client -> `owod`, mandatory frame #1 within `2 s` `HANDSHAKE_TIMEOUT`):**
-   - Negotiates `v = min(client.protocol_version, server.protocol_version)`. Fails closed with `UNSUPPORTED_VERSION` and closes the socket if `v < max(client.min_version, server.min_version)`.
+   - **Strict SemVer 2.0.0 wire versions:** `protocol_version`, `min_protocol_version`, `negotiated_protocol_version`, `server_protocol_version`, and `server_min_protocol_version` MUST be strict `MAJOR.MINOR.PATCH` strings matching `^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$` (no leading zeros, no pre-release/build suffixes, `u16` components). Current canonical wire version: `2.0.0` (`MIN_PROTOCOL_VERSION = 2.0.0`).
+   - **Negotiation & fail-closed rejection:**
+     - If `client.major != server.major`, OR `min(client.protocol_version, server.protocol_version) < max(client.min_protocol_version, server.min_protocol_version)`: fail closed with `UNSUPPORTED_VERSION`, attach structured `error.data` (`{ "server_version", "server_min_version", "client_version", "upgrade_cmd" }`), and close the socket immediately.
+     - Otherwise `negotiated_protocol_version = min(client.protocol_version, server.protocol_version)` and `protocol_compat` is classified as:
+       - `current`: `client.major == server.major && client.minor == server.minor`
+       - `minor_behind`: `client.major == server.major && client.minor < server.minor` (within `server_min_protocol_version`)
+       - `minor_ahead`: `client.major == server.major && client.minor > server.minor` (within `client.min_protocol_version`)
+   - **1-Release `legacy_v1` Dual-Accept Bridge (`allow_legacy_v1`):** When `owod` is configured with `allow_legacy_v1 = true` during the 1-release migration window, a legacy integer `protocol_version: 1` (`min_version: 1`) `hello` is accepted, replied to with a v1-compatible `HelloResult` (`negotiated_version: 1`), and tagged in fleet tables as `protocol_version: "1.0.0-legacy"`, `protocol_compat: "legacy_v1"`. When `allow_legacy_v1 = false` (default), integer `protocol_version: 1` fails closed with `UNSUPPORTED_VERSION` and structured `error.data`. Non-`1` integers or mixed string/integer version fields always fail closed.
+   - **Forward-compatible minor evolution:** Evolving metadata/result payloads (`HelloParams`, `HelloResult`, `RegisterParams`, `AbilityManifest`, `CommandSpec`, `FleetHealthEntry`, `HealthGetResult`, `ProductAbilitiesRecord`) tolerate unknown optional fields from newer minor peers (e.g. `2.1.0`). Security-critical outer envelopes and auth payloads (`Envelope`, `ErrorObject`, `CommandInvokeParams`) strictly reject unknown fields (`additionalProperties: false` / `#[serde(deny_unknown_fields)]`).
    - Negotiates `max_frame_bytes = min(client.max_frame_bytes, 262_144)`.
-   - Declares `role` (`"product"` | `"client"`), `client` metadata (`service_id?`, `version`, `pid`, `instance_id`), and `capabilities[]`.
-   - `owod` replies with `negotiated_version`, `daemon_version`, `session_id`, `max_frame_bytes`, `ping_interval_ms`, `idle_timeout_ms`, `capabilities[]`, and authoritative `snapshot` (`theme_preset`, `config_rev`) so reconnecting peers resync immediately.
+   - Declares `role` (`"product"` | `"client"`), `client` metadata (`service_id?`, `version`, `pid`, `instance_id`), optional `spec_version`, and `capabilities[]`.
+   - `owod` replies with `negotiated_protocol_version`, `server_protocol_version`, `server_min_protocol_version`, optional `protocol_compat`, `daemon_version`, `session_id`, `max_frame_bytes`, `ping_interval_ms`, `idle_timeout_ms`, `capabilities[]` (including `"registry"`, `"theme.fanout"`, `"config.fanout"`, `"config.get"`, `"state"`, `"updates"`, `"events"`), and authoritative `snapshot` (`theme_preset`, `config_rev`) so reconnecting peers resync immediately.
    - Any non-`hello` frame before handshake completes fails with `HANDSHAKE_REQUIRED`.
+
+#### Fleet Protocol Compatibility Matrix (`owo doctor` / `owo status`)
+
+| Condition (vs `owod` `server_protocol_version` / `server_min_protocol_version`) | `protocol_compat` | `transport` | `owo doctor` / `owo status` Guidance |
+|---|---|---|---|
+| Same `MAJOR.MINOR` (online or offline manifest) | `current` | `owod` \| `offline` | Healthy / current |
+| Same `MAJOR`, `peer.minor < server.minor`, `peer >= server_min` | `minor_behind` | `owod` \| `offline` | Compatible; recommend `owo update` |
+| Same `MAJOR`, `peer.minor > server.minor`, `server >= peer_min` | `minor_ahead` | `owod` \| `offline` | Compatible; `owod` behind peer minor |
+| Connected via `allow_legacy_v1 = true` integer `1` bridge (`"1.0.0-legacy"`) | `legacy_v1` | `owod` \| `legacy_control_sock` | Deprecated 1-release bridge; upgrade product |
+| `MAJOR` mismatch or `< min_protocol_version` | `incompatible` | `owod` \| `offline` | Action required: fail-closed handshake / `owo update` |
+| Offline manifest or legacy socket lacks `protocol_version` | `unknown` | `legacy_control_sock` \| `offline` | Unknown protocol version |
 2. **`register` (`req`/`res`, Product -> `owod`):**
    - Registers (or updates) a connected product's `service_id` (`^[a-z0-9][a-z0-9_-]{0,31}$`), `version`, `pid`, `capabilities[]`, optional `direct_socket_path` (Pillar 1 standalone fallback), and full **Ability Manifest**:
      - `commands[]`: `{ name, description, input_schema, output_schema, risk_tier, requires_approval }` (Draft 2020-12 schemas; `risk_tier` in `read_only | write | privileged | physical`).
@@ -150,7 +169,7 @@ All payloads are normatively defined by Draft 2020-12 JSON Schemas under [`schem
 ### 6.4 Health ([`health.schema.json`](schemas/health.schema.json))
 
 - **`health.report` (`notify`, Product -> `owod`):** Pushed on state transitions and on the `15 s` heartbeat: `service_id`, `status` (`starting | healthy | degraded | error | stopping`), `version`, `uptime_secs`, `subsystems[]`, optional `heartbeat_age_ms`, `ui_hang_count`, `last_error`.
-- **`health.get` (`req`/`res`, Caller -> `owod`):** Optional `service_id` filter and `probe_live` boolean (`250 ms` live probe). Returns `owod` health plus per-service status (including synthesized `offline` for installed-but-disconnected products).
+- **`health.get` (`req`/`res`, Caller -> `owod`):** Optional `service_id` filter and `probe_live` boolean (`250 ms` live probe). Returns `owod` health (`daemon_status`, `daemon_uptime_secs`, `daemon_version`, `daemon_protocol_version`, `daemon_min_protocol_version`) plus per-service status (`FleetHealthEntry`, including synthesized `offline` for installed-but-disconnected products, plus `protocol_version`, `negotiated_protocol_version`, `transport`, and `protocol_compat`).
 
 ### 6.5 Live Theme, Policy-Gated `config.get` & Config Fan-Out ([`theme-config.schema.json`](schemas/theme-config.schema.json))
 
@@ -204,7 +223,7 @@ All payloads are normatively defined by Draft 2020-12 JSON Schemas under [`schem
 | `OwO Speak` decrypted transcripts & `.owoe` vaults | **NO** | `~/Library/Application Support/owo/speak/*.owoe` | Opaque `record_id` only |
 | `OwO Print` camera JPEG frames, `.3mf`, `.stl`, G-code | **NO** | `owo-printd` worker ring & `0700` dirs | Opaque `snapshot_id` / validated path |
 | `OwO Maker` CAD/STEP/GLB/KiCad blobs | **NO** | Local workspace & `0700` artifact dirs | Opaque artifact ID / validated path |
-| `OwO Hardware` AMOLED pixel buffers & `.uf2`/firmware | **NO** | `owo-hw-broker` USB CDC / Zone B3 staging | Asset ID / verified digest |
+| `OwO Hardware` AMOLED pixel buffers, `.uf2`/firmware & viewer screenshots | **NO** | `owo-hw-broker` USB CDC / Zone B3 staging / `0700` `~/Library/Caches/owo/hardware/viewer-screenshots/` (`0600` PNGs) | Asset ID / verified digest / validated cache path only (zero base64 blobs over `owod.sock` or `ui_http.rs` `64 KiB` cap) |
 | `owo ui` HTML/CSS/JS/WOFF2 assets | **NO** | `owo-ui://` (`AF_UNIX`) or loopback `127.0.0.1` | Surface route `<surface>/<path>` |
 | Secrets, API keys, Keychain keys, SSH keys, printer Access Codes (`RULE-036`) | **NEVER** | macOS Keychain / Secure Enclave | Forbidden (`SECRET_REJECTED`) |
 

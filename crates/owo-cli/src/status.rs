@@ -3,6 +3,10 @@ use std::path::{Path, PathBuf};
 use owo_config::{ConfigDiagnostic, LkgConfigStore, PolicyTier};
 use serde::Serialize;
 
+use crate::ctl_client::{
+    FleetProtocolReport, OwodClientConfig, OwodOutcome, build_fleet_protocol_report,
+    owod_probe_status, resolve_owod_socket_path,
+};
 use crate::discovery::{DiscoverySnapshot, discover_system};
 use crate::ui_approvals::allowed_policy_services;
 
@@ -17,6 +21,7 @@ pub struct StatusReport {
     pub mcp_tiers: Vec<(String, String)>,
     pub config_diagnostics: Vec<ConfigDiagnostic>,
     pub discovery: DiscoverySnapshot,
+    pub fleet_protocol: FleetProtocolReport,
 }
 
 /// Builds a full `StatusReport` using OS-native discovery and live `0600` socket probes.
@@ -26,6 +31,13 @@ pub fn build_status_report(
     app_search_dirs: &[PathBuf],
 ) -> Result<StatusReport, String> {
     let discovery = discover_system(config_dir, runtime_dir, app_search_dirs);
+    let owod_probe = resolve_owod_socket_path(runtime_dir).ok().and_then(|sock| {
+        match owod_probe_status(&OwodClientConfig::for_socket(sock)) {
+            OwodOutcome::Ok(probe) => Some(probe),
+            OwodOutcome::Fallback(_) | OwodOutcome::FailClosed(_) => None,
+        }
+    });
+    let fleet_protocol = build_fleet_protocol_report(owod_probe.as_ref(), &discovery);
     let lkg = LkgConfigStore::new(config_dir, None);
     let effective = lkg.current().map_err(|e| e.to_string())?;
     let diagnostics = lkg.diagnostics().map_err(|e| e.to_string())?;
@@ -51,6 +63,7 @@ pub fn build_status_report(
         mcp_tiers,
         config_diagnostics: diagnostics,
         discovery,
+        fleet_protocol,
     })
 }
 
@@ -147,6 +160,32 @@ pub fn render_status_text(report: &StatusReport) -> String {
             sock.source,
             sock.socket_path.display()
         ));
+    }
+
+    out.push_str(&format!(
+        "\nProtocol Compatibility (owo-ctl {} min={}, owod={}):\n",
+        report.fleet_protocol.protocol_version,
+        report.fleet_protocol.min_protocol_version,
+        if report.fleet_protocol.owod_running {
+            "running"
+        } else {
+            "offline"
+        }
+    ));
+    if report.fleet_protocol.components.is_empty() {
+        out.push_str("  (no components discovered)\n");
+    } else {
+        for comp in &report.fleet_protocol.components {
+            let ver = comp.protocol_version.as_deref().unwrap_or("-");
+            let state = if comp.online { "online" } else { "offline" };
+            out.push_str(&format!(
+                "  - {:<12} {:<12} {:<12} [{} / {}]\n",
+                comp.service_id, ver, comp.protocol_status, state, comp.transport
+            ));
+            if let Some(ref hint) = comp.upgrade_hint {
+                out.push_str(&format!("      hint: {hint}\n"));
+            }
+        }
     }
 
     if !report.config_diagnostics.is_empty() {

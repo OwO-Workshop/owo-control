@@ -12,12 +12,22 @@ pub mod server;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
 pub mod transport;
+pub mod version;
 
 /// Canonical protocol identifier negotiated during `hello`.
 pub const PROTOCOL_NAME: &str = "owo-ctl";
 
-/// Current `owo-ctl` wire protocol major version.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Current `owo-ctl` SemVer 2.0.0 wire protocol version string.
+pub const PROTOCOL_VERSION_STR: &str = "2.0.0";
+
+/// Minimum supported `owo-ctl` SemVer 2.0.0 wire protocol version string.
+pub const MIN_PROTOCOL_VERSION_STR: &str = "2.0.0";
+
+/// Current `owo-ctl` wire protocol version (`2.0.0`).
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(2, 0, 0);
+
+/// Minimum supported `owo-ctl` wire protocol version (`2.0.0`).
+pub const MIN_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(2, 0, 0);
 
 /// Maximum `sockaddr_un.sun_path` length minus trailing NUL byte (`SPEC.md` §2.1).
 pub const MAX_SUN_PATH_BYTES: usize = 103;
@@ -101,4 +111,9 @@ pub use transport::{
     connect_verified_with_policy, darwin_user_temp_dir, ensure_socket_dir, resolve_socket_path,
     resolve_socket_path_with, set_nosigpipe, validate_socket_path, verify_socket_dir,
     verify_socket_file,
+};
+pub use version::{
+    DEFAULT_UPGRADE_CMD, LEGACY_V1_VERSION_STR, ProtocolCompat, ProtocolTransport, ProtocolVersion,
+    ProtocolVersionParseError, UnsupportedVersionData, classify_compat, is_valid_semver_or_legacy,
+    negotiate,
 };
