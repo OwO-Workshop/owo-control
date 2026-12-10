@@ -69,6 +69,9 @@ if command -v cargo-deny >/dev/null 2>&1 && [ -f "deny.toml" ]; then
   cargo deny check bans
 fi
 
+echo "==> Checking structural override ratchet (ADR-0001)"
+python3 scripts/check-override-ratchet.py
+
 echo "==> Checking scripts/uninstall.sh (Bash 3.2 syntax + dry-run + tests)"
 /bin/bash -n scripts/test-uninstall.sh
 /bin/bash ./scripts/test-uninstall.sh

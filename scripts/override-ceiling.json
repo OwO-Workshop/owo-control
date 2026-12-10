@@ -1,0 +1,32 @@
+{
+  "max_file_loc": 4750,
+  "max_rust_src_file_loc": 3129,
+  "max_prod_unsafe": 161,
+  "max_silent_drops": 32,
+  "unsafe_file_allowlist": [
+    "crates/owo-cli/src/daemon.rs",
+    "crates/owo-cli/src/install.rs",
+    "crates/owo-cli/src/monitor.rs",
+    "crates/owo-cli/src/one_cli.rs",
+    "crates/owo-cli/src/setup.rs",
+    "crates/owo-cli/src/state_cmd.rs",
+    "crates/owo-cli/src/touch_id.rs",
+    "crates/owo-cli/src/ui_approvals.rs",
+    "crates/owo-cli/src/ui_assets.rs",
+    "crates/owo-config/src/fs_sec.rs",
+    "crates/owo-config/src/manifest.rs",
+    "crates/owo-config/src/watcher.rs",
+    "crates/owo-fetch/src/error.rs",
+    "crates/owo-fetch/src/fetch.rs",
+    "crates/owo-fetch/src/sha256.rs",
+    "crates/owo-fetch/src/verify.rs",
+    "crates/owo-hw-broker/src/approval.rs",
+    "crates/owo-hw-broker/src/launchd.rs",
+    "crates/owo-hw-broker/src/main.rs",
+    "crates/owo-hw-broker/src/serial.rs",
+    "crates/owo-hw-broker/src/vial.rs",
+    "crates/owo-ipc/src/transport.rs",
+    "crates/owod/src/launchd.rs",
+    "crates/owod/src/reactor.rs"
+  ]
+}
