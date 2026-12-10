@@ -727,6 +727,150 @@ fn entitlements_lint_enforces_zone_b1_zero_network_and_zone_b2_exception()
 }
 
 #[test]
+fn entitlements_lint_enforces_zone_b1_p2p_scoped_allowlist()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(
+        EntitlementPolicy::parse("zone-b1-p2p")?,
+        EntitlementPolicy::ZoneB1ScopedP2p
+    );
+    assert_eq!(EntitlementPolicy::ZoneB1ScopedP2p.as_str(), "zone-b1-p2p");
+    assert!(EntitlementPolicy::parse("zone-b3").is_err());
+
+    // Empty plist fails closed (app-sandbox is mandatory).
+    assert!(matches!(
+        lint_entitlements_plist("", EntitlementPolicy::ZoneB1ScopedP2p),
+        Err(FetchError::ForbiddenEntitlement { ref entitlement, ref policy })
+            if entitlement.contains("com.apple.security.app-sandbox") && policy == "zone-b1-p2p"
+    ));
+
+    // Missing app-sandbox fails closed even when only network entitlements are present.
+    let missing_sandbox = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>com.apple.security.network.client</key><true/>
+    <key>com.apple.security.network.server</key><true/>
+</dict></plist>"#;
+    assert!(matches!(
+        lint_entitlements_plist(missing_sandbox, EntitlementPolicy::ZoneB1ScopedP2p),
+        Err(FetchError::ForbiddenEntitlement { ref entitlement, .. })
+            if entitlement.contains("com.apple.security.app-sandbox")
+    ));
+
+    // Explicitly false app-sandbox fails closed.
+    let sandbox_false = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>com.apple.security.app-sandbox</key><false/>
+    <key>com.apple.security.network.client</key><true/>
+    <key>com.apple.security.network.server</key><true/>
+</dict></plist>"#;
+    assert!(matches!(
+        lint_entitlements_plist(sandbox_false, EntitlementPolicy::ZoneB1ScopedP2p),
+        Err(FetchError::ForbiddenEntitlement { ref entitlement, .. })
+            if entitlement.contains("com.apple.security.app-sandbox")
+    ));
+
+    // Minimal sandbox-only and full scoped P2P allowlist both pass.
+    let sandbox_only = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>com.apple.security.app-sandbox</key><true/>
+</dict></plist>"#;
+    assert!(lint_entitlements_plist(sandbox_only, EntitlementPolicy::ZoneB1ScopedP2p).is_ok());
+
+    let p2p_valid = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>com.apple.security.app-sandbox</key><true/>
+    <key>com.apple.security.network.client</key><true/>
+    <key>com.apple.security.network.server</key><true/>
+</dict></plist>"#;
+    assert!(lint_entitlements_plist(p2p_valid, EntitlementPolicy::ZoneB1ScopedP2p).is_ok());
+    // Must remain rejected under Zone B1 zero-network and Zone B2 fetcher.
+    assert!(lint_entitlements_plist(p2p_valid, EntitlementPolicy::ZoneB1ZeroNetwork).is_err());
+    assert!(lint_entitlements_plist(p2p_valid, EntitlementPolicy::ZoneB2Fetcher).is_err());
+
+    // Explicitly false unlisted entitlement is not enabled and passes.
+    let p2p_false_tcc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>com.apple.security.app-sandbox</key><true/>
+    <key>com.apple.security.network.client</key><true/>
+    <key>com.apple.security.network.server</key><true/>
+    <key>com.apple.security.device.audio-input</key><false/>
+</dict></plist>"#;
+    assert!(lint_entitlements_plist(p2p_false_tcc, EntitlementPolicy::ZoneB1ScopedP2p).is_ok());
+
+    // Any enabled TCC or dangerous entitlement outside the 3-key allowlist fails closed.
+    for forbidden_key in [
+        "com.apple.security.device.audio-input",
+        "com.apple.security.device.camera",
+        "com.apple.security.automation.apple-events",
+        "com.apple.security.files.user-selected.read-write",
+        "com.apple.security.cs.allow-jit",
+        "com.apple.security.personal-information.addressbook",
+    ] {
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>com.apple.security.app-sandbox</key><true/>
+    <key>com.apple.security.network.client</key><true/>
+    <key>com.apple.security.network.server</key><true/>
+    <key>{forbidden_key}</key><true/>
+</dict></plist>"#
+        );
+        assert!(
+            matches!(
+                lint_entitlements_plist(&plist, EntitlementPolicy::ZoneB1ScopedP2p),
+                Err(FetchError::ForbiddenEntitlement { ref entitlement, ref policy })
+                    if entitlement == forbidden_key && policy == "zone-b1-p2p"
+            ),
+            "expected {forbidden_key} to be rejected under zone-b1-p2p"
+        );
+    }
+
+    // Malformed XML fails closed.
+    assert!(lint_entitlements_plist("<not-a-plist>", EntitlementPolicy::ZoneB1ScopedP2p).is_err());
+
+    // End-to-end codesign extraction + run_fetch with zone-b1-p2p policy.
+    let root = test_temp_dir("entitlements-p2p-bin")?;
+    let p2p_plist_path = root.join("owo-roomd.plist");
+    fs::write(&p2p_plist_path, p2p_valid)?;
+    let bin_copy = root.join("ls-with-p2p");
+    fs::copy("/bin/ls", &bin_copy)?;
+    let status = Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-", "--entitlements"])
+        .arg(&p2p_plist_path)
+        .arg(&bin_copy)
+        .status()?;
+    assert!(status.success(), "codesign with p2p entitlements failed");
+
+    assert!(verify_entitlements(&bin_copy, EntitlementPolicy::ZoneB1ScopedP2p).is_ok());
+    assert!(matches!(
+        verify_entitlements(&bin_copy, EntitlementPolicy::ZoneB1ZeroNetwork),
+        Err(FetchError::ForbiddenEntitlement { .. })
+    ));
+    assert!(matches!(
+        verify_entitlements(&bin_copy, EntitlementPolicy::ZoneB2Fetcher),
+        Err(FetchError::ForbiddenEntitlement { .. })
+    ));
+
+    let bin_sha = sha256_hex(&fs::read(&bin_copy)?);
+    let report = run_fetch(&FetchRequest {
+        source: FetchSource::FromFile(bin_copy),
+        digest: DigestSpec::Hex(bin_sha),
+        output_path: None,
+        stage_root: Some(root.join("stage")),
+        verify_codesign: true,
+        expected_team_id: None,
+        verify_stapler: false,
+        slsa_bundle: None,
+        slsa_repo: None,
+        entitlement_policy: Some(EntitlementPolicy::ZoneB1ScopedP2p),
+    })?;
+    assert_eq!(report.verification.codesign_verified, Some(true));
+    assert_eq!(report.verification.entitlements_verified, Some(true));
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
 fn slsa_sigstore_bundle_verifies_valid_and_rejects_failure_modes()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = test_temp_dir("slsa-e2e")?;
