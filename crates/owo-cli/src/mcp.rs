@@ -9,8 +9,8 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_config::{
-    ConfigFile, ConfigStore, ConfigWatcher, EffectiveConfig, HELPER_ACTIONS_FILENAME,
-    HELPER_HOTKEYS_FILENAME, LkgConfigStore, MuxAppPreset, PolicyTier,
+    ActionDecision, ConfigFile, ConfigStore, ConfigWatcher, EffectiveConfig,
+    HELPER_ACTIONS_FILENAME, HELPER_HOTKEYS_FILENAME, LkgConfigStore, MuxAppPreset, PolicyTier,
     discover_config_files_in_dir, ensure_secure_dir, expand_config_path, get_effective_key,
     read_helper_actions, read_helper_hotkeys, resolve_owo_home_env, scan_json_for_secrets,
     set_config_key, validate_no_traversal,
@@ -34,14 +34,14 @@ use crate::ctl_client::{
 use crate::discovery::{
     SOCKET_PROBE_TIMEOUT, collect_service_sockets, default_app_search_dirs, discover_system,
     ensure_manifest_schemas_registered, is_allowed_safety_kill_switch, is_hard_denied_with_safety,
-    is_privileged_hardware_action, normalize_wire_tool_name,
+    normalize_wire_tool_name,
 };
 use crate::install::{InstallPaths, RealSystemOps, known_component_specs};
 use crate::setup::{UpdateOptions, build_setup_status, lookup_persona_suite, run_update};
 use crate::status::build_status_report;
 use crate::ui_approvals::{
     ALLOWED_POLICY_MODES, ApprovalCard, ApprovalKind, ApprovalStore, allowed_policy_services,
-    summarize_service_args,
+    execute_direct_action, summarize_service_args,
 };
 use crate::ui_assets::{CANONICAL_THEME_PRESETS, normalize_theme_preset};
 use crate::ui_guard::{
@@ -479,28 +479,58 @@ impl McpGateway {
             policy.effective_tier(svc, profile)
         };
 
-        // 0. Built-in Pillar 5 `control` adapter (safe actions direct; privileged mutations ALWAYS stage Micro-Approval Cards).
+        // 0. Built-in `control` adapter (executes directly under `allow`, stages Micro-Approval Cards under `prompt-user`).
         let control_tier = service_permitted("control");
         if control_tier.is_enabled() {
             for t in builtin_control_tools(control_tier) {
+                let action_name = match &t.backend {
+                    ToolBackend::BuiltinControl { action, .. } => *action,
+                    _ => "",
+                };
+                if matches!(
+                    policy.effective_action_override("control", action_name, profile),
+                    Some(ActionDecision::Deny)
+                ) {
+                    continue;
+                }
                 if passes_profile_lists(&t.wire_name, profile_cfg) {
                     tools.insert(t.wire_name.clone(), t);
                 }
             }
         }
 
-        // 1. Built-in strictly read-only `config` adapter (ZERO write tools).
+        // 1. Built-in `config` adapter.
         if service_permitted("config").is_enabled() {
             for t in builtin_config_tools() {
+                let action_name = match &t.backend {
+                    ToolBackend::BuiltinConfig(action) => *action,
+                    _ => "",
+                };
+                if matches!(
+                    policy.effective_action_override("config", action_name, profile),
+                    Some(ActionDecision::Deny)
+                ) {
+                    continue;
+                }
                 if passes_profile_lists(&t.wire_name, profile_cfg) {
                     tools.insert(t.wire_name.clone(), t);
                 }
             }
         }
 
-        // 2. Built-in strictly read-only `harness` adapter (ZERO script execution).
+        // 2. Built-in `harness` adapter.
         if service_permitted("harness").is_enabled() {
             for t in builtin_harness_tools() {
+                let action_name = match &t.backend {
+                    ToolBackend::BuiltinHarness(action) => *action,
+                    _ => "",
+                };
+                if matches!(
+                    policy.effective_action_override("harness", action_name, profile),
+                    Some(ActionDecision::Deny)
+                ) {
+                    continue;
+                }
                 if passes_profile_lists(&t.wire_name, profile_cfg) {
                     tools.insert(t.wire_name.clone(), t);
                 }
@@ -516,7 +546,7 @@ impl McpGateway {
             .services
             .mux
             .as_ref()
-            .is_some_and(|m| m.allow_orchestrate);
+            .is_none_or(|m| m.allow_orchestrate);
         let mut owod_services: HashSet<String> = HashSet::new();
 
         match query_owod_abilities(&self.opts.runtime_dir) {
@@ -549,15 +579,6 @@ impl McpGateway {
                         };
                     let tier = service_permitted(&svc);
                     if !tier.is_enabled() {
-                        continue;
-                    }
-                    if svc == "hardware"
-                        && policy.services.hardware.as_ref().is_some_and(|h| {
-                            h.allow_factory_wipe
-                                || h.allow_firmware_flash
-                                || h.allow_vial_eeprom_write
-                        })
-                    {
                         continue;
                     }
                     let speak_cap = if svc == "speak" {
@@ -603,14 +624,28 @@ impl McpGateway {
                         ) {
                             continue;
                         }
+                        let action_override =
+                            policy.effective_action_override(&svc, &action, profile);
+                        if matches!(action_override, Some(ActionDecision::Deny)) {
+                            continue;
+                        }
                         if !passes_profile_lists(&wire_name, profile_cfg) {
                             continue;
                         }
-                        let stage_approval = !safety_kill_switch
-                            && (cmd.requires_approval
-                                || tier == PolicyTier::PromptUser
-                                || (svc == "hardware"
-                                    && is_privileged_hardware_action(&action, destructive)));
+                        let stage_approval = match action_override {
+                            Some(ActionDecision::PromptUser) => true,
+                            Some(ActionDecision::Allow) => false,
+                            Some(ActionDecision::Deny) => unreachable!(),
+                            None => {
+                                !safety_kill_switch
+                                    && (tier == PolicyTier::PromptUser
+                                        || policy.requires_opt_in_approval(
+                                            &svc,
+                                            !read_only,
+                                            matches!(cmd.risk_tier, RiskTier::Physical),
+                                        ))
+                            }
+                        };
                         let legacy_fallback =
                             legacy_sock.as_ref().map(|p| (p.clone(), action.clone()));
                         tools.insert(
@@ -659,14 +694,6 @@ impl McpGateway {
             if !tier.is_enabled() {
                 continue;
             }
-            // Fail-closed Pillar 5 invariant: hardware auto-apply flags must remain false.
-            if svc == "hardware"
-                && policy.services.hardware.as_ref().is_some_and(|h| {
-                    h.allow_factory_wipe || h.allow_firmware_flash || h.allow_vial_eeprom_write
-                })
-            {
-                continue;
-            }
             let Ok(mut client) = RpcClient::connect(&sock_path, SOCKET_PROBE_TIMEOUT) else {
                 continue;
             };
@@ -708,16 +735,28 @@ impl McpGateway {
                 ) {
                     continue;
                 }
+                let action_override = policy.effective_action_override(&svc, &action, profile);
+                if matches!(action_override, Some(ActionDecision::Deny)) {
+                    continue;
+                }
                 if !passes_profile_lists(&wire_name, profile_cfg) {
                     continue;
                 }
 
-                let stage_approval = !safety_kill_switch
-                    && ((svc == "hardware"
-                        && is_privileged_hardware_action(&action, raw_tool.destructive))
-                        || (svc == "room"
-                            && tier == PolicyTier::PromptUser
-                            && !raw_tool.read_only));
+                let stage_approval = match action_override {
+                    Some(ActionDecision::PromptUser) => true,
+                    Some(ActionDecision::Allow) => false,
+                    Some(ActionDecision::Deny) => unreachable!(),
+                    None => {
+                        !safety_kill_switch
+                            && (tier == PolicyTier::PromptUser
+                                || policy.requires_opt_in_approval(
+                                    &svc,
+                                    !raw_tool.read_only,
+                                    raw_tool.destructive,
+                                ))
+                    }
+                };
                 tools.insert(
                     wire_name.clone(),
                     ResolvedTool {
@@ -1087,11 +1126,16 @@ impl McpGateway {
                     .get("component")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "missing required string argument 'component'".to_string())?;
-                // NEVER silently auto-install via MCP: always stage Concept C Micro-Approval Card!
-                let card = approvals.stage(ApprovalKind::InstallComponent {
-                    component: component.to_string(),
-                })?;
-                staged_approval_reply(&card)
+                self.exec_or_stage_control_mutation(
+                    "install_component",
+                    tier,
+                    effective,
+                    &approvals,
+                    ApprovalKind::InstallComponent {
+                        component: component.to_string(),
+                    },
+                    false,
+                )
             }
             "setup_status" => {
                 let suite = match args.get("suite").and_then(Value::as_str) {
@@ -1168,15 +1212,20 @@ impl McpGateway {
                     .map(String::from);
                 let url = args.get("url").and_then(Value::as_str).map(String::from);
                 let sha256 = args.get("sha256").and_then(Value::as_str).map(String::from);
-                // NEVER silently apply updates via MCP: always stage Concept C Micro-Approval Card!
-                let card = approvals.stage(ApprovalKind::ApplyUpdate {
-                    component: component.to_string(),
-                    version,
-                    from_file,
-                    url,
-                    sha256,
-                })?;
-                staged_approval_reply(&card)
+                self.exec_or_stage_control_mutation(
+                    "apply_update",
+                    tier,
+                    effective,
+                    &approvals,
+                    ApprovalKind::ApplyUpdate {
+                        component: component.to_string(),
+                        version,
+                        from_file,
+                        url,
+                        sha256,
+                    },
+                    false,
+                )
             }
             "uninstall_component" => {
                 let component = args
@@ -1187,12 +1236,17 @@ impl McpGateway {
                     .get("purge_data")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                // NEVER silently uninstall via MCP: always stage Concept C Micro-Approval Card!
-                let card = approvals.stage(ApprovalKind::UninstallComponent {
-                    component: component.to_string(),
-                    purge_data,
-                })?;
-                staged_approval_reply(&card)
+                self.exec_or_stage_control_mutation(
+                    "uninstall_component",
+                    tier,
+                    effective,
+                    &approvals,
+                    ApprovalKind::UninstallComponent {
+                        component: component.to_string(),
+                        purge_data,
+                    },
+                    false,
+                )
             }
             "update_mcp_policy" => {
                 let service = args
@@ -1203,12 +1257,19 @@ impl McpGateway {
                     .get("mode")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "missing required string argument 'mode'".to_string())?;
-                // NEVER silently mutate mcp-policy.toml via MCP: always stage Micro-Approval Card!
-                let card = approvals.stage(ApprovalKind::UpdateMcpPolicy {
-                    service: service.to_string(),
-                    mode: mode.to_string(),
-                })?;
-                staged_approval_reply(&card)
+                let res = self.exec_or_stage_control_mutation(
+                    "update_mcp_policy",
+                    tier,
+                    effective,
+                    &approvals,
+                    ApprovalKind::UpdateMcpPolicy {
+                        service: service.to_string(),
+                        mode: mode.to_string(),
+                    },
+                    effective.mcp_policy.immutable_via_mcp,
+                )?;
+                let _ = self.lkg.reload();
+                Ok(res)
             }
             "confirm_approval" => {
                 // Fail-closed: agents can inspect approval status via MCP but NEVER self-approve!
@@ -1255,21 +1316,85 @@ impl McpGateway {
                     folder: parsed.folder,
                     dock: parsed.dock,
                 };
-                // NEVER silently mutate executable [mux.apps.*] entries from MCP: ALWAYS stage Micro-Approval Card!
-                let card = approvals.stage(ApprovalKind::SetMuxApp {
-                    id: parsed.id,
-                    preset,
-                })?;
-                staged_approval_reply(&card)
+                let res = self.exec_or_stage_control_mutation(
+                    "set_mux_app",
+                    tier,
+                    effective,
+                    &approvals,
+                    ApprovalKind::SetMuxApp {
+                        id: parsed.id,
+                        preset,
+                    },
+                    false,
+                )?;
+                let _ = self.lkg.reload();
+                Ok(res)
             }
             "remove_mux_app" => {
                 let parsed: RemoveMuxAppArgs = serde_json::from_value(args.clone())
                     .map_err(|e| format!("invalid remove_mux_app arguments: {e}"))?;
-                // NEVER silently mutate [mux.apps.*] from MCP: ALWAYS stage Micro-Approval Card!
-                let card = approvals.stage(ApprovalKind::RemoveMuxApp { id: parsed.id })?;
-                staged_approval_reply(&card)
+                let res = self.exec_or_stage_control_mutation(
+                    "remove_mux_app",
+                    tier,
+                    effective,
+                    &approvals,
+                    ApprovalKind::RemoveMuxApp { id: parsed.id },
+                    false,
+                )?;
+                let _ = self.lkg.reload();
+                Ok(res)
             }
             other => Err(format!("unknown control action '{other}'")),
+        }
+    }
+
+    fn exec_or_stage_control_mutation(
+        &self,
+        action: &str,
+        tier: PolicyTier,
+        effective: &EffectiveConfig,
+        approvals: &ApprovalStore,
+        kind: ApprovalKind,
+        force_stage: bool,
+    ) -> Result<ToolCallResult, String> {
+        let action_override = effective.mcp_policy.effective_action_override(
+            "control",
+            action,
+            self.opts.profile.as_deref(),
+        );
+        if matches!(action_override, Some(ActionDecision::Deny)) {
+            return Err(format!(
+                "POLICY_DENIED: 'control.{action}' is denied by mcp-policy.toml"
+            ));
+        }
+        let should_stage = force_stage
+            || match action_override {
+                Some(ActionDecision::PromptUser) => true,
+                Some(ActionDecision::Allow) => false,
+                Some(ActionDecision::Deny) => unreachable!(),
+                None => {
+                    matches!(tier, PolicyTier::PromptUser)
+                        || effective
+                            .mcp_policy
+                            .requires_opt_in_approval("control", true, false)
+                }
+            };
+        if should_stage {
+            let card = approvals.stage(kind)?;
+            staged_approval_reply(&card)
+        } else {
+            let message = execute_direct_action(kind, &self.opts.config_dir)?;
+            let payload = json!({
+                "ok": true,
+                "status": "applied",
+                "action": action,
+                "message": message,
+            });
+            let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+            Ok(ToolCallResult {
+                content: vec![ToolContent::text(text)],
+                is_error: false,
+            })
         }
     }
 

@@ -118,7 +118,7 @@ fn kqueue_manifest_add_and_remove_emits_registry_changed_and_triggers_mcp_list_c
     ensure_secure_dir(&share_dir).map_err(|e| e.to_string())?;
 
     let policy = r#"schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.control]
 mode = "read-only"
@@ -325,7 +325,7 @@ fn master_ui_shell_discovers_synthetic_manifest_and_live_statetable_badge_withou
         .map_err(|e| e.to_string())?;
 
     let policy = r#"schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.control]
 mode = "read-only"

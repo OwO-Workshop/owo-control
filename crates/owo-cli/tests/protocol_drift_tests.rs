@@ -84,7 +84,7 @@ impl Drop for ShortTempDir {
 
 fn write_allow_policy(cfg_dir: &Path) -> Result<(), String> {
     let policy = r#"schema_version = 1
-default_action = "off"
+default_action = "deny"
 fail_closed_on_invalid = true
 immutable_via_mcp = true
 
@@ -318,6 +318,10 @@ fn tier2_and_tier3_fleet_drift_across_status_doctor_daemon_abilities_and_mcp() -
         output_schema: Map::new(),
         risk_tier: RiskTier::ReadOnly,
         requires_approval: false,
+        async_job: false,
+        idempotent: false,
+        deprecated: false,
+        since_version: None,
     };
 
     // Fleet mix:

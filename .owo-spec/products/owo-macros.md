@@ -70,8 +70,8 @@ A lightweight, zero-network, native Apple Silicon (`arm64-apple-macos`) Swift da
    |-- Control Socket: ~/Library/Application Support/owo/macros/control.sock (0600 AF_UNIX)
    |     ├── Read-only tools: status, list_actions, get_profile, permission_status
    |     ├── Permission tools: request_permission, open_permission_settings (in-process TCC)
-   |     └── Mutating / exec tools (always prompt-user): set_action, remove_action,
-   |           set_profile, set_hop_hotkey, run_action -> Micro-Approval Card in `owo ui macros`
+   |     └── Mutating / exec tools (default allow; opt-in prompt-user via mcp-policy.toml): set_action, remove_action,
+   |           set_profile, set_hop_hotkey, run_action -> Micro-Approval Card in `owo ui macros` when opted in
    '-- Lifecycle: SMAppService login item; first run & relaunch -> `owo ui macros --detach`
 ```
 
@@ -83,10 +83,10 @@ Key architectural components:
    - Zero native settings window and zero `NSStatusItem` menu-bar icon.
    - Single-instance guard cleanly terminates legacy `dev.constdecimalserrno.uwu` (`3-key Claude`) and `dev.constdecimalserrno.owo-helper` (`OwO Helper`) processes so global hotkeys never conflict.
 3. **Mandatory Per-Product MCP Surface (`owo_macros_*`, `CHARTER.md` Pillar 5):**
-   - Exposes every user capability over `0600` `AF_UNIX` `owo-ctl/v1` / Service RPC v1 (`~/Library/Application Support/owo/macros/control.sock`), routed via `owo mcp --service macros` (with direct `control.sock` fallback when `owod` is absent) and CLI `owo macros <action>`, governed by `~/.config/owo/mcp-policy.toml` (`services.macros`, default `read-only`):
-     - **Direct (`read-only`):** `owo_macros_get_status`, `owo_macros_list_actions`, `owo_macros_get_profile`, `owo_macros_permission_status`.
+   - Exposes every user capability over `0600` `AF_UNIX` `owo-ctl/v1` / Service RPC v1 (`~/Library/Application Support/owo/macros/control.sock`), routed via `owo mcp --service macros` (with direct `control.sock` fallback when `owod` is absent) and CLI `owo macros <action>`, governed by `~/.config/owo/mcp-policy.toml` (`services.macros`, Start-Free Default `allow`):
+     - **Read-only tools:** `owo_macros_get_status`, `owo_macros_list_actions`, `owo_macros_get_profile`, `owo_macros_permission_status`.
      - **In-Process Permission Contract:** `owo_macros_request_permission` (Accessibility / Automation), `owo_macros_open_permission_settings`.
-     - **Always `prompt-user` (Trust-Boundary Mutations & Execution — never silently auto-applied):** `owo_macros_set_action`, `owo_macros_remove_action`, `owo_macros_set_profile`, `owo_macros_set_hop_hotkey`, `owo_macros_run_action` — each stages a 1-click human **Micro-Approval Card** in `owo ui macros` before writing `~/.config/owo/macros.toml` or executing a macro action.
+     - **Mutating & execution tools (default `allow`; opt-in `prompt-user` via `mcp-policy.toml`):** `owo_macros_set_action`, `owo_macros_remove_action`, `owo_macros_set_profile`, `owo_macros_set_hop_hotkey`, `owo_macros_run_action` — execute directly under default `allow`, or stage a 1-click human **Micro-Approval Card** in `owo ui macros` when `prompt-user` is opted in.
 
 ---
 
@@ -108,7 +108,7 @@ Per [`CHARTER.md`](../CHARTER.md) Pillar 2 and [`policies/security.md`](../polic
 | Surface | Threat | Enforced Invariant |
 |---|---|---|
 | **Macro Action Config (`macros.toml`)** | Ambiguous action dispatch, shell injection, or symlink/traversal escape via `script` | Schema (`schemas/v1/macros.schema.json`) enforces `additionalProperties: false` and `oneOf` so every slot holds **exactly one** key (`type`, `run`, or `script`). `run` executes explicit argv directly via `execve` (zero `sh -c`). `script` rejects `..` traversal, symlinks, and non-user-owned executables. Zero force unwraps on untrusted JSON/TOML/IPC. |
-| **MCP Trust Boundary (`owo_macros_*`)** | Prompt-injected agent silently rewriting hotkeys or running arbitrary shell/keystroke macros | `services.macros` in `mcp-policy.toml` defaults to `read-only` with `allow_unapproved_writes = false` and `allow_unapproved_exec = false` (`const: false`). Every macro write and action execution resolves to `prompt-user` and stages a 1-click Micro-Approval Card in `owo ui macros`. |
+| **MCP Permissions (`owo_macros_*`)** | Unwanted hotkey rewrites or macro execution when guardrails are enabled | `services.macros` in `mcp-policy.toml` follows the Start-Free Default (`allow`); users can opt into `read-only`, `prompt-user` (staging a 1-click Micro-Approval Card in `owo ui macros`), or `deny` per-service or per-action. |
 | **Local IPC (`control.sock`)** | Unauthorized local process triggering macros or mutating bindings | `~/Library/Application Support/owo/macros/control.sock` is created `0600` inside a `0700` non-symlink directory and verifies `getpeereid()` UID + `LOCAL_PEERTOKEN` on every connection. |
 | **TCC & Login Item Safety** | Broken Accessibility grants after update, DMG/AppTranslocation login-item registration, dual-instance key fights | Signed + notarized with Developer ID so Accessibility TCC persists cleanly. Refuses to register `SMAppService` login item from `/Volumes/` or `/AppTranslocation/`. Single-instance guard terminates legacy `dev.constdecimalserrno.uwu` and `dev.constdecimalserrno.owo-helper`. Fails closed with explicit permission status when Accessibility is missing. |
 | **Zero-Network Core (Zone B1)** | Exfiltration of typed macros or active window titles over the network | Binary holds zero network entitlements (CI-linted). Zero outbound sockets or analytics. |

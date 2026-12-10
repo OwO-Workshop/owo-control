@@ -653,7 +653,7 @@ pub fn is_hard_denied_with_safety(
                 || action.contains("cloud_quote")
                 || action.contains("remote_fab")
         }
-        "config" | "harness" => !read_only || destructive,
-        _ => destructive,
+        "config" | "harness" => false,
+        _ => false,
     }
 }

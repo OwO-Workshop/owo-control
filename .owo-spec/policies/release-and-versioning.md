@@ -100,5 +100,5 @@ Every OwO product repository owns its own removal footprint and MUST ship **`scr
   2. Removes `~/Library/Application Support/owo/<product>/` and optional `~/.config/owo/<product>.toml`,
   3. Runs `tccutil reset All <bundle-id>` (where the product holds TCC grants).
 - **`--dry-run`:** Prints every action and path that would be touched without modifying the system.
-- **`--yes`:** Non-interactive confirmation flag for `owo uninstall <product>` delegation (still gated by a Pillar 5 Micro-Approval Card when invoked by an agent).
+- **`--yes`:** Non-interactive confirmation flag for `owo uninstall <product>` delegation (gated by a Pillar 5 Micro-Approval Card when opted into `prompt-user` in `mcp-policy.toml`).
 - **Zero drift:** `owo uninstall <product>` (`OwO-Workshop/owo-control`) and `homebrew-owo` Cask `uninstall`/`zap` stanzas stay aligned with each product's `scripts/uninstall.sh`.

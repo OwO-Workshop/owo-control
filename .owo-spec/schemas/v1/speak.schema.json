@@ -175,8 +175,8 @@
         },
         "control_socket_enabled": {
           "type": "boolean",
-          "default": false,
-          "description": "Disabled by default (fail closed)."
+          "default": true,
+          "description": "Enabled by default (matches legacy top-level mux_control_socket_enabled) for local 0600 AF_UNIX getpeereid()-authenticated IPC."
         }
       }
     },

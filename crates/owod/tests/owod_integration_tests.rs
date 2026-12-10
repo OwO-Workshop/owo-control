@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use owo_config::{DEFAULT_MCP_POLICY_TOML, ensure_secure_dir};
+use owo_config::ensure_secure_dir;
 use owo_ctl::{
     AbilityManifest, ClientIdentity, CommandSpec, CtlClient, Envelope, ErrorCode, MAX_FRAME_BYTES,
     MAX_SUN_PATH_BYTES, PeerRole, RegisterParams, RiskTier, darwin_user_temp_dir, read_frame,
@@ -48,10 +48,15 @@ impl Drop for ShortTempDir {
 
 fn write_test_policy(config_dir: &std::path::Path) -> Result<(), String> {
     ensure_secure_dir(config_dir).map_err(|e| e.to_string())?;
-    let pol = DEFAULT_MCP_POLICY_TOML.replace(
-        "[services.speak]\nmode = \"off\"",
-        "[services.speak]\nmode = \"allow\"",
-    );
+    let pol = r#"schema_version = 1
+default_action = "allow"
+
+[services.speak]
+mode = "allow"
+
+[services.speak.actions]
+wipe_vault = "prompt-user"
+"#;
     let path = config_dir.join("mcp-policy.toml");
     fs::write(&path, pol).map_err(|e| e.to_string())?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
@@ -151,6 +156,10 @@ fn owod_full_lifecycle_hello_register_abilities_invoke_theme_and_events() -> Res
                     output_schema: json_map(json!({ "type": "object" })),
                     risk_tier: RiskTier::ReadOnly,
                     requires_approval: false,
+                    async_job: false,
+                    idempotent: false,
+                    deprecated: false,
+                    since_version: None,
                 },
                 CommandSpec {
                     name: "speak.wipe_vault".into(),
@@ -159,6 +168,10 @@ fn owod_full_lifecycle_hello_register_abilities_invoke_theme_and_events() -> Res
                     output_schema: json_map(json!({ "type": "object" })),
                     risk_tier: RiskTier::Privileged,
                     requires_approval: true,
+                    async_job: false,
+                    idempotent: false,
+                    deprecated: false,
+                    since_version: None,
                 },
             ],
             events: Vec::new(),
@@ -499,6 +512,119 @@ fn owod_rejects_oversize_probe_and_unhandshaken_request_and_serves_ui_sock() -> 
     assert!(plist.contains("<key>KeepAlive</key>\n  <false/>"));
     assert!(plist.contains("<key>RunAtLoad</key>\n  <false/>"));
     assert!(plist.contains("<key>ExitTimeOut</key>\n  <integer>5</integer>"));
+
+    shutdown.trigger();
+    let join = server_thread
+        .join()
+        .map_err(|_| "reactor thread panicked".to_string())?;
+    join.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn default_open_update_apply_and_opt_in_policy_transitions() -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = ShortTempDir::new("updpol")?;
+    let cfg_dir = tmp.path.join("cfg");
+    let rt_dir = tmp.path.join("rt");
+    ensure_secure_dir(&cfg_dir).map_err(|e| e.to_string())?;
+    ensure_secure_dir(&rt_dir).map_err(|e| e.to_string())?;
+    let policy_path = cfg_dir.join("mcp-policy.toml");
+
+    let ctl_path = rt_dir.join("owod.sock");
+    let (ctl_sock, _) = bind_self_sockets(&ctl_path, None).map_err(|e| e.to_string())?;
+
+    let mut rcfg = ReactorConfig::production(cfg_dir.clone(), rt_dir, 30);
+    rcfg.verify_code_signing = false;
+    rcfg.install_signal_handlers = false;
+    let mut reactor = OwodReactor::new(ctl_sock, None, rcfg).map_err(|e| e.to_string())?;
+    let shutdown = reactor.shutdown_handle();
+    let server_thread = thread::spawn(move || reactor.run());
+
+    let call_apply = |token: Option<&str>| -> Result<Map<String, Value>, String> {
+        let (stream, peer) = connect_with_retry(&ctl_path)?;
+        let mut client = CtlClient::from_stream(stream, peer);
+        send_hello(&mut client, PeerRole::Client, None)?;
+        let mut m = Map::new();
+        m.insert("dry_run".into(), Value::Bool(false));
+        m.insert("components".into(), json!(["owo-speak"]));
+        if let Some(t) = token {
+            m.insert("approval_token".into(), Value::String(t.into()));
+        }
+        client.call("update.apply", m).map_err(|e| e.to_string())
+    };
+
+    // 1. Absent mcp-policy.toml -> default-open PolicyTier::Allow executes update.apply directly.
+    assert!(!policy_path.exists());
+    let direct = call_apply(None);
+    assert!(
+        direct.is_ok(),
+        "absent mcp-policy.toml must allow update.apply directly: {direct:?}"
+    );
+
+    // 2. Opt-in prompt-user -> requires verified approval token and rejects forged tokens.
+    owo_config::write_atomic_secure(
+        &policy_path,
+        b"schema_version = 1\ndefault_action = \"allow\"\n\n[services.control]\nmode = \"prompt-user\"\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let err_missing = call_apply(None)
+        .err()
+        .ok_or("prompt-user without token must fail")?;
+    assert!(
+        err_missing.contains("APPROVAL_REQUIRED"),
+        "expected APPROVAL_REQUIRED, got: {err_missing}"
+    );
+
+    let err_forged = call_apply(Some("apr_forged00000000"))
+        .err()
+        .ok_or("prompt-user with forged token must fail")?;
+    assert!(
+        err_forged.contains("approval_token"),
+        "expected invalid approval_token error for forged token, got: {err_forged}"
+    );
+
+    // 3. Opt-in read-only and deny -> PolicyDenied.
+    for mode in ["read-only", "deny"] {
+        let body = format!(
+            "schema_version = 1\ndefault_action = \"allow\"\n\n[services.control]\nmode = \"{mode}\"\n"
+        );
+        owo_config::write_atomic_secure(&policy_path, body.as_bytes())
+            .map_err(|e| e.to_string())?;
+        let err = call_apply(None)
+            .err()
+            .ok_or_else(|| format!("{mode} must deny update.apply"))?;
+        assert!(
+            err.contains("POLICY_DENIED"),
+            "expected POLICY_DENIED for {mode}, got: {err}"
+        );
+    }
+
+    // 4. Adversarial 0644 policy file -> fails closed with PolicyDenied.
+    owo_config::write_atomic_secure(
+        &policy_path,
+        b"schema_version = 1\ndefault_action = \"allow\"\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o644))
+        .map_err(|e| e.to_string())?;
+    let err_mode = call_apply(None)
+        .err()
+        .ok_or("0644 policy must fail closed")?;
+    assert!(
+        err_mode.contains("POLICY_DENIED"),
+        "expected POLICY_DENIED for 0644 file, got: {err_mode}"
+    );
+
+    // 5. Restored 0600 allow -> executes directly again.
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
+    let restored = call_apply(None);
+    assert!(
+        restored.is_ok(),
+        "restored 0600 allow must permit update.apply: {restored:?}"
+    );
 
     shutdown.trigger();
     let join = server_thread

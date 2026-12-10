@@ -80,16 +80,19 @@ preset = "midnight"
     assert!(eff.speak().is_none());
     assert!(eff.hardware().is_none());
     assert!(eff.harness().is_none());
-    // Missing mcp-policy.toml fails closed to off.
-    assert!(!eff.mcp_policy_valid);
-    assert_eq!(eff.mcp_policy.effective_tier("mux", None), PolicyTier::Off);
+    // Missing mcp-policy.toml resolves to default-open Allow (mcp_policy_valid = true).
+    assert!(eff.mcp_policy_valid);
+    assert_eq!(
+        eff.mcp_policy.effective_tier("mux", None),
+        PolicyTier::Allow
+    );
     assert_eq!(
         eff.mcp_policy.effective_tier("speak", None),
-        PolicyTier::Off
+        PolicyTier::Allow
     );
     assert_eq!(
         eff.mcp_policy.effective_tier("config", None),
-        PolicyTier::Off
+        PolicyTier::Allow
     );
     Ok(())
 }
@@ -115,7 +118,7 @@ fn validates_all_six_schemas_and_rejects_violations() -> Result<(), Box<dyn Erro
     )?;
     parse_and_validate_toml(
         &ConfigFile::mcp_policy(),
-        "schema_version = 1\ndefault_action = \"off\"\n[services.config]\nmode = \"read-only\"\n",
+        "schema_version = 1\ndefault_action = \"deny\"\n[services.config]\nmode = \"read-only\"\n",
     )?;
 
     // Reject /tmp in ssh_control_dir (not constraint)
@@ -152,17 +155,17 @@ fn validates_all_six_schemas_and_rejects_violations() -> Result<(), Box<dyn Erro
         Err(ConfigError::SchemaViolation { .. })
     ));
 
-    // Reject mcp-policy config.allow_writes = true (strictly const: false)
+    // Reject unknown property on mcp-policy servicePolicy (additionalProperties: false)
     let bad_mcp = parse_and_validate_toml(
         &ConfigFile::mcp_policy(),
-        "schema_version = 1\ndefault_action = \"off\"\n[services.config]\nmode = \"read-only\"\nallow_writes = true\n",
+        "schema_version = 1\ndefault_action = \"deny\"\n[services.config]\nmode = \"read-only\"\nallow_writes = true\n",
     );
     assert!(matches!(bad_mcp, Err(ConfigError::SchemaViolation { .. })));
 
     // Valid mcp-policy with services.control
     parse_and_validate_toml(
         &ConfigFile::mcp_policy(),
-        "schema_version = 1\ndefault_action = \"off\"\n[services.control]\nmode = \"prompt-user\"\nrequire_approval_for_writes = true\n",
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.control]\nmode = \"prompt-user\"\nrequire_touch_id = true\n",
     )?;
 
     Ok(())
@@ -279,7 +282,7 @@ fn lkg_retains_good_config_on_corrupt_toml_and_fails_closed_on_policy_tamper()
     )?;
     write_atomic_secure(
         &policy_path,
-        b"schema_version = 1\ndefault_action = \"off\"\n[services.config]\nmode = \"read-only\"\n",
+        b"schema_version = 1\ndefault_action = \"deny\"\n[services.config]\nmode = \"read-only\"\n",
     )?;
 
     let lkg = LkgConfigStore::new(&tmp.path, None);
@@ -435,16 +438,11 @@ fn parses_print_service_mcp_policy_and_enforces_const_invariants() -> Result<(),
     let tmp = TempDir::new("print-pol")?;
     let policy_toml = r#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.print]
 mode = "prompt-user"
-require_approval_for_physical_actions = true
-allow_unapproved_start_print = false
-allow_unapproved_temps = false
-allow_unapproved_stop_print = false
-allow_unapproved_gcode = false
-allow_public_ip_connections = false
+require_touch_id = true
 
 [profiles.slicer.services]
 print = "read-only"
@@ -477,17 +475,10 @@ print = "read-only"
         PolicyTier::Off
     );
 
-    // Violating any print const invariant must be rejected by schema validation.
-    for bad_line in [
-        "require_approval_for_physical_actions = false",
-        "allow_unapproved_start_print = true",
-        "allow_unapproved_temps = true",
-        "allow_unapproved_stop_print = true",
-        "allow_unapproved_gcode = true",
-        "allow_public_ip_connections = true",
-    ] {
+    // Unknown properties or invalid tiers on servicePolicy must be rejected by schema validation.
+    for bad_line in ["mode = \"off\"", "unknown_flag = true"] {
         let toml = format!(
-            "schema_version = 1\ndefault_action = \"off\"\n[services.print]\nmode = \"prompt-user\"\n{bad_line}\n"
+            "schema_version = 1\ndefault_action = \"deny\"\n[services.print]\n{bad_line}\n"
         );
         let res = parse_and_validate_toml(&ConfigFile::mcp_policy(), &toml);
         assert!(
@@ -1207,12 +1198,10 @@ fn parses_maker_service_mcp_policy_and_enforces_const_invariants() -> Result<(),
     let tmp = TempDir::new("maker-pol")?;
     let policy_toml = r#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.maker]
 mode = "read-only"
-allow_cloud_upload = false
-allow_unapproved_writes = false
 
 [profiles.maker.services]
 maker = "prompt-user"
@@ -1246,13 +1235,13 @@ print = "read-only"
         PolicyTier::Off
     );
 
-    // Violating any maker const invariant must be rejected by schema validation.
+    // Disallowed extra properties on maker servicePolicy must be rejected by schema validation.
     for bad_line in [
         "allow_cloud_upload = true",
         "allow_unapproved_writes = true",
     ] {
         let toml = format!(
-            "schema_version = 1\ndefault_action = \"off\"\n[services.maker]\nmode = \"read-only\"\n{bad_line}\n"
+            "schema_version = 1\ndefault_action = \"deny\"\n[services.maker]\nmode = \"read-only\"\n{bad_line}\n"
         );
         let res = parse_and_validate_toml(&ConfigFile::mcp_policy(), &toml);
         assert!(
@@ -1475,7 +1464,6 @@ default_printer = "h2c_desk"
 [safety]
 lan_only = true
 allow_public_ips = false
-require_approval_for_physical_actions = true
 approval_ttl_secs = 120
 require_live_bed_frame = true
 
@@ -1586,12 +1574,10 @@ fn parses_macros_service_mcp_policy_and_enforces_const_invariants() -> Result<()
     let tmp = TempDir::new("macros-pol")?;
     let policy_toml = r#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.macros]
 mode = "read-only"
-allow_unapproved_writes = false
-allow_unapproved_exec = false
 
 [profiles.dev.services]
 macros = "prompt-user"
@@ -1624,13 +1610,13 @@ macros = "prompt-user"
         PolicyTier::Off
     );
 
-    // Violating any macros const invariant must be rejected by schema validation.
+    // Disallowed extra properties on macros servicePolicy must be rejected by schema validation.
     for bad_line in [
         "allow_unapproved_writes = true",
         "allow_unapproved_exec = true",
     ] {
         let toml = format!(
-            "schema_version = 1\ndefault_action = \"off\"\n[services.macros]\nmode = \"read-only\"\n{bad_line}\n"
+            "schema_version = 1\ndefault_action = \"deny\"\n[services.macros]\nmode = \"read-only\"\n{bad_line}\n"
         );
         let res = parse_and_validate_toml(&ConfigFile::mcp_policy(), &toml);
         assert!(
@@ -1648,7 +1634,7 @@ fn canonical_persona_suite_profiles_intersect_policy_and_fail_closed_on_unknown(
     let tmp = TempDir::new("persona-prof")?;
     let policy_toml = r#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.control]
 mode = "prompt-user"
@@ -1771,7 +1757,7 @@ mode = "allow"
     // Explicit `[profiles.dev]` narrows/overrides without leaking non-dev services.
     let override_toml = r#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.control]
 mode = "prompt-user"
@@ -1789,7 +1775,7 @@ mode = "allow"
 tool_denylist = ["owo_control_get_status"]
 
 [profiles.dev.services]
-control = "off"
+control = "deny"
 config = "allow"
 "#;
     write_atomic_secure(
@@ -1801,10 +1787,10 @@ config = "allow"
         eff2.mcp_policy.effective_tier("control", Some("dev")),
         PolicyTier::Off
     );
-    // Hard invariant: `config` never exceeds `read-only`.
+    // `config` honors explicit profile override (`allow`) without hardcoded read-only cap.
     assert_eq!(
         eff2.mcp_policy.effective_tier("config", Some("dev")),
-        PolicyTier::ReadOnly
+        PolicyTier::Allow
     );
     assert_eq!(
         eff2.mcp_policy.effective_tier("macros", Some("dev")),
@@ -1917,18 +1903,18 @@ fn bootstrap_ui_config_dir_bootstraps_policy_tightens_0644_migrates_schema_and_r
     let store = ConfigStore::new(&fresh.path);
     let (eff, _) = store.load_strict(None)?;
     assert!(eff.mcp_policy_valid);
-    assert_eq!(eff.mcp_policy.default_action, PolicyTier::Off);
+    assert_eq!(eff.mcp_policy.default_action, PolicyTier::Allow);
     assert_eq!(
         eff.mcp_policy.effective_tier("control", None),
-        PolicyTier::PromptUser
+        PolicyTier::Allow
     );
     assert_eq!(
         eff.mcp_policy.effective_tier("speak", None),
-        PolicyTier::Off
+        PolicyTier::Allow
     );
     assert_eq!(
         eff.mcp_policy.effective_tier("print", None),
-        PolicyTier::ReadOnly
+        PolicyTier::Allow
     );
 
     // Second run is a clean no-op.
@@ -1979,6 +1965,160 @@ fn bootstrap_ui_config_dir_bootstraps_policy_tightens_0644_migrates_schema_and_r
         fs::symlink_metadata(&outside)?.permissions().mode() & 0o777,
         0o644
     );
+
+    Ok(())
+}
+
+#[test]
+fn policy_tier_default_open_and_deny_alias_serde() -> Result<(), Box<dyn Error>> {
+    use owo_config::{ActionDecision, McpPolicyConfig};
+
+    assert_eq!(PolicyTier::default(), PolicyTier::Allow);
+    assert_eq!(PolicyTier::Off.as_str(), "deny");
+    assert_eq!(PolicyTier::Allow.as_str(), "allow");
+
+    // Both "deny" and legacy "off" deserialize to PolicyTier::Off; serializes canonically as "deny".
+    assert_eq!(
+        serde_json::from_str::<PolicyTier>("\"deny\"")?,
+        PolicyTier::Off
+    );
+    assert_eq!(
+        serde_json::from_str::<PolicyTier>("\"off\"")?,
+        PolicyTier::Off
+    );
+    assert_eq!(serde_json::to_string(&PolicyTier::Off)?, "\"deny\"");
+
+    // Minimal policy `{ schema_version = 1 }` defaults to Allow for every service including speak/config/harness.
+    let minimal: McpPolicyConfig = serde_json::from_value(serde_json::json!({
+        "schema_version": 1
+    }))?;
+    assert_eq!(minimal.default_action, PolicyTier::Allow);
+    assert!(!minimal.immutable_via_mcp);
+    for svc in [
+        "control", "config", "harness", "mux", "speak", "hardware", "print", "custom",
+    ] {
+        assert_eq!(minimal.effective_tier(svc, None), PolicyTier::Allow);
+    }
+
+    // Per-action override precedence: deny > prompt-user > allow.
+    let tmp = TempDir::new("action-prec")?;
+    let policy_toml = r#"
+schema_version = 1
+default_action = "allow"
+
+[actions]
+owo_control_apply_update = "prompt-user"
+
+[services.control]
+mode = "allow"
+
+[services.control.actions]
+apply_update = "deny"
+install_component = "prompt-user"
+
+[profiles.dev.actions]
+owo_control_install_component = "allow"
+"#;
+    write_atomic_secure(
+        &ConfigFile::mcp_policy().path_in(&tmp.path),
+        policy_toml.as_bytes(),
+    )?;
+    let store = ConfigStore::new(&tmp.path);
+    let (eff, _) = store.load_strict(None)?;
+    assert!(eff.mcp_policy_valid);
+    // Stricter wins between top-level prompt-user and service-level deny -> Deny.
+    assert_eq!(
+        eff.mcp_policy
+            .effective_action_override("control", "apply_update", None),
+        Some(ActionDecision::Deny)
+    );
+    assert_eq!(
+        eff.mcp_policy
+            .effective_action_override("control", "install_component", None),
+        Some(ActionDecision::PromptUser)
+    );
+    // Profile action overrides service/top-level action.
+    assert_eq!(
+        eff.mcp_policy
+            .effective_action_override("control", "install_component", Some("dev")),
+        Some(ActionDecision::Allow)
+    );
+    Ok(())
+}
+
+#[test]
+fn lkg_hot_reload_transitions_absent_prompt_deny_corrupt_restored_allow()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("lkg-policy-sim")?;
+    let policy_path = ConfigFile::mcp_policy().path_in(&tmp.path);
+    let lkg = LkgConfigStore::new(&tmp.path, None);
+
+    // 1. Absent -> default-open Allow, mcp_policy_valid = true.
+    let s1 = lkg.current()?;
+    assert!(s1.mcp_policy_valid);
+    assert_eq!(
+        s1.mcp_policy.effective_tier("control", None),
+        PolicyTier::Allow
+    );
+    assert_eq!(
+        s1.mcp_policy.effective_tier("hardware", None),
+        PolicyTier::Allow
+    );
+
+    // 2. Opt-in prompt-user.
+    write_atomic_secure(
+        &policy_path,
+        b"schema_version = 1\n[services.control]\nmode = \"prompt-user\"\n",
+    )?;
+    lkg.reload()?;
+    let s2 = lkg.current()?;
+    assert!(s2.mcp_policy_valid);
+    assert_eq!(
+        s2.mcp_policy.effective_tier("control", None),
+        PolicyTier::PromptUser
+    );
+    assert_eq!(
+        s2.mcp_policy.effective_tier("hardware", None),
+        PolicyTier::Allow
+    );
+
+    // 3. Opt-in deny.
+    write_atomic_secure(
+        &policy_path,
+        b"schema_version = 1\ndefault_action = \"deny\"\n",
+    )?;
+    lkg.reload()?;
+    let s3 = lkg.current()?;
+    assert!(s3.mcp_policy_valid);
+    assert_eq!(
+        s3.mcp_policy.effective_tier("control", None),
+        PolicyTier::Off
+    );
+
+    // 4. Corrupt TOML -> fail-closed all-off + mcp_policy_valid = false.
+    write_atomic_secure(&policy_path, b"schema_version = [[[corrupt")?;
+    lkg.reload()?;
+    let s4 = lkg.current()?;
+    assert!(!s4.mcp_policy_valid);
+    assert_eq!(
+        s4.mcp_policy.effective_tier("control", None),
+        PolicyTier::Off
+    );
+    assert!(!lkg.diagnostics()?.is_empty());
+
+    // 5. Restored allow -> Allow + mcp_policy_valid = true.
+    write_atomic_secure(
+        &policy_path,
+        b"schema_version = 1\ndefault_action = \"allow\"\n",
+    )?;
+    lkg.reload()?;
+    let s5 = lkg.current()?;
+    assert!(s5.mcp_policy_valid);
+    assert_eq!(
+        s5.mcp_policy.effective_tier("control", None),
+        PolicyTier::Allow
+    );
+    assert!(lkg.diagnostics()?.is_empty());
 
     Ok(())
 }

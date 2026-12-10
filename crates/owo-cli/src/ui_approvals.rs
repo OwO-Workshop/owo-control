@@ -82,8 +82,18 @@ pub fn is_allowed_policy_service(service: &str) -> bool {
     is_valid_service_name(service) && allowed_policy_services().iter().any(|s| s == service)
 }
 
-/// Strict allowlist of MCP policy tiers.
-pub const ALLOWED_POLICY_MODES: [&str; 4] = ["off", "read-only", "prompt-user", "allow"];
+/// Strict allowlist of MCP policy tiers (`mcp-policy.schema.json`).
+pub const ALLOWED_POLICY_MODES: [&str; 4] = ["deny", "read-only", "prompt-user", "allow"];
+
+fn normalize_policy_mode(raw: &str) -> Option<&'static str> {
+    match raw {
+        "deny" | "off" => Some("deny"),
+        "read-only" => Some("read-only"),
+        "prompt-user" => Some("prompt-user"),
+        "allow" => Some("allow"),
+        _ => None,
+    }
+}
 
 /// Maximum byte length of a `ServiceCall` argument summary shown on a Micro-Approval Card.
 const MAX_ARGS_SUMMARY_BYTES: usize = 512;
@@ -918,12 +928,13 @@ fn validate_and_describe(
                     allowed.join(", ")
                 ));
             }
-            if !ALLOWED_POLICY_MODES.contains(&tier.as_str()) {
-                return Err(format!(
+            let normalized_mode = normalize_policy_mode(&tier).ok_or_else(|| {
+                format!(
                     "invalid MCP policy tier '{mode}' (allowed: {})",
                     ALLOWED_POLICY_MODES.join(", ")
-                ));
-            }
+                )
+            })?;
+            let tier = normalized_mode.to_string();
             let danger = tier == "allow" || svc == "speak";
             Ok((
                 format!("Update MCP policy for {svc}"),
@@ -1175,6 +1186,13 @@ fn validate_and_describe(
     }
 }
 
+/// Validates and directly executes a control action without staging a Micro-Approval Card.
+/// Used when `mcp-policy.toml` resolves the action to `PolicyTier::Allow`.
+pub fn execute_direct_action(action: ApprovalKind, config_dir: &Path) -> Result<String, String> {
+    let (_, _, _, _, _, _, normalized) = validate_and_describe(action, None)?;
+    apply_approved_action(&normalized, config_dir)
+}
+
 fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<String, String> {
     match action {
         ApprovalKind::InstallComponent { component } => {
@@ -1228,15 +1246,16 @@ fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<Str
             ))
         }
         ApprovalKind::UpdateMcpPolicy { service, mode } => {
-            if !is_allowed_policy_service(service) || !ALLOWED_POLICY_MODES.contains(&mode.as_str())
-            {
+            let normalized_mode = normalize_policy_mode(mode)
+                .ok_or_else(|| "policy update target failed allowlist re-validation".to_string())?;
+            if !is_allowed_policy_service(service) {
                 return Err("policy update target failed allowlist re-validation".into());
             }
             let key = format!("services.{service}.mode");
-            set_config_key(config_dir, &ConfigFile::mcp_policy(), &key, mode)
+            set_config_key(config_dir, &ConfigFile::mcp_policy(), &key, normalized_mode)
                 .map_err(|e| e.to_string())?;
             Ok(format!(
-                "updated ~/.config/owo/mcp-policy.toml: {key} = {mode}"
+                "updated ~/.config/owo/mcp-policy.toml: {key} = {normalized_mode}"
             ))
         }
         ApprovalKind::ConfigSet { file, key, value } => {

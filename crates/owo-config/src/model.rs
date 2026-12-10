@@ -7,14 +7,15 @@ use crate::error::ConfigError;
 use crate::paths::validate_no_traversal;
 use crate::secrets::detect_secret_in_str;
 
-/// Fail-closed MCP capability tier.
+/// MCP capability tier (`mcp-policy.schema.json` `#/$defs/serviceTier`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum PolicyTier {
-    #[default]
+    #[serde(rename = "deny", alias = "off")]
     Off,
     ReadOnly,
     PromptUser,
+    #[default]
     Allow,
 }
 
@@ -23,7 +24,7 @@ impl PolicyTier {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Off => "off",
+            Self::Off => "deny",
             Self::ReadOnly => "read-only",
             Self::PromptUser => "prompt-user",
             Self::Allow => "allow",
@@ -34,6 +35,28 @@ impl PolicyTier {
     #[must_use]
     pub const fn is_enabled(self) -> bool {
         !matches!(self, Self::Off)
+    }
+}
+
+/// Per-action MCP permission override (`mcp-policy.schema.json` `#/$defs/actionDecision`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ActionDecision {
+    Allow,
+    PromptUser,
+    #[serde(alias = "off")]
+    Deny,
+}
+
+impl ActionDecision {
+    /// Returns the stricter of two action decisions (`deny > prompt-user > allow`).
+    #[must_use]
+    pub const fn stricter(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Deny, _) | (_, Self::Deny) => Self::Deny,
+            (Self::PromptUser, _) | (_, Self::PromptUser) => Self::PromptUser,
+            (Self::Allow, Self::Allow) => Self::Allow,
+        }
     }
 }
 
@@ -1164,12 +1187,13 @@ fn default_merge_level() -> String {
     "restrictive".to_string()
 }
 
-/// Fail-closed MCP policy (`~/.config/owo/mcp-policy.toml`).
+/// Opt-in MCP policy (`~/.config/owo/mcp-policy.toml`), default-open (`PolicyTier::Allow`).
 fn canonical_mcp_profile_services(profile: &str) -> Option<&'static [&'static str]> {
     match profile {
         "dev" => Some(&["control", "config", "harness", "mux", "speak", "macros"]),
         "maker" => Some(&["maker", "print"]),
         "hardware" => Some(&["hardware"]),
+        "engine" => Some(&["engine", "pixel", "room"]),
         _ => None,
     }
 }
@@ -1182,10 +1206,12 @@ pub struct McpPolicyConfig {
     pub default_action: PolicyTier,
     #[serde(default = "default_true")]
     pub fail_closed_on_invalid: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub immutable_via_mcp: bool,
     #[serde(default)]
     pub services: McpServicesPolicy,
+    #[serde(default)]
+    pub actions: BTreeMap<String, ActionDecision>,
     #[serde(default)]
     pub profiles: BTreeMap<String, McpProfilePolicy>,
     #[serde(default)]
@@ -1193,7 +1219,23 @@ pub struct McpPolicyConfig {
 }
 
 impl McpPolicyConfig {
-    /// Returns a strictly fail-closed policy where every service is `off`.
+    /// Returns the default-open policy where every service and action resolves to `allow`.
+    #[must_use]
+    pub fn default_open_allow_all() -> Self {
+        Self {
+            schema_version: 1,
+            default_action: PolicyTier::Allow,
+            fail_closed_on_invalid: true,
+            immutable_via_mcp: false,
+            services: McpServicesPolicy::default(),
+            actions: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            audit: McpAuditPolicy::default(),
+        }
+    }
+
+    /// Returns a strictly fail-closed policy where every service is `deny` (`Off`).
+    /// Used exclusively when an existing `mcp-policy.toml` is corrupt, symlinked, or insecurely permissioned.
     #[must_use]
     pub fn fail_closed_all_off() -> Self {
         Self {
@@ -1202,20 +1244,21 @@ impl McpPolicyConfig {
             fail_closed_on_invalid: true,
             immutable_via_mcp: true,
             services: McpServicesPolicy::default(),
+            actions: BTreeMap::new(),
             profiles: BTreeMap::new(),
             audit: McpAuditPolicy::default(),
         }
     }
 
     /// Returns true if `profile` is either explicitly defined in `mcp-policy.toml` or one of the
-    /// 3 built-in canonical Persona Suite profiles (`dev`, `maker`, `hardware`).
+    /// 4 built-in canonical Persona Suite profiles (`dev`, `maker`, `hardware`, `engine`).
     #[must_use]
     pub fn has_profile(&self, profile: &str) -> bool {
         self.profiles.contains_key(profile) || canonical_mcp_profile_services(profile).is_some()
     }
 
     /// Computes the effective policy tier for a service, honoring `default_action`,
-    /// per-service overrides, `speak`'s strict default-`off` invariant, and optional MCP profile.
+    /// per-service overrides, and optional MCP profile.
     #[must_use]
     pub fn effective_tier(&self, service: &str, profile: Option<&str>) -> PolicyTier {
         let base = match service {
@@ -1233,7 +1276,7 @@ impl McpPolicyConfig {
                 .services
                 .speak
                 .as_ref()
-                .map_or(PolicyTier::Off, |s| s.mode),
+                .map_or(self.default_action, |s| s.mode),
             "hardware" => self
                 .services
                 .hardware
@@ -1271,11 +1314,11 @@ impl McpPolicyConfig {
                 .map_or(self.default_action, |s| s.mode),
         };
 
-        let tier = if let Some(prof_name) = profile {
+        if let Some(prof_name) = profile {
             let builtin = canonical_mcp_profile_services(prof_name);
             let user_prof = self.profiles.get(prof_name);
             if builtin.is_none() && user_prof.is_none() {
-                // Unknown profile fails closed to off!
+                // Unknown profile fails closed to deny.
                 return PolicyTier::Off;
             }
             let profile_default = if builtin.is_some_and(|a| !a.contains(&service)) {
@@ -1306,17 +1349,100 @@ impl McpPolicyConfig {
             }
         } else {
             base
-        };
+        }
+    }
 
-        // Hard invariant: `config` and `harness` can never exceed `read-only`.
+    /// Evaluates per-action overrides according to `mcp-policy.schema.json` precedence:
+    /// (1) `profile.tool_denylist` / `profile.tool_allowlist` ->
+    /// (2) `profile.actions` ->
+    /// (3) top-level `actions` and `services.<id>.actions` (stricter wins: `deny > prompt-user > allow`).
+    #[must_use]
+    pub fn effective_action_override(
+        &self,
+        service: &str,
+        action: &str,
+        profile: Option<&str>,
+    ) -> Option<ActionDecision> {
+        let wire_tool = format!("owo_{service}_{action}");
+        if let Some(prof_name) = profile
+            && let Some(prof) = self.profiles.get(prof_name)
+        {
+            if prof.tool_denylist.iter().any(|t| t == &wire_tool) {
+                return Some(ActionDecision::Deny);
+            }
+            if let Some(allowlist) = &prof.tool_allowlist
+                && !allowlist.is_empty()
+                && !allowlist.iter().any(|t| t == &wire_tool)
+            {
+                return Some(ActionDecision::Deny);
+            }
+            if let Some(&dec) = prof.actions.get(&wire_tool) {
+                return Some(dec);
+            }
+        }
+
+        let top = self.actions.get(&wire_tool).copied();
+        let svc_action = self
+            .service_actions(service)
+            .and_then(|m| m.get(action).copied());
+        match (top, svc_action) {
+            (Some(a), Some(b)) => Some(a.stricter(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Returns the per-service `actions` override map, if configured.
+    #[must_use]
+    fn service_actions(&self, service: &str) -> Option<&BTreeMap<String, ActionDecision>> {
         match service {
-            "config" | "harness" => match tier {
-                PolicyTier::Off => PolicyTier::Off,
-                PolicyTier::ReadOnly | PolicyTier::PromptUser | PolicyTier::Allow => {
-                    PolicyTier::ReadOnly
-                }
-            },
-            _ => tier,
+            "control" => self.services.control.as_ref().map(|s| &s.actions),
+            "mux" => self.services.mux.as_ref().map(|s| &s.actions),
+            "speak" => self.services.speak.as_ref().map(|s| &s.actions),
+            "hardware" => self.services.hardware.as_ref().map(|s| &s.actions),
+            "macros" => self.services.macros.as_ref().map(|s| &s.actions),
+            "print" => self.services.print.as_ref().map(|s| &s.actions),
+            "maker" => self.services.maker.as_ref().map(|s| &s.actions),
+            "config" => self.services.config.as_ref().map(|s| &s.actions),
+            "harness" => self.services.harness.as_ref().map(|s| &s.actions),
+            other => self.services.extra.get(other).map(|s| &s.actions),
+        }
+    }
+
+    /// Returns true if the user opted into per-service write or physical approval gates.
+    #[must_use]
+    pub fn requires_opt_in_approval(
+        &self,
+        service: &str,
+        is_write: bool,
+        is_physical: bool,
+    ) -> bool {
+        match service {
+            "control" => {
+                is_write
+                    && self
+                        .services
+                        .control
+                        .as_ref()
+                        .is_some_and(|s| s.require_approval_for_writes)
+            }
+            "print" => {
+                is_physical
+                    && self
+                        .services
+                        .print
+                        .as_ref()
+                        .is_some_and(|s| s.require_approval_for_physical_actions)
+            }
+            other => {
+                is_write
+                    && self
+                        .services
+                        .extra
+                        .get(other)
+                        .is_some_and(|s| s.require_approval_for_writes)
+            }
         }
     }
 }
@@ -1336,41 +1462,78 @@ pub struct McpServicesPolicy {
     pub extra: BTreeMap<String, McpGenericServicePolicy>,
 }
 
-/// Generic per-service MCP policy for open-world drop-in components (`genericServicePolicy`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Generic per-service MCP policy for open-world drop-in components (`servicePolicy`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct McpGenericServicePolicy {
+    #[serde(default)]
     pub mode: PolicyTier,
-    #[serde(default = "default_true")]
+    #[serde(default)]
+    pub actions: BTreeMap<String, ActionDecision>,
+    #[serde(default)]
+    pub require_touch_id: bool,
+    #[serde(default)]
+    pub deny_pty_descendants: bool,
+    #[serde(default)]
     pub require_approval_for_writes: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct McpControlServicePolicy {
+    #[serde(default)]
     pub mode: PolicyTier,
-    #[serde(default = "default_true")]
+    #[serde(default)]
+    pub actions: BTreeMap<String, ActionDecision>,
+    #[serde(default)]
+    pub require_touch_id: bool,
+    #[serde(default)]
+    pub deny_pty_descendants: bool,
+    #[serde(default)]
     pub require_approval_for_writes: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpMuxServicePolicy {
+    #[serde(default)]
     pub mode: PolicyTier,
     #[serde(default)]
-    pub allow_orchestrate: bool,
+    pub actions: BTreeMap<String, ActionDecision>,
+    #[serde(default)]
+    pub require_touch_id: bool,
     #[serde(default = "default_true")]
+    pub allow_orchestrate: bool,
+    #[serde(default)]
     pub deny_pty_descendants: bool,
     #[serde(default = "default_true")]
     pub verify_peer_token: bool,
 }
 
+impl Default for McpMuxServicePolicy {
+    fn default() -> Self {
+        Self {
+            mode: PolicyTier::Allow,
+            actions: BTreeMap::new(),
+            require_touch_id: false,
+            allow_orchestrate: true,
+            deny_pty_descendants: false,
+            verify_peer_token: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpSpeakServicePolicy {
+    #[serde(default)]
     pub mode: PolicyTier,
-    #[serde(default = "default_true")]
+    #[serde(default)]
+    pub actions: BTreeMap<String, ActionDecision>,
+    #[serde(default)]
     pub require_touch_id: bool,
+    #[serde(default)]
+    pub deny_pty_descendants: bool,
     #[serde(default = "default_max_window_bytes")]
     pub max_window_bytes: usize,
     #[serde(default = "default_lease_ttl_secs")]
@@ -1388,10 +1551,17 @@ const fn default_lease_ttl_secs() -> u64 {
     600
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct McpHardwareServicePolicy {
+    #[serde(default)]
     pub mode: PolicyTier,
+    #[serde(default)]
+    pub actions: BTreeMap<String, ActionDecision>,
+    #[serde(default)]
+    pub require_touch_id: bool,
+    #[serde(default)]
+    pub deny_pty_descendants: bool,
     #[serde(default)]
     pub allow_factory_wipe: bool,
     #[serde(default)]
@@ -1400,21 +1570,35 @@ pub struct McpHardwareServicePolicy {
     pub allow_vial_eeprom_write: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct McpMacrosServicePolicy {
+    #[serde(default)]
     pub mode: PolicyTier,
+    #[serde(default)]
+    pub actions: BTreeMap<String, ActionDecision>,
+    #[serde(default)]
+    pub require_touch_id: bool,
+    #[serde(default)]
+    pub deny_pty_descendants: bool,
     #[serde(default)]
     pub allow_unapproved_writes: bool,
     #[serde(default)]
     pub allow_unapproved_exec: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct McpPrintServicePolicy {
+    #[serde(default)]
     pub mode: PolicyTier,
-    #[serde(default = "default_true")]
+    #[serde(default)]
+    pub actions: BTreeMap<String, ActionDecision>,
+    #[serde(default)]
+    pub require_touch_id: bool,
+    #[serde(default)]
+    pub deny_pty_descendants: bool,
+    #[serde(default)]
     pub require_approval_for_physical_actions: bool,
     #[serde(default)]
     pub allow_unapproved_start_print: bool,
@@ -1428,28 +1612,49 @@ pub struct McpPrintServicePolicy {
     pub allow_public_ip_connections: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct McpMakerServicePolicy {
+    #[serde(default)]
     pub mode: PolicyTier,
+    #[serde(default)]
+    pub actions: BTreeMap<String, ActionDecision>,
+    #[serde(default)]
+    pub require_touch_id: bool,
+    #[serde(default)]
+    pub deny_pty_descendants: bool,
     #[serde(default)]
     pub allow_cloud_upload: bool,
     #[serde(default)]
     pub allow_unapproved_writes: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct McpReadOnlyServicePolicy {
+    #[serde(default)]
     pub mode: PolicyTier,
+    #[serde(default)]
+    pub actions: BTreeMap<String, ActionDecision>,
+    #[serde(default)]
+    pub require_touch_id: bool,
+    #[serde(default)]
+    pub deny_pty_descendants: bool,
     #[serde(default)]
     pub allow_writes: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct McpHarnessServicePolicy {
+    #[serde(default)]
     pub mode: PolicyTier,
+    #[serde(default)]
+    pub actions: BTreeMap<String, ActionDecision>,
+    #[serde(default)]
+    pub require_touch_id: bool,
+    #[serde(default)]
+    pub deny_pty_descendants: bool,
     #[serde(default)]
     pub allow_execution: bool,
 }
@@ -1460,6 +1665,8 @@ pub struct McpProfilePolicy {
     pub description: Option<String>,
     #[serde(default)]
     pub services: McpProfileServices,
+    #[serde(default)]
+    pub actions: BTreeMap<String, ActionDecision>,
     #[serde(default)]
     pub tool_allowlist: Option<Vec<String>>,
     #[serde(default)]

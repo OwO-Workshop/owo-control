@@ -644,7 +644,7 @@ fn top_level_doctor_aggregates_config_sockets_and_mcp_readonly() {
     assert!(
         fs::write(
             &policy_toml,
-            "schema_version = 1\ndefault_action = \"off\"\n"
+            "schema_version = 1\ndefault_action = \"deny\"\n"
         )
         .is_ok()
     );

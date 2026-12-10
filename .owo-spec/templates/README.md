@@ -66,7 +66,7 @@ Every product in The OwO Line provides 100% agent-user action parity across thre
 |---|---|---|
 | **Local WebView** | `owo ui <product>` | On-demand local UI styled by `.owo-spec/ui-kit/` + `.owo-spec/themes/` (ephemeral `127.0.0.1` + 32-hex token or `OwO Mux` `owo-ui://`) |
 | **OwO Mux Session** | `OwO Mux --surface <product>` | Opens inside `OwO Mux`'s generic `WKWebView` session over `owo-ui://` -> `0600` `AF_UNIX` (0 TCP ports) |
-| **Mandatory MCP** | `owo_<service>_*` (`owo mcp --service <product>`) | Local `0600` `AF_UNIX` Service RPC v1; trust-boundary mutations resolve to `prompt-user` 1-click Micro-Approval Cards |
+| **Mandatory MCP** | `owo_<service>_*` (`owo mcp --service <product>`) | Local `0600` `AF_UNIX` Service RPC v1; Start-Free Default (`allow`) with opt-in `mcp-policy.toml` (`read-only`, `prompt-user` 1-click Micro-Approval Cards, `deny`) |
 
 ## Configuration & Security
 

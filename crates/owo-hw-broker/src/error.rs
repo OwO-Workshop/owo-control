@@ -27,6 +27,9 @@ pub enum BrokerError {
     #[error("approval required for privileged hardware action '{0}': confirm via owo ui approve")]
     ApprovalRequired(String),
 
+    #[error("policy denied for hardware action: {0}")]
+    PolicyDenied(String),
+
     #[error("unknown hardware tool '{0}'")]
     UnknownTool(String),
 

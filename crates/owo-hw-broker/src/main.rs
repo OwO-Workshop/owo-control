@@ -318,12 +318,11 @@ fn run() -> Result<(), String> {
     let timeout = Duration::from_millis(response_timeout_ms);
     let transport = MacOsSerialTransport::new(serial_port, timeout);
     let vial = MacOsVialHidTransport::new(vial_filter);
-    let broker = Arc::new(HardwareBroker::with_vial(
-        transport,
-        vial,
-        timeout,
-        resolved_approvals_dir,
-    ));
+    let resolved_config_dir = owo_config::default_config_dir().ok();
+    let broker = Arc::new(
+        HardwareBroker::with_vial(transport, vial, timeout, resolved_approvals_dir)
+            .with_config_dir(resolved_config_dir),
+    );
     let server_cfg = BrokerServerConfig::new(sock, idle)
         .with_launchd(launchd_mode)
         .with_owod_socket(resolved_owod_sock);

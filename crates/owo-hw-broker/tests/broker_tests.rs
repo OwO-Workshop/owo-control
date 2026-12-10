@@ -221,7 +221,7 @@ fn broker_multiplexes_concurrent_clients_cleanly_over_0600_unix_socket()
         "legacy services/hardware.json registration must be retired"
     );
 
-    // Exercise Service RPC v1 metadata & permanent refusal of factory_wipe over IPC.
+    // Exercise Service RPC v1 metadata, forbidden non-canonical names, and default-open Allow execution.
     {
         let mut client = RpcClient::connect(&sock_path, Duration::from_secs(2))?;
         let ping = client.ping()?;
@@ -231,20 +231,6 @@ fn broker_multiplexes_concurrent_clients_cleanly_over_0600_unix_socket()
         assert_eq!(desc.tools.len(), 15);
         let wiped = client.call_tool("system.factory_wipe", json!({"confirm": "FACTORY_WIPE"}));
         assert!(wiped.is_err(), "raw system.factory_wipe must be refused");
-        let unapproved_wipe = client.call_tool(
-            "owo_hardware_system_factory_wipe",
-            json!({"confirm": "FACTORY_WIPE"}),
-        );
-        assert!(
-            unapproved_wipe.is_err(),
-            "unapproved owo_hardware_system_factory_wipe must be refused"
-        );
-        let unapproved_flash =
-            client.call_tool("owo_hardware_espflash", json!({"confirm": "ESPFLASH"}));
-        assert!(
-            unapproved_flash.is_err(),
-            "unapproved owo_hardware_espflash must be refused"
-        );
         let flashed = client.call_tool("owo_hardware_flash", json!({"firmware": "bad.bin"}));
         assert!(flashed.is_err(), "non-canonical flash must be refused");
     }
@@ -325,14 +311,24 @@ fn factory_wipe_and_espflash_require_high_risk_approval_and_confirm()
         fs::set_permissions(d, fs::Permissions::from_mode(0o700))?;
     }
 
+    let policy_path = cfg_dir.join("mcp-policy.toml");
+    fs::write(
+        &policy_path,
+        "schema_version = 1\ndefault_action = \"allow\"\n\n[services.hardware]\nmode = \"prompt-user\"\n",
+    )?;
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600))?;
+
     let sock_path = sock_dir.join("control.sock");
     let shutdown = Arc::new(AtomicBool::new(false));
-    let broker = Arc::new(HardwareBroker::with_vial(
-        MockHardwareTransport::default(),
-        MockVialHidTransport::default(),
-        Duration::from_millis(500),
-        Some(approvals_dir.clone()),
-    ));
+    let broker = Arc::new(
+        HardwareBroker::with_vial(
+            MockHardwareTransport::default(),
+            MockVialHidTransport::default(),
+            Duration::from_millis(500),
+            Some(approvals_dir.clone()),
+        )
+        .with_config_dir(Some(cfg_dir.clone())),
+    );
     let server_cfg = BrokerServerConfig::new(sock_path.clone(), None);
     let server_thread = thread::spawn({
         let broker = Arc::clone(&broker);

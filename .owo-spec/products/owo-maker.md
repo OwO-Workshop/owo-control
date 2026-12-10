@@ -34,7 +34,7 @@
 | **WebView Surface** | `owo ui maker` (via `owo-control`, `.owo-spec/ui-kit/` + `.owo-spec/themes/`, `OwO Mux` `--surface maker` or ephemeral `127.0.0.1` loopback tab) |
 | **Config (non-secret)** | `~/.config/owo/maker.toml` (`0600`, validated against `schemas/v1/maker.schema.json`) |
 | **Control Socket** | `~/Library/Application Support/owo/maker/control.sock` (`0600`, `getpeereid()` + `LOCAL_PEERTOKEN`) |
-| **MCP Wire Prefix** | `owo_maker_*` (via `owo mcp --service maker` / `owo mcp --profile maker` with direct `control.sock` fallback when `owod` is absent; `services.maker` in `~/.config/owo/mcp-policy.toml`, default `read-only`) |
+| **MCP Wire Prefix** | `owo_maker_*` (via `owo mcp --service maker` / `owo mcp --profile maker` with direct `control.sock` fallback when `owod` is absent; `services.maker` in `~/.config/owo/mcp-policy.toml`, Start-Free Default `allow`) |
 | **Homebrew Dependency** | `depends_on "owo"` (Mandatory Shared Runtime Core Rule); zero forced sibling product installs (`owo-print`, `owo-mux`, etc. remain 100% optional) |
 | **License** | Apache-2.0 |
 
@@ -57,9 +57,9 @@ Per [`policies/security.md`](../policies/security.md) and [`schemas/v1/maker.sch
 
 | Surface | Threat | Enforced Invariant |
 |---|---|---|
-| **Zero-Network / Local-Only (`ADR-0014`)** | Proprietary cloud URNs or silent Gerber/STEP uploads to fab APIs | `local_only = true` and `dfm.allow_cloud_upload = false` are hard `const` invariants in `maker.schema.json` and `mcp-policy.schema.json` (`services.maker.allow_cloud_upload = false`). Zero network entitlements on Zone B1 runtime binaries. |
+| **Zero-Network / Local-Only (`ADR-0014`)** | Proprietary cloud URNs or silent Gerber/STEP uploads to fab APIs | `local_only = true` and `dfm.allow_cloud_upload = false` are hard `const` invariants in `maker.schema.json`. Zero network entitlements on Zone B1 runtime binaries. |
 | **Subprocess Execution** | Shell injection or path traversal via CAD/ECAD script names or output paths | Invokes `uv`, `kicad-cli`, `blender`, and optional `freecad` directly via argv arrays (zero `sh -c` / `eval`), enforces bounded timeouts, and rejects `..` / NUL / symlink escapes on all workspace and export paths. |
-| **Pillar 5 MCP Governance (`owo_maker_*`)** | Prompt-injected agent silently overwriting frozen baseline CAD/ECAD sources or `~/.config/owo/maker.toml` | `services.maker.mode` defaults to `read-only`; inspections, ERC/DRC, DFM checks, and staged build outputs run per tier, while overwriting baseline CAD/ECAD sources or config resolves to `prompt-user` (`allow_unapproved_writes = false`) staging a 1-click human Micro-Approval Card. |
+| **Pillar 5 MCP Governance (`owo_maker_*`)** | Unwanted baseline CAD/ECAD or config overwrites when guardrails are enabled | `services.maker` follows the Start-Free Default (`allow`); users who want confirmation on baseline CAD/ECAD or `~/.config/owo/maker.toml` writes opt into `read-only`, `prompt-user` (staging a 1-click Micro-Approval Card), or `deny` in `mcp-policy.toml`. |
 
 ---
 

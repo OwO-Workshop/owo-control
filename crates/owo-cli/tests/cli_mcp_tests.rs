@@ -278,13 +278,16 @@ fn mcp_initialize_policy_filtering_hard_denials_and_mock_unix_routing() -> Resul
     let policy_toml = format!(
         r#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.config]
 mode = "read-only"
 
 [services.hardware]
 mode = "allow"
+
+[services.hardware.actions]
+system_factory_wipe = "prompt-user"
 
 [audit]
 enabled = true
@@ -386,7 +389,7 @@ fn mcp_tampered_0644_policy_fails_closed_and_service_filter_intersects()
     let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     let policy_toml = r#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.config]
 mode = "read-only"
@@ -543,18 +546,28 @@ fn status_doctor_and_config_cli_commands_work_end_to_end() -> Result<(), Box<dyn
 
     let _ = srv.join();
 
-    // Doctor reports fail-closed cleanly when mcp-policy.toml is absent.
+    // Doctor reports default-open healthy cleanly when mcp-policy.toml is absent.
     let doctor = run_doctor(&env.config_dir, &env.runtime_dir);
-    assert!(!doctor.policy_valid);
+    assert!(doctor.healthy);
+    assert!(doctor.policy_valid);
     let doctor_txt = render_doctor_text(&doctor);
-    assert!(doctor_txt.contains("fail-closed"));
+    assert!(doctor_txt.contains("default-open"));
     assert!(doctor_txt.contains("ADR-0004"));
 
-    // Add valid 0600 mcp-policy.toml -> doctor turns healthy.
+    // Corrupt mcp-policy.toml -> doctor fails closed.
     let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     write_atomic_secure(
         &policy_path,
-        b"schema_version = 1\ndefault_action = \"off\"\n[services.config]\nmode = \"read-only\"\n",
+        b"schema_version = 1\ndefault_action = \"bogus\"\n",
+    )?;
+    let doctor_bad = run_doctor(&env.config_dir, &env.runtime_dir);
+    assert!(!doctor_bad.policy_valid);
+    assert!(render_doctor_text(&doctor_bad).contains("fail-closed"));
+
+    // Add valid 0600 mcp-policy.toml -> doctor turns healthy.
+    write_atomic_secure(
+        &policy_path,
+        b"schema_version = 1\ndefault_action = \"deny\"\n[services.config]\nmode = \"read-only\"\n",
     )?;
     let doctor_ok = run_doctor(&env.config_dir, &env.runtime_dir);
     assert!(doctor_ok.healthy);
@@ -569,7 +582,7 @@ fn mcp_kqueue_emits_tools_list_changed_notification() -> Result<(), Box<dyn Erro
     let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     write_atomic_secure(
         &policy_path,
-        b"schema_version = 1\ndefault_action = \"off\"\n[audit]\nenabled = false\n",
+        b"schema_version = 1\ndefault_action = \"deny\"\n[audit]\nenabled = false\n",
     )?;
 
     // Use a real OS pipe so the gateway blocks on stdin while we mutate mcp-policy.toml.
@@ -614,7 +627,7 @@ fn mcp_kqueue_emits_tools_list_changed_notification() -> Result<(), Box<dyn Erro
     thread::sleep(Duration::from_millis(50));
     write_atomic_secure(
         &policy_path,
-        b"schema_version = 1\ndefault_action = \"off\"\n[services.config]\nmode = \"read-only\"\n[audit]\nenabled = false\n",
+        b"schema_version = 1\ndefault_action = \"deny\"\n[services.config]\nmode = \"read-only\"\n[audit]\nenabled = false\n",
     )?;
 
     // Wait up to 2s for notification to appear.
@@ -651,11 +664,10 @@ fn mcp_pillar5_control_tools_and_prompt_user_approval_cards() -> Result<(), Box<
     // 1. control = prompt-user exposes safe tools + staging tools (never silently mutates!).
     let policy_toml = r#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.control]
 mode = "prompt-user"
-require_approval_for_writes = true
 
 [audit]
 enabled = false
@@ -784,14 +796,13 @@ enabled = false
     assert!(policy_after_human.contains("hardware"));
     assert!(install_id.starts_with("apr_"));
 
-    // 2. control = allow lets safe set_theme apply directly, while install/policy still stage!
+    // 2. control = allow lets set_theme apply directly.
     let allow_policy = r#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.control]
 mode = "allow"
-require_approval_for_writes = true
 
 [audit]
 enabled = false
@@ -899,11 +910,11 @@ fn print_service_policy_discovery_and_mcp_routing() -> Result<(), Box<dyn Error>
     let print_sock = print_dir.join("control.sock");
     let print_listener = UnixIpcListener::bind(&print_sock)?;
     let print_handle = thread::spawn(move || -> Result<(), String> {
-        // Expect 8 connections:
+        // Expect 7 connections:
         // 1) ro tools/list, 2) list_services resolve, 3) update_mcp_policy resolve,
-        // 4) pu tools/list, 5) pu tools/call resolve, 6) pu tools/call exec,
-        // 7) run_doctor probe, 8) build_status_report probe.
-        for _ in 0..8 {
+        // 4) pu tools/list, 5) pu tools/call resolve (staged, not executed),
+        // 6) run_doctor probe, 7) build_status_report probe.
+        for _ in 0..7 {
             let (stream, peer) = print_listener
                 .accept_verified()
                 .map_err(|e| format!("mock print accept failed: {e}"))?;
@@ -917,7 +928,7 @@ fn print_service_policy_discovery_and_mcp_routing() -> Result<(), Box<dyn Error>
     let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     let ro_policy = r#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.control]
 mode = "prompt-user"
@@ -1007,12 +1018,14 @@ enabled = false
         .collect();
     assert!(pu_names.contains(&"owo_print_get_status"));
     assert!(pu_names.contains(&"owo_print_start_print"));
-    assert!(!pu_names.contains(&"owo_print_wipe_calibration"));
+    assert!(pu_names.contains(&"owo_print_wipe_calibration"));
     assert_eq!(pu_res[1]["result"]["isError"], json!(false));
-    assert_eq!(
-        pu_res[1]["result"]["content"][0]["text"],
-        json!("print:start_print")
-    );
+    let pu_stage: Value = serde_json::from_str(
+        pu_res[1]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing print staged text")?,
+    )?;
+    assert_eq!(pu_stage["status"], json!("prompt_user_required"));
 
     // 5. Doctor and status reports also include print tier.
     let doctor = run_doctor(&env.config_dir, &env.runtime_dir);
@@ -1042,11 +1055,10 @@ fn mcp_helper_hotkeys_and_actions_enforce_approval_even_under_allow() -> Result<
     let env = ShortEnv::new("mhlp")?;
     let policy = r#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.control]
 mode = "allow"
-require_approval_for_writes = true
 
 [services.config]
 mode = "read-only"
@@ -1191,7 +1203,7 @@ dock = false
     // 1. Under control = read-only: list_mux_apps succeeds; set/remove are NOT exposed.
     let ro_policy = r#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.control]
 mode = "read-only"
@@ -1235,14 +1247,13 @@ enabled = false
     assert_eq!(list_json["apps"]["viewer"]["title"], json!("Log Viewer"));
     assert_eq!(ro_res[2]["error"]["code"], json!(-32003));
 
-    // 2. EVEN under control = allow: set_mux_app and remove_mux_app ALWAYS stage Micro-Approval Cards!
+    // 2. Under control = prompt-user: set_mux_app and remove_mux_app stage Micro-Approval Cards!
     let allow_policy = r#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.control]
-mode = "allow"
-require_approval_for_writes = true
+mode = "prompt-user"
 
 [audit]
 enabled = false
@@ -1451,7 +1462,7 @@ dock = true
     )?;
     write_atomic_secure(
         &ConfigFile::mcp_policy().path_in(&env.config_dir),
-        b"schema_version = 1\ndefault_action = \"off\"\n\n[services.control]\nmode = \"allow\"\n\n[audit]\nenabled = false\n",
+        b"schema_version = 1\ndefault_action = \"deny\"\n\n[services.control]\nmode = \"prompt-user\"\n\n[audit]\nenabled = false\n",
     )?;
 
     let gw = McpGateway::new(McpOptions {
@@ -1772,11 +1783,11 @@ fn maker_service_policy_discovery_approvals_and_mcp_routing() -> Result<(), Box<
     let maker_sock = maker_dir.join("control.sock");
     let maker_listener = UnixIpcListener::bind(&maker_sock)?;
     let maker_handle = thread::spawn(move || -> Result<(), String> {
-        // Expect 9 connections:
+        // Expect 8 connections:
         // 1) ro tools/list, 2) list_services resolve, 3) install_component resolve,
-        // 4) update_mcp_policy resolve, 5) pu tools/list, 6) pu tools/call resolve,
-        // 7) pu tools/call exec, 8) run_doctor probe, 9) build_status_report probe.
-        for _ in 0..9 {
+        // 4) update_mcp_policy resolve, 5) pu tools/list, 6) pu tools/call resolve (staged),
+        // 7) run_doctor probe, 8) build_status_report probe.
+        for _ in 0..8 {
             let (stream, peer) = maker_listener
                 .accept_verified()
                 .map_err(|e| format!("mock maker accept failed: {e}"))?;
@@ -1790,7 +1801,7 @@ fn maker_service_policy_discovery_approvals_and_mcp_routing() -> Result<(), Box<
     let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     let ro_policy = r#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.control]
 mode = "prompt-user"
@@ -1896,10 +1907,12 @@ enabled = false
     assert!(!pu_names.contains(&"owo_maker_upload_gerber"));
     assert!(!pu_names.contains(&"owo_maker_wipe_workspace"));
     assert_eq!(pu_res[1]["result"]["isError"], json!(false));
-    assert_eq!(
-        pu_res[1]["result"]["content"][0]["text"],
-        json!("maker:export_step")
-    );
+    let maker_stage: Value = serde_json::from_str(
+        pu_res[1]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing maker staged text")?,
+    )?;
+    assert_eq!(maker_stage["status"], json!("prompt_user_required"));
 
     // 5. Doctor and status reports also include maker tier.
     let doctor = run_doctor(&env.config_dir, &env.runtime_dir);
@@ -2012,12 +2025,12 @@ fn macros_service_policy_discovery_approvals_and_mcp_routing() -> Result<(), Box
     let macros_sock = macros_dir.join("control.sock");
     let macros_listener = UnixIpcListener::bind(&macros_sock)?;
     let macros_handle = thread::spawn(move || -> Result<(), String> {
-        // Expect 10 connections:
+        // Expect 9 connections:
         // 1) ro tools/list, 2) list_services resolve, 3) install owo-macros resolve,
         // 4) install owo-print resolve, 5) update_mcp_policy resolve,
-        // 6) pu tools/list, 7) pu tools/call resolve, 8) pu tools/call exec,
-        // 9) run_doctor probe, 10) build_status_report probe.
-        for _ in 0..10 {
+        // 6) pu tools/list, 7) pu tools/call resolve (staged),
+        // 8) run_doctor probe, 9) build_status_report probe.
+        for _ in 0..9 {
             let (stream, peer) = macros_listener
                 .accept_verified()
                 .map_err(|e| format!("mock macros accept failed: {e}"))?;
@@ -2031,7 +2044,7 @@ fn macros_service_policy_discovery_approvals_and_mcp_routing() -> Result<(), Box
     let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     let ro_policy = r#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.control]
 mode = "prompt-user"
@@ -2137,12 +2150,14 @@ enabled = false
         .collect();
     assert!(pu_names.contains(&"owo_macros_list_actions"));
     assert!(pu_names.contains(&"owo_macros_trigger_action"));
-    assert!(!pu_names.contains(&"owo_macros_reset_all_macros"));
+    assert!(pu_names.contains(&"owo_macros_reset_all_macros"));
     assert_eq!(pu_res[1]["result"]["isError"], json!(false));
-    assert_eq!(
-        pu_res[1]["result"]["content"][0]["text"],
-        json!("macros:trigger_action")
-    );
+    let macros_stage: Value = serde_json::from_str(
+        pu_res[1]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing macros staged text")?,
+    )?;
+    assert_eq!(macros_stage["status"], json!("prompt_user_required"));
 
     // 5. Doctor and status reports also include macros tier.
     let doctor = run_doctor(&env.config_dir, &env.runtime_dir);
@@ -2223,7 +2238,7 @@ fn canonical_persona_suite_profiles_filter_tools_and_fail_closed_on_unknown()
     let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     let policy_toml = r#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.control]
 mode = "read-only"
@@ -2314,7 +2329,7 @@ enabled = false
 
     // 5. Explicit `[profiles.dev]` narrows built-in `dev` without leaking non-dev services.
     let override_policy = format!(
-        "{policy_toml}\n[profiles.dev]\ntool_denylist = [\"owo_control_get_status\"]\n[profiles.dev.services]\nmacros = \"off\"\n"
+        "{policy_toml}\n[profiles.dev]\ntool_denylist = [\"owo_control_get_status\"]\n[profiles.dev.services]\nmacros = \"deny\"\n"
     );
     write_atomic_secure(&policy_path, override_policy.as_bytes())?;
     let narrowed_dev = list_tools("dev")?;
@@ -2484,18 +2499,16 @@ fn hardware_pillar5_factory_wipe_and_espflash_always_stage_high_risk_approval_an
         }
     });
 
-    // 1. Policy with hardware.mode = "allow" + allow_factory_wipe = false + allow_firmware_flash = false
+    // 1. Policy with hardware.mode = "prompt-user" stages high-risk approval cards.
     let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     write_atomic_secure(
         &policy_path,
         br#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.hardware]
-mode = "allow"
-allow_factory_wipe = false
-allow_firmware_flash = false
+mode = "prompt-user"
 "#,
     )?;
 
@@ -2578,7 +2591,7 @@ allow_firmware_flash = false
     // 4. Under read-only mode, destructive hardware actions are stripped completely.
     write_atomic_secure(
         &policy_path,
-        b"schema_version = 1\ndefault_action = \"off\"\n[services.hardware]\nmode = \"read-only\"\n",
+        b"schema_version = 1\ndefault_action = \"deny\"\n[services.hardware]\nmode = \"read-only\"\n",
     )?;
     let ro_resp = run_mcp_session(
         &gw,
@@ -2596,7 +2609,7 @@ allow_firmware_flash = false
     // 5. allow_factory_wipe = true or allow_firmware_flash = true fails closed (zero tools!).
     for bad_flag in ["allow_factory_wipe = true", "allow_firmware_flash = true"] {
         let bad_policy = format!(
-            "schema_version = 1\ndefault_action = \"off\"\n[services.hardware]\nmode = \"allow\"\n{bad_flag}\n"
+            "schema_version = 1\ndefault_action = \"deny\"\n[services.hardware]\nmode = \"allow\"\n{bad_flag}\n"
         );
         write_atomic_secure(&policy_path, bad_policy.as_bytes())?;
         let bad_resp = run_mcp_session(
@@ -2621,7 +2634,7 @@ fn mcp_control_read_spec_lists_reads_and_rejects_traversal() -> Result<(), Box<d
     let env = ShortEnv::new("readspec")?;
     let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
     let policy_toml = r#"schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.control]
 mode = "read-only"
@@ -2737,7 +2750,7 @@ fn mcp_read_spec_includes_owo_ctl_v1_protocol_docs() -> Result<(), Box<dyn Error
     let env = ShortEnv::new("ctlspec")?;
     write_atomic_secure(
         &ConfigFile::mcp_policy().path_in(&env.config_dir),
-        b"schema_version = 1\ndefault_action = \"off\"\n\n[services.control]\nmode = \"read-only\"\n",
+        b"schema_version = 1\ndefault_action = \"deny\"\n\n[services.control]\nmode = \"read-only\"\n",
     )?;
     let gw = McpGateway::new(McpOptions {
         config_dir: env.config_dir.clone(),
@@ -2851,7 +2864,7 @@ fn mcp_routes_through_owod_emits_list_changed_and_never_falls_back_on_security_d
         &ConfigFile::mcp_policy().path_in(&env.config_dir),
         br#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.macros]
 mode = "allow"
@@ -3418,7 +3431,7 @@ fn room_safety_kill_switches_bypass_read_only_and_prompt_user_in_mcp_and_cli_but
 
     let write_room_policy = |mode: &str| -> Result<(), Box<dyn Error>> {
         let body = format!(
-            "schema_version = 1\ndefault_action = \"off\"\n[services.room]\nmode = \"{mode}\"\n"
+            "schema_version = 1\ndefault_action = \"deny\"\n[services.room]\nmode = \"{mode}\"\n"
         );
         write_atomic_secure(&env.config_dir.join("mcp-policy.toml"), body.as_bytes())?;
         Ok(())
@@ -3593,8 +3606,8 @@ fn room_safety_kill_switches_bypass_read_only_and_prompt_user_in_mcp_and_cli_but
         "CLI start_room under prompt-user must stage approval"
     );
 
-    // 3. Under services.room.mode = "off": ALL actions denied, including kill-switches.
-    write_room_policy("off")?;
+    // 3. Under services.room.mode = "deny": ALL actions denied, including kill-switches.
+    write_room_policy("deny")?;
     let off_res = run_mcp_session(
         &gw,
         &[json!({"jsonrpc": "2.0", "id": 20, "method": "tools/list"})],
@@ -3629,5 +3642,180 @@ fn room_safety_kill_switches_bypass_read_only_and_prompt_user_in_mcp_and_cli_but
     stop_flag.store(true, Ordering::Relaxed);
     let _ = owo_ipc::RpcClient::connect(&sock_path, Duration::from_millis(100));
     let _ = server_handle.join();
+    Ok(())
+}
+
+#[test]
+fn default_open_policy_direct_exec_hot_reload_and_adversarial_fail_closed()
+-> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::symlink;
+
+    let env = ShortEnv::new("v2open")?;
+    let policy_path = ConfigFile::mcp_policy().path_in(&env.config_dir);
+    let mux_path = env.config_dir.join("mux.toml");
+
+    let gw = McpGateway::new(McpOptions {
+        config_dir: env.config_dir.clone(),
+        runtime_dir: env.runtime_dir.clone(),
+        services_filter: Vec::new(),
+        profile: None,
+        watch_kqueue: false,
+    });
+
+    // 1. Absent mcp-policy.toml -> default-open PolicyTier::Allow:
+    // set_mux_app executes directly without staging an approval card.
+    assert!(!policy_path.exists());
+    let direct = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "owo_control_set_mux_app",
+                "arguments": {
+                    "id": "notes",
+                    "title": "Notes",
+                    "command": "/Applications/Notes.app"
+                }
+            }}),
+        ],
+    )?;
+    assert_eq!(direct[0]["result"]["isError"], json!(false));
+    let direct_txt = direct[0]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing direct set_mux_app text")?;
+    let direct_json: Value = serde_json::from_str(direct_txt)?;
+    assert_eq!(direct_json["status"], json!("applied"));
+    assert!(fs::read_to_string(&mux_path)?.contains("[mux.apps.notes]"));
+
+    // 2. Transition absent -> prompt-user: set_mux_app now stages an approval card.
+    write_atomic_secure(
+        &policy_path,
+        b"schema_version = 1\ndefault_action = \"allow\"\n\n[services.control]\nmode = \"prompt-user\"\n",
+    )?;
+    let staged = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "owo_control_set_mux_app",
+                "arguments": {
+                    "id": "calc",
+                    "title": "Calculator",
+                    "command": "/System/Applications/Calculator.app"
+                }
+            }}),
+        ],
+    )?;
+    let staged_json: Value = serde_json::from_str(
+        staged[0]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing staged text")?,
+    )?;
+    assert_eq!(staged_json["status"], json!("prompt_user_required"));
+    assert!(!fs::read_to_string(&mux_path)?.contains("[mux.apps.calc]"));
+
+    // 3. Opt-in immutable_via_mcp = true under control=allow still forces staging on update_mcp_policy.
+    write_atomic_secure(
+        &policy_path,
+        b"schema_version = 1\ndefault_action = \"allow\"\nimmutable_via_mcp = true\n",
+    )?;
+    let locked = run_mcp_session(
+        &gw,
+        &[
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "owo_control_update_mcp_policy",
+                "arguments": { "service": "speak", "mode": "deny" }
+            }}),
+        ],
+    )?;
+    let locked_json: Value = serde_json::from_str(
+        locked[0]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing locked policy text")?,
+    )?;
+    assert_eq!(locked_json["status"], json!("prompt_user_required"));
+
+    // 4. Transition -> deny: zero owo_control_* tools exposed.
+    write_atomic_secure(
+        &policy_path,
+        b"schema_version = 1\ndefault_action = \"deny\"\n",
+    )?;
+    let denied = run_mcp_session(
+        &gw,
+        &[json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})],
+    )?;
+    assert!(
+        denied[0]["result"]["tools"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "default_action=deny must expose zero tools"
+    );
+
+    // 5. Adversarial corrupt TOML, 0644 mode, and symlink swap -> fail-closed (0 tools).
+    write_atomic_secure(
+        &policy_path,
+        b"schema_version = 1\ndefault_action = \"bogus\"\n",
+    )?;
+    let corrupt = run_mcp_session(
+        &gw,
+        &[json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"})],
+    )?;
+    assert!(
+        corrupt[0]["result"]["tools"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "corrupt mcp-policy.toml must fail closed to 0 tools"
+    );
+
+    write_atomic_secure(
+        &policy_path,
+        b"schema_version = 1\ndefault_action = \"allow\"\n",
+    )?;
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o644))?;
+    let world = run_mcp_session(
+        &gw,
+        &[json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list"})],
+    )?;
+    assert!(
+        world[0]["result"]["tools"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "0644 mcp-policy.toml must fail closed to 0 tools"
+    );
+
+    let real_target = env.config_dir.join("real-policy.toml");
+    write_atomic_secure(
+        &real_target,
+        b"schema_version = 1\ndefault_action = \"allow\"\n",
+    )?;
+    fs::remove_file(&policy_path)?;
+    symlink(&real_target, &policy_path)?;
+    let sym = run_mcp_session(
+        &gw,
+        &[json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"})],
+    )?;
+    assert!(
+        sym[0]["result"]["tools"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "symlinked mcp-policy.toml must fail closed to 0 tools"
+    );
+
+    // 6. Restored valid 0600 allow -> control tools immediately return.
+    fs::remove_file(&policy_path)?;
+    write_atomic_secure(
+        &policy_path,
+        b"schema_version = 1\ndefault_action = \"allow\"\n",
+    )?;
+    let restored = run_mcp_session(
+        &gw,
+        &[json!({"jsonrpc": "2.0", "id": 8, "method": "tools/list"})],
+    )?;
+    let restored_names: Vec<&str> = restored[0]["result"]["tools"]
+        .as_array()
+        .ok_or("missing restored tools")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(restored_names.contains(&"owo_control_set_mux_app"));
+
     Ok(())
 }

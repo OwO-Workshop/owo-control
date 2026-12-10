@@ -48,7 +48,7 @@
 | **Drop-In Manifest** | `share/owo/components/engine.json` (self-describing drop-in manifest declaring CLI routing, MCP discovery, UI surface, `csp_opt_in: ["wasm-unsafe-eval"]`, `supports_mux_metal_stage: true`, and purge metadata) |
 | **Config (non-secret)** | `~/.config/owo/engine.toml` (`0600`, validated against `schemas/v1/engine.schema.json`) |
 | **Control Socket** | `~/Library/Application Support/owo/engine/control.sock` (`0600`, `getpeereid()` + `LOCAL_PEERTOKEN`; standalone fallback when `owod` is absent) |
-| **MCP Wire Prefix** | `owo_engine_*` + `owo_engine_play_*` (routed via `owo mcp --service engine` / `owo mcp --profile engine`; `services.engine` in `~/.config/owo/mcp-policy.toml`, default `read-only`) |
+| **MCP Wire Prefix** | `owo_engine_*` + `owo_engine_play_*` (routed via `owo mcp --service engine` / `owo mcp --profile engine`; `services.engine` in `~/.config/owo/mcp-policy.toml`, Start-Free Default `allow`) |
 | **Target Boundary** | Host Toolchain & Daemon: `aarch64-apple-darwin` (Pillar 3, incl. headless Metal CI) · Shipped Game Target: **Web Only** (`wasm32-unknown-unknown` WebGPU/WASM + 10-line dual-WASM WebGL2 fallback) |
 | **Homebrew Dependency** | `depends_on "owo"` (Mandatory Shared Runtime Core Rule); zero forced sibling product installs (`owo-maker`, `owo-mux`, etc. remain 100% optional) |
 | **License** | Apache-2.0 |
@@ -120,7 +120,7 @@ Every engine mutation and play session routes through the exact same `EditorComm
 | **Read-Only** | `owo_engine_scene_query`, `owo_engine_entity_inspect`, `owo_engine_level_validate`, `owo_engine_sim_run`, `owo_engine_replay_verify`, `owo_engine_replay_bisect`, `owo_engine_viewport_capture`, `owo_engine_telemetry_summary` | `scene query`, `entity inspect`, `level validate`, `sim run`, `replay verify`, `replay bisect`, `viewport capture`, `telemetry summary` | Inspect Scene IR, validate budgets/grounding, run `1,000x+` headless sims/bisects, capture offscreen Metal/Lavapipe PNGs |
 | **Read-Only / Session (Agent Play)** | `owo_engine_play_session_start`, `owo_engine_play_observe`, `owo_engine_play_act`, `owo_engine_play_rewind` | `play start`, `play observe`, `play act`, `play rewind` | First-class agent gameplay via canonical `InputSnapshot` (zero OS synthetic input): observe state + chase/POV capture, step `N` ticks, rewind/branch via snapshot ring buffer, export ghost `.tape`, live-mirrored in `owo ui engine` for real-time human watching & takeover |
 | **Workspace Write** | `owo_engine_scene_mutate`, `owo_engine_palette_generate`, `owo_engine_mesh_generate`, `owo_engine_audio_generate`, `owo_engine_tape_record_bot` | `scene mutate`, `palette generate`, `mesh generate`, `audio generate`, `tape record-bot` | Apply undoable `EditorCommand` batches, generate 256-entry palette LUTs / procedural meshes / `sfxr` audio, record bot `.tape`s |
-| **`prompt-user` (Micro-Approval)** | `owo_engine_baseline_update`, `owo_engine_build_publish_wasm`, `owo_engine_config_write` | `baseline update`, `build publish-wasm`, `config write` | Stages 3-up visual diff or build/config diff in a 1-click human Micro-Approval Card (`allow_unapproved_writes = false`) |
+| **Privileged / Opt-In `prompt-user`** | `owo_engine_baseline_update`, `owo_engine_build_publish_wasm`, `owo_engine_config_write` | `baseline update`, `build publish-wasm`, `config write` | Executes directly under default `allow`, or stages a 3-up visual/build/config diff in a 1-click human Micro-Approval Card when `prompt-user` is opted into in `mcp-policy.toml` |
 
 ---
 
@@ -155,7 +155,7 @@ Per [`policies/security.md`](../policies/security.md) and `schemas/v1/engine.sch
 | **Control vs. Data Plane** | Memory exhaustion or socket DoS from large meshes, textures, or runaway build jobs | `owod.sock` / `control.sock` enforce `256 KiB` RPC frame cap, `4 KiB` event cap, and `30 s` `command.invoke` timeout; long jobs return `job_id` immediately and write heavy artifacts to `0700` dirs passed by ID/path only. |
 | **Script Sandbox** | Infinite loops, OOM bombs, or host-state leaks inside user/agent Rhai or WASM scripts | Rhai enforces hard per-tick `max_operations`, `max_call_depth`, and string/array allocation caps with zero FS/network/clock bindings; Phase 3 `wasmi` enforces fuel metering. |
 | **WebView CSP Boundary** | XSS or arbitrary JS evaluation inside `owo ui engine` | Zero external CDNs/URLs; JS `'unsafe-eval'` strictly banned. Component-scoped `'wasm-unsafe-eval'` opt-in only when WebView WASM path is active (zero opt-in under `OwO Mux` Docked Metal Stage). |
-| **Pillar 5 MCP Governance** | Prompt-injected agent silently overwriting golden baselines, publishing WASM builds, or editing config | `services.engine.mode` defaults to `read-only`. `baseline_update`, `build_publish_wasm`, and `config_write` always resolve to `prompt-user` (`allow_unapproved_writes = false`), staging a 1-click human Micro-Approval Card. |
+| **Pillar 5 MCP Governance** | Unwanted baseline overwrites, WASM publish, or config edits when guardrails are enabled | `services.engine` follows the Start-Free Default (`allow`); users can opt into `read-only`, `prompt-user` (1-click Micro-Approval Card), or `deny` per-service or per-action (`baseline_update`, `build_publish_wasm`, `config_write`) in `mcp-policy.toml`. |
 
 ---
 

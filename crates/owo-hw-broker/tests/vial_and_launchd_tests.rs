@@ -200,14 +200,24 @@ fn vial_writes_require_approval_and_succeed_once_approved_including_macro_and_ee
     fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700))?;
     fs::set_permissions(&approvals_dir, fs::Permissions::from_mode(0o700))?;
 
+    let policy_path = cfg_dir.join("mcp-policy.toml");
+    fs::write(
+        &policy_path,
+        "schema_version = 1\ndefault_action = \"allow\"\n\n[services.hardware]\nmode = \"prompt-user\"\n",
+    )?;
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600))?;
+
     let sock_path = sock_dir.join("control.sock");
     let shutdown = Arc::new(AtomicBool::new(false));
-    let broker = Arc::new(HardwareBroker::with_vial(
-        MockHardwareTransport::default(),
-        MockVialHidTransport::default(),
-        Duration::from_millis(500),
-        Some(approvals_dir.clone()),
-    ));
+    let broker = Arc::new(
+        HardwareBroker::with_vial(
+            MockHardwareTransport::default(),
+            MockVialHidTransport::default(),
+            Duration::from_millis(500),
+            Some(approvals_dir.clone()),
+        )
+        .with_config_dir(Some(cfg_dir.clone())),
+    );
     let server_cfg = BrokerServerConfig::new(sock_path.clone(), None);
 
     let server_thread = thread::spawn({
