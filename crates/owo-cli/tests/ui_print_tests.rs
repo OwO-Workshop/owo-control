@@ -487,7 +487,7 @@ fn print_service_rpc_over_unix_server_covers_dashboard_and_print_08d_contract()
 -> Result<(), Box<dyn Error>> {
     let env = PrintTestEnv::new("rpc")?;
     env.write_mcp_policy(
-        "schema_version = 1\ndefault_action = \"off\"\n[services.print]\nmode = \"allow\"\n",
+        "schema_version = 1\ndefault_action = \"deny\"\n[services.print]\nmode = \"allow\"\n",
     )?;
 
     let print_sock = env.runtime_dir.join("print").join("control.sock");

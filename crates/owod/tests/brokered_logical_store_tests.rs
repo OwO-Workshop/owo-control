@@ -445,12 +445,20 @@ fn security_mcp_policy_fail_closed_and_pty_descendant_denied() -> Result<(), Str
     let rt_dir = tmp.path.join("rt");
     ensure_secure_dir(&rt_dir).map_err(|e| e.to_string())?;
 
-    // Policy: speak = off, print = read-only, config = read-only.
-    let policy = DEFAULT_MCP_POLICY_TOML.replace(
-        "[services.print]\nmode = \"prompt-user\"",
-        "[services.print]\nmode = \"read-only\"",
-    );
-    write_policy(&cfg_dir, &policy)?;
+    // Policy: speak = deny, print = read-only, config = read-only.
+    let policy = r#"schema_version = 1
+default_action = "allow"
+
+[services.speak]
+mode = "deny"
+
+[services.print]
+mode = "read-only"
+
+[services.config]
+mode = "read-only"
+"#;
+    write_policy(&cfg_dir, policy)?;
 
     // Write valid owo.toml so config.get has LKG config.
     write_atomic_secure(

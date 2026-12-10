@@ -10,9 +10,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use owo_config::{
-    ConfigStore, McpPolicyConfig, PolicyTier, read_secure_string, scan_json_for_secrets,
-};
+use owo_config::{ConfigStore, PolicyTier, read_secure_string, scan_json_for_secrets};
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, AbilityManifest, ClientIdentity, CommandInvokeParams,
     CommandInvokeResult, CommandSpec, CtlClient, CtlError, DEFAULT_UPGRADE_CMD, ErrorCode,
@@ -1042,6 +1040,22 @@ fn parse_command_spec(val: &Value) -> Option<CommandSpec> {
         output_schema,
         risk_tier,
         requires_approval,
+        async_job: obj
+            .get("async_job")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        idempotent: obj
+            .get("idempotent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        deprecated: obj
+            .get("deprecated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        since_version: obj
+            .get("since_version")
+            .and_then(Value::as_str)
+            .map(String::from),
     })
 }
 
@@ -1109,6 +1123,10 @@ fn tool_def_to_command_spec(service_id: &str, tool: &ServiceToolDef) -> CommandS
         output_schema,
         risk_tier,
         requires_approval: tool.destructive,
+        async_job: false,
+        idempotent: false,
+        deprecated: false,
+        since_version: None,
     }
 }
 
@@ -1266,52 +1284,60 @@ pub fn fallback_invoke(
     let explicit_kill_switch = matched_tool.is_some_and(|t| t.safety_kill_switch);
     let call_name = matched_tool.map(|t| t.name.as_str()).unwrap_or(action);
 
-    // Fail-closed local mcp-policy.toml evaluation.
-    let (policy, _degraded, _diag) = ConfigStore::new(config_dir).load_mcp_policy_fail_closed();
-    let tier = standalone_service_tier(&policy, service_id);
-    let privileged_hw = service_id == "hardware"
-        && crate::discovery::is_privileged_hardware_action(action, destructive);
+    // Local mcp-policy.toml evaluation (default-open on absent file, fail-closed on corrupt/insecure).
+    let (policy, _policy_valid, _diag) = ConfigStore::new(config_dir).load_mcp_policy_fail_closed();
+    let tier = policy.effective_tier(service_id, None);
+    let action_override = policy.effective_action_override(service_id, action, None);
     let mux_allow_orch = policy
         .services
         .mux
         .as_ref()
-        .is_some_and(|m| m.allow_orchestrate);
-    let safety_kill_switch = !privileged_hw
-        && !crate::discovery::is_hard_denied_with_safety(
-            service_id,
-            action,
-            read_only,
-            destructive,
-            explicit_kill_switch,
-            tier,
-            mux_allow_orch,
-        )
-        && crate::discovery::is_allowed_safety_kill_switch(
-            service_id,
-            action,
-            explicit_kill_switch,
-            destructive,
-        );
+        .is_none_or(|m| m.allow_orchestrate);
+    let safety_kill_switch = !crate::discovery::is_hard_denied_with_safety(
+        service_id,
+        action,
+        read_only,
+        destructive,
+        explicit_kill_switch,
+        tier,
+        mux_allow_orch,
+    ) && crate::discovery::is_allowed_safety_kill_switch(
+        service_id,
+        action,
+        explicit_kill_switch,
+        destructive,
+    );
 
-    let needs_approval = match tier {
-        PolicyTier::Off => {
+    let needs_approval = match action_override {
+        Some(owo_config::ActionDecision::Deny) => {
             return Err(format!(
-                "POLICY_DENIED: service '{service_id}' is set to 'off' in ~/.config/owo/mcp-policy.toml."
+                "POLICY_DENIED: '{service_id}.{action}' is denied by ~/.config/owo/mcp-policy.toml."
             ));
         }
-        PolicyTier::ReadOnly => {
-            if safety_kill_switch {
-                false
-            } else if !read_only || destructive || privileged_hw {
+        Some(owo_config::ActionDecision::PromptUser) => true,
+        Some(owo_config::ActionDecision::Allow) => false,
+        None => match tier {
+            PolicyTier::Off => {
                 return Err(format!(
-                    "POLICY_DENIED: '{service_id}.{action}' is not read-only under policy tier 'read-only'."
+                    "POLICY_DENIED: service '{service_id}' is set to 'deny' in ~/.config/owo/mcp-policy.toml."
                 ));
-            } else {
-                false
             }
-        }
-        PolicyTier::PromptUser => !safety_kill_switch,
-        PolicyTier::Allow => destructive || privileged_hw,
+            PolicyTier::ReadOnly => {
+                if safety_kill_switch {
+                    false
+                } else if !read_only || destructive {
+                    return Err(format!(
+                        "POLICY_DENIED: '{service_id}.{action}' is not read-only under policy tier 'read-only'."
+                    ));
+                } else {
+                    false
+                }
+            }
+            PolicyTier::PromptUser => !safety_kill_switch,
+            PolicyTier::Allow => {
+                policy.requires_opt_in_approval(service_id, !read_only, destructive)
+            }
+        },
     };
 
     if needs_approval {
@@ -1413,10 +1439,6 @@ pub fn fallback_invoke(
     })
 }
 
-fn standalone_service_tier(policy: &McpPolicyConfig, service_id: &str) -> PolicyTier {
-    policy.effective_tier(service_id, None)
-}
-
 #[cfg(test)]
 mod tests {
     use std::io;
@@ -1489,21 +1511,19 @@ mod tests {
     }
 
     #[test]
-    fn standalone_service_tier_honors_services_extra_and_speak_default_off() {
-        let mut policy = McpPolicyConfig::fail_closed_all_off();
+    fn effective_tier_honors_services_extra_and_default_action() {
+        let mut policy = owo_config::McpPolicyConfig::default_open_allow_all();
         policy.default_action = PolicyTier::ReadOnly;
         policy.services.extra.insert(
             "room".into(),
             owo_config::McpGenericServicePolicy {
                 mode: PolicyTier::Allow,
                 require_approval_for_writes: true,
+                ..Default::default()
             },
         );
-        assert_eq!(standalone_service_tier(&policy, "room"), PolicyTier::Allow);
-        assert_eq!(standalone_service_tier(&policy, "speak"), PolicyTier::Off);
-        assert_eq!(
-            standalone_service_tier(&policy, "unknown"),
-            PolicyTier::ReadOnly
-        );
+        assert_eq!(policy.effective_tier("room", None), PolicyTier::Allow);
+        assert_eq!(policy.effective_tier("speak", None), PolicyTier::ReadOnly);
+        assert_eq!(policy.effective_tier("unknown", None), PolicyTier::ReadOnly);
     }
 }

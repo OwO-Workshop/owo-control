@@ -10,7 +10,6 @@
     "service_id",
     "display_name",
     "binary_path",
-    "default_policy_tier",
     "purge_metadata"
   ],
   "properties": {
@@ -100,8 +99,8 @@
     },
     "default_policy_tier": {
       "$ref": "#/$defs/policyTier",
-      "default": "off",
-      "description": "Default fail-closed MCP capability tier for this component when not explicitly overridden in mcp-policy.toml."
+      "default": "allow",
+      "description": "Optional default MCP capability tier for this component when not explicitly overridden in mcp-policy.toml. Defaults to 'allow' (start-free)."
     },
     "purge_metadata": {
       "$ref": "#/$defs/purgeMetadata"
@@ -113,8 +112,8 @@
   "$defs": {
     "policyTier": {
       "type": "string",
-      "enum": ["off", "read-only", "prompt-user", "allow"],
-      "description": "Fail-closed capability tier: 'off', 'read-only', 'prompt-user', or 'allow'."
+      "enum": ["allow", "read-only", "prompt-user", "deny"],
+      "description": "Capability tier: 'allow' (default), 'read-only', 'prompt-user', or 'deny'."
     },
     "uiSurface": {
       "type": "object",

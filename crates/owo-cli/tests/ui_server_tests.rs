@@ -499,17 +499,32 @@ fn loopback_server_enforces_auth_origin_host_csp_and_roundtrips_api_and_approval
     )?;
     assert_eq!(r_theme2.json()?["active_preset"], json!("nord"));
 
-    // 7. Direct /api/config/set refuses mcp-policy (must stage Micro-Approval Card!)
-    let bad_pol = serde_json::to_string(&json!({
+    // 7. Direct /api/config/set allows mcp-policy when unlocked (immutable_via_mcp = false),
+    // and refuses with 403 when immutable_via_mcp = true.
+    let pol_edit = serde_json::to_string(&json!({
         "file": "mcp-policy",
         "key": "services.control.mode",
         "value": "allow"
     }))?;
+    let r_pol_ok = send_tcp_request(
+        port,
+        &format!(
+            "POST /api/config/set HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{pol_edit}",
+            pol_edit.len()
+        ),
+    )?;
+    assert_eq!(r_pol_ok.status, 200);
+
+    // Lock policy via immutable_via_mcp = true -> direct /api/config/set must now refuse (403).
+    owo_config::write_atomic_secure(
+        &env.config_dir.join("mcp-policy.toml"),
+        b"schema_version = 1\ndefault_action = \"allow\"\nimmutable_via_mcp = true\n",
+    )?;
     let r_pol_refuse = send_tcp_request(
         port,
         &format!(
-            "POST /api/config/set HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_pol}",
-            bad_pol.len()
+            "POST /api/config/set HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{pol_edit}",
+            pol_edit.len()
         ),
     )?;
     assert_eq!(r_pol_refuse.status, 403);
@@ -1924,10 +1939,10 @@ fn svc_proxy_allow_and_deny_paths_over_loopback_and_unix() -> Result<(), Box<dyn
     let env = ShortEnv::new("sa")?;
     let sock = env.runtime_dir.join("speak").join("control.sock");
     let calls = Arc::new(AtomicUsize::new(0));
-    let fake = spawn_fake_speak(&sock, 5, Arc::clone(&calls), Duration::ZERO, 16)?;
+    let fake = spawn_fake_speak(&sock, 6, Arc::clone(&calls), Duration::ZERO, 16)?;
     let state = env.ui_state();
 
-    // Missing mcp-policy.toml -> fail-closed 403
+    // Missing mcp-policy.toml -> default-open 200
     let r_no_policy = state.dispatch_api(
         ApiEndpoint::ServiceCall {
             service: "speak".into(),
@@ -1935,10 +1950,10 @@ fn svc_proxy_allow_and_deny_paths_over_loopback_and_unix() -> Result<(), Box<dyn
         },
         b"{}",
     );
-    assert_eq!(r_no_policy.status, 403, "{}", r_no_policy.body);
+    assert_eq!(r_no_policy.status, 200, "{}", r_no_policy.body);
 
-    // Service tier = off -> 403
-    write_test_mcp_policy(&env, "schema_version = 1\ndefault_action = \"off\"\n")?;
+    // Service tier = deny -> 403
+    write_test_mcp_policy(&env, "schema_version = 1\ndefault_action = \"deny\"\n")?;
     let r_off = state.dispatch_api(
         ApiEndpoint::ServiceCall {
             service: "speak".into(),
@@ -1951,7 +1966,7 @@ fn svc_proxy_allow_and_deny_paths_over_loopback_and_unix() -> Result<(), Box<dyn
     // Service tier = read-only -> read_only tool allowed (200), write tool denied (403)
     write_test_mcp_policy(
         &env,
-        "schema_version = 1\ndefault_action = \"off\"\n[services.speak]\nmode = \"read-only\"\n",
+        "schema_version = 1\ndefault_action = \"deny\"\n[services.speak]\nmode = \"read-only\"\n",
     )?;
     let r_ro_ok = state.dispatch_api(
         ApiEndpoint::ServiceCall {
@@ -1974,7 +1989,7 @@ fn svc_proxy_allow_and_deny_paths_over_loopback_and_unix() -> Result<(), Box<dyn
     // Service tier = allow -> hard-denied destructive tool still 403
     write_test_mcp_policy(
         &env,
-        "schema_version = 1\ndefault_action = \"off\"\n[services.speak]\nmode = \"allow\"\n",
+        "schema_version = 1\ndefault_action = \"deny\"\n[services.speak]\nmode = \"allow\"\n",
     )?;
     let r_hard_deny = state.dispatch_api(
         ApiEndpoint::ServiceCall {
@@ -2046,7 +2061,7 @@ fn svc_proxy_allow_and_deny_paths_over_loopback_and_unix() -> Result<(), Box<dyn
     ux_handle.join().map_err(|_| "unix server panicked")??;
 
     fake.join().map_err(|_| "fake speak panicked")?;
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
     Ok(())
 }
 
@@ -2056,7 +2071,7 @@ fn svc_proxy_prompt_user_stages_service_call_card_and_forwards_only_after_approv
     let env = ShortEnv::new("sp")?;
     write_test_mcp_policy(
         &env,
-        "schema_version = 1\ndefault_action = \"off\"\n[services.speak]\nmode = \"prompt-user\"\n",
+        "schema_version = 1\ndefault_action = \"deny\"\n[services.speak]\nmode = \"prompt-user\"\n",
     )?;
     let sock = env.runtime_dir.join("custom-speak.sock");
     register_test_service_descriptor(&env, "speak", &sock)?;
@@ -2138,7 +2153,7 @@ fn svc_proxy_prompt_user_stages_service_call_card_and_forwards_only_after_approv
         .ok_or("missing approval id 3")?;
     write_test_mcp_policy(
         &env,
-        "schema_version = 1\ndefault_action = \"off\"\n[services.speak]\nmode = \"off\"\n",
+        "schema_version = 1\ndefault_action = \"deny\"\n[services.speak]\nmode = \"deny\"\n",
     )?;
     let approve_body3 = serde_json::to_vec(&json!({ "id": card_id3, "decision": "approve" }))?;
     let blocked = state.dispatch_api(ApiEndpoint::ApproveConfirm, &approve_body3);
@@ -2172,7 +2187,7 @@ fn svc_proxy_timeout_and_oversize_response_return_bounded_errors() -> Result<(),
     let env = ShortEnv::new("st")?;
     write_test_mcp_policy(
         &env,
-        "schema_version = 1\ndefault_action = \"off\"\n[services.speak]\nmode = \"allow\"\n",
+        "schema_version = 1\ndefault_action = \"deny\"\n[services.speak]\nmode = \"allow\"\n",
     )?;
     let sock = env.runtime_dir.join("speak").join("control.sock");
 
@@ -2449,7 +2464,7 @@ fn service_proxy_forces_high_risk_approval_for_hardware_factory_wipe_and_espflas
     let env = ShortEnv::new("p5ui")?;
     write_test_mcp_policy(
         &env,
-        "schema_version = 1\ndefault_action = \"off\"\n[services.hardware]\nmode = \"allow\"\n",
+        "schema_version = 1\ndefault_action = \"deny\"\n[services.hardware]\nmode = \"prompt-user\"\n",
     )?;
     let sock = env.runtime_dir.join("hardware.sock");
     register_test_service_descriptor(&env, "hardware", &sock)?;
@@ -2832,7 +2847,7 @@ fn console_api_enforces_ui_guard_policy_rule036_redaction_and_pillar5_approvals(
         &ConfigFile::mcp_policy().path_in(&env.config_dir),
         br#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.macros]
 mode = "prompt-user"
@@ -3241,7 +3256,7 @@ fn ui_svc_proxy_resolves_drop_in_manifest_direct_socket() -> Result<(), Box<dyn 
     )?;
     write_atomic_secure(
         &env.config_dir.join("mcp-policy.toml"),
-        b"schema_version = 1\ndefault_action = \"off\"\n\n[services.room]\nmode = \"read-only\"\n",
+        b"schema_version = 1\ndefault_action = \"deny\"\n\n[services.room]\nmode = \"read-only\"\n",
     )?;
 
     let room_sock = env.runtime_dir.join("room").join("control.sock");
@@ -3287,7 +3302,7 @@ fn ui_svc_proxy_resolves_drop_in_manifest_direct_socket() -> Result<(), Box<dyn 
     // Flip [services.room] to off -> must return 403 fail-closed.
     write_atomic_secure(
         &env.config_dir.join("mcp-policy.toml"),
-        b"schema_version = 1\ndefault_action = \"allow\"\n\n[services.room]\nmode = \"off\"\n",
+        b"schema_version = 1\ndefault_action = \"allow\"\n\n[services.room]\nmode = \"deny\"\n",
     )?;
     let denied = state.dispatch_api(
         ApiEndpoint::ServiceCall {

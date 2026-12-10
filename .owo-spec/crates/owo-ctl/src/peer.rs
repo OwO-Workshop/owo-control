@@ -64,7 +64,9 @@ pub struct PeerAuthPolicy {
     pub required_team_id: Option<String>,
     /// Registered `OwO Mux` PIDs used to detect `CallerOrigin::PtyDescendant`.
     pub mux_pids: Vec<i32>,
-    /// When `true`, fail closed with `PTY_ANCESTRY_DENIED` if the peer is a descendant of `mux_pids`.
+    /// Opt-in hardening knob (defaults to `false`; enabled only when `deny_pty_descendants = true`
+    /// in `~/.config/owo/mcp-policy.toml`). When `true`, fails closed with `PTY_ANCESTRY_DENIED`
+    /// if the peer is a descendant of `mux_pids`.
     pub reject_pty_descendants: bool,
 }
 

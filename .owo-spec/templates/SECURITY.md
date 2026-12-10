@@ -25,17 +25,17 @@ This is an open-source solo-maintained project line, not a 24/7 enterprise SOC, 
 
 ## In Scope
 
-- **OwO Mux (`owo-mux`):** Local Unix socket (`control.sock`) permissions and auth, fail-closed MCP capability boundaries (`customize`/`read` vs `orchestrate`), terminal/PTY escape-sequence injection, SSH remote command handling, and local HTML/WASM artifact sandboxing.
+- **OwO Mux (`owo-mux`):** Local Unix socket (`control.sock`) permissions and auth, opt-in `mcp-policy.toml` capability boundaries (including `deny_pty_descendants`), terminal/PTY escape-sequence injection, SSH remote command handling, and local HTML/WASM artifact sandboxing.
 - **OwO Hardware (`owo-hardware`):** USB CDC / WebSerial protocol parsing, firmware update / factory-wipe safeguards, `owo-hw-broker` / `owo_hardware_*` input validation, and Vial WebHID boundaries.
 - **OwO Macros (`owo-macros`):** Global-hotkey / Accessibility / Automation handling, `control.sock` peer auth, `owo_macros_*` MCP boundaries, and macro action execution (`~/.config/owo/macros.toml`, migrating `~/.config/owo/hardware.toml` `[macros]` and `~/.config/owo/actions.json`).
 - **OwO Maker (`owo-maker`):** Local-only `ADR-0014` CAD/ECAD/Blender/DFM subprocess execution (argv-only, path traversal/symlink guards), `control.sock` peer auth, and `owo_maker_*` MCP boundaries.
-- **OwO Print (`owo-print`):** LAN-only RFC 1918 IP validation, Keychain credential isolation, slicer subprocess guards, and Pillar 5 physical safety Micro-Approval gates (`owo_print_*`).
+- **OwO Print (`owo-print`):** LAN-only RFC 1918 IP validation, Keychain credential isolation, slicer subprocess guards, and opt-in `mcp-policy.toml` Micro-Approval enforcement (`owo_print_*`).
 - **OwO Harness (`owo-harness`):** Shell scripts, install/migration paths, status-line parsing of untrusted fields, and prompt-injection guardrails in bundled rules/skills.
 
 ## Out of Scope
 
 - Bugs in upstream AI agents, OS kernels, or third-party hardware drivers (report those to their respective maintainers).
-- Anything requiring an attacker who already has full unrestricted shell execution as your local user account, unless it breaks an explicit isolation or fail-closed boundary documented by the tool (such as `owo-mux mcp`'s default disabled `orchestrate` tier).
+- Anything requiring an attacker who already has full unrestricted shell execution as your local user account, unless it breaks an explicit isolation or fail-closed boundary documented by the tool (such as an explicitly configured `deny` / `prompt-user` rule or `fail_closed_on_invalid` integrity check in `mcp-policy.toml`).
 - Denial-of-service reports based solely on feeding huge local files you intentionally ran yourself without crossing a trust boundary.
 
 ## Supported Versions

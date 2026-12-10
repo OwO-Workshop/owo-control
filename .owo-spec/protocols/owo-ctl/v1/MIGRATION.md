@@ -11,7 +11,7 @@
 
 ## 1. Migration Objectives & Global Compatibility Invariants
 
-Migrating **The OwO Line** (`owo-control`, `owo-mux`, `owo-speak`, `owo-macros`, `owo-print`, `owo-maker`, `owo-harness`) from three incompatible legacy IPC dialects onto `owo-ctl/v1` + optional `owod` MUST uphold five non-negotiable invariants across every wave:
+Migrating **The OwO Line** (`owo-control`, `owo-mux`, `owo-speak`, `owo-macros`, `owo-print`, `owo-maker`, `owo-hardware`, `owo-harness`, `owo-pixel`, `owo-engine`, `owo-room`) from three incompatible legacy IPC dialects onto unified `owo-ctl/v2.0.0` + optional `owod` MUST uphold five non-negotiable invariants across every wave:
 
 1. **Zero Standalone Breakage (Pillar 1):** `owod` is strictly optional. Every product MUST boot, watch `~/.config/owo/*.toml` via local `kqueue`, serve its direct `0600` `control.sock`, and verify on-disk `~/Library/Application Support/owo/approvals/apr_*.json` when `owod.sock` is absent, stopped, or unreachable. Every product CI suite MUST stay green with `owod` absent.
 2. **Zero Offline / `--locked` Build Breakage:** Every Rust repo enforces `unknown-git = "deny"` in `deny.toml` and builds offline with `cargo test --locked`. `crates/owo-ctl` is distributed via `scripts/sync-spec.sh` into `<repo>/.owo-spec/crates/owo-ctl/` (excluding `target/` and `Cargo.lock`) with dependencies restricted strictly to `libc`, `serde`, and `serde_json` (already in every OwO `Cargo.lock`). Downstream Rust repos consume `owo-ctl = { path = ".owo-spec/crates/owo-ctl" }` and MUST keep `.owo-spec/crates/owo-ctl` **outside** `[workspace.members]`.
@@ -34,6 +34,15 @@ Migrating **The OwO Line** (`owo-control`, `owo-mux`, `owo-speak`, `owo-macros`,
 | `owo-print` | Rust (vendored `owo-ipc`) | `~/Library/Application Support/owo/print/control.sock` | Service RPC v1 JSON-RPC 2.0 (`360 s` slicing timeout) + `mux_bridge.rs` client | `getpeereid` fail-closed; **`LOCAL_PEERTOKEN` best-effort (`Option`)** | Wave 4: replace vendored `ipc/` with `.owo-spec/crates/owo-ctl` (closes Gap #1); outbound `owod.sock` + non-blocking job dispatch |
 | `owo-maker` | Rust (vendored `owo-maker-ipc`) | `~/Library/Application Support/owo/maker/control.sock` | Service RPC v1 JSON-RPC 2.0 | `getpeereid` + fail-closed `LOCAL_PEERTOKEN` | Wave 4: replace duplicated framing/peer/transport in `owo-maker-ipc` with `.owo-spec/crates/owo-ctl`; outbound `owod.sock` |
 | `owo-harness` | Rust (macOS + Linux CI) | Client only (`tools/mcp/src/ipc.rs`, `tools/control-panel/src/main.rs`) | Vendored Service RPC v1 + legacy `owo-mux/control.sock` probe | `getpeereid` / `LOCAL_PEERTOKEN` (macOS) + `SO_PEERCRED` (Linux) | Wave 4: replace `tools/mcp/src/ipc.rs` with `.owo-spec/crates/owo-ctl`; update control-panel socket resolution; exclude `.owo-spec/` in `check-pins-and-lockfiles.py` |
+| `owo-pixel` | Rust (`libexec/owo-pixeld`) | `~/Library/Application Support/owo/pixel/control.sock` | Native `owo-ctl/v2.0.0` (`u32 BE` framing + SemVer `hello`) | `getpeereid` + `LOCAL_PEERTOKEN` + `Security.framework` | Born on `owo-ctl/v2.0.0`: outbound `owod.sock` + unified `control.sock`; emits `LOCKED_BY_HUMAN` on Instant Human Takeover Lock and `ArtifactRef` for sprite exports |
+| `owo-engine` | Rust (`libexec/owo-engined`) | `~/Library/Application Support/owo/engine/control.sock` | Native `owo-ctl/v2.0.0` (`u32 BE` framing + SemVer `hello`) | `getpeereid` + `LOCAL_PEERTOKEN` + `Security.framework` | Born on `owo-ctl/v2.0.0`: outbound `owod.sock` + unified `control.sock`; uses `job.*` + `ArtifactRef` for `.lpak`/WASM builds |
+| `owo-room` | Rust (`libexec/owo-roomd`) | `~/Library/Application Support/owo/room/control.sock` | Native `owo-ctl/v2.0.0` (`u32 BE` framing + SemVer `hello`) | `getpeereid` + `LOCAL_PEERTOKEN` + `Security.framework` | Born on `owo-ctl/v2.0.0`: outbound `owod.sock` + unified `control.sock`; metadata-only control plane (P2P media stays off `owod.sock`) |
+
+### 2.1 Unifying Standalone `control.sock` onto `owo-ctl/v2.0.0` (G7)
+
+To eliminate the three incompatible legacy dialects on standalone `control.sock` sockets:
+- **New products (`owo-pixel`, `owo-engine`, `owo-room`)** MUST speak `owo-ctl/v2.0.0` (`u32 BE` framing + SemVer `hello` handshake) on **both** outbound `owod.sock` and inbound standalone `control.sock` from day one.
+- **Existing products (`owo-mux`, `owo-speak`, `owo-macros`, `owo-print`, `owo-maker`)** keep their legacy inbound `control.sock` dialect during Waves 2–4 dual-stack rollout, then migrate their standalone `control.sock` listener onto `owo-ctl/v2.0.0` framing + SemVer `hello` (auto-distinguishable from legacy NDJSON because `{` = `0x7B` decodes to `> 2 GiB` under `u32 BE`), so Pillar 1 standalone fallback and `owod.sock` speak one wire protocol (including `state.watch` and `job.status` in standalone mode).
 
 ---
 
@@ -115,7 +124,7 @@ Both flagship apps migrate in parallel against `owod`, proving live `theme.set` 
   - [ ] Register full `AbilityManifest` (`open_session`, `open_ui_surface`, `version`, `health`, surfaces, events).
   - [ ] Handle live `theme.set`, `config.changed`, `update.drain`, `health.report`, and `speak.*` subscription.
   - [ ] Warm `ui.sock` attachment with cold fallback; verify `tests/control.rs` + `tests/bridges.rs` pass with `owod` both running and stopped.
-- **Compatibility Invariant:** Standalone `OwO Mux` boots and passes all 8,000+ lines of `control.rs` / `bridges.rs` tests with `owod` absent; PTY descendants remain fail-closed blocked (`PTY_ANCESTRY_DENIED`) whether calling `control.sock` directly or via `owod`.
+- **Compatibility Invariant:** Standalone `OwO Mux` boots and passes all 8,000+ lines of `control.rs` / `bridges.rs` tests with `owod` absent; PTY descendants are tagged `CallerOrigin::PtyDescendant` and fail closed (`PTY_ANCESTRY_DENIED`) when `deny_pty_descendants = true` is opted into in `mcp-policy.toml` whether calling `control.sock` directly or via `owod`.
 - **Rollback / Fallback:** Disable outbound `owod` dial (or stop `owod`); Mux falls back to local `kqueue` config watching, direct `control.sock`, and `bridges.rs` Speak polling.
 
 #### 3B. `OwO-Workshop/owo-speak`
@@ -197,7 +206,7 @@ Both flagship apps migrate in parallel against `owod`, proving live `theme.set` 
 
 Legacy shims and duplicated IPC code MUST NOT be deleted early. Retirement is gated on **all** of the following criteria holding simultaneously for **`>= 1` full tagged release cycle** across the OwO fleet:
 
-1. **Fleet adoption complete:** `owo-control`, `owo-mux`, `owo-speak`, `owo-macros`, `owo-print`, `owo-maker`, and `owo-harness` have each shipped at least one tagged release running on `owo-ctl/v1` (verified via `owo health --json` and `owo abilities --json`).
+1. **Fleet adoption complete:** `owo-control`, `owo-mux`, `owo-speak`, `owo-macros`, `owo-print`, `owo-maker`, `owo-hardware`, `owo-harness`, `owo-pixel`, `owo-engine`, and `owo-room` have each shipped at least one tagged release running on `owo-ctl/v2.0.0` (verified via `owo health --json` and `owo abilities --json`).
 2. **All 3 audit gaps verified closed:**
    - **GAP-1:** `owo-print` running fail-closed `LOCAL_PEERTOKEN` via `.owo-spec/crates/owo-ctl`.
    - **GAP-2:** Zero remaining references to `~/Library/Application Support/owo-mux/control.sock` or `owo-speak/control.sock`.

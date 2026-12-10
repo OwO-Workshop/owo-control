@@ -320,7 +320,7 @@ fn speak_rpc_actions_and_permissions_enforce_allow_prompt_user_and_off_policies(
     let ui_handle = thread::spawn(move || server.serve());
 
     // 1. Default off policy -> 403 fail closed without hitting control.sock.
-    env.write_mcp_policy("schema_version = 1\ndefault_action = \"off\"\n")?;
+    env.write_mcp_policy("schema_version = 1\ndefault_action = \"deny\"\n")?;
     let (st_off, _) = unix_http_request(
         &ui_sock,
         "POST",
@@ -332,7 +332,7 @@ fn speak_rpc_actions_and_permissions_enforce_allow_prompt_user_and_off_policies(
 
     // 2. Allow policy -> all actions & permissions proxy through /api/svc/speak/*.
     env.write_mcp_policy(
-        "schema_version = 1\ndefault_action = \"off\"\n[services.speak]\nmode = \"allow\"\n",
+        "schema_version = 1\ndefault_action = \"deny\"\n[services.speak]\nmode = \"allow\"\n",
     )?;
     let rpc_cases = [
         ("dictation.start", json!({}), "listening"),
@@ -374,7 +374,7 @@ fn speak_rpc_actions_and_permissions_enforce_allow_prompt_user_and_off_policies(
 
     // 3. prompt-user policy -> stages Concept C approval card, then confirm executes RPC.
     env.write_mcp_policy(
-        "schema_version = 1\ndefault_action = \"off\"\n[services.speak]\nmode = \"prompt-user\"\n",
+        "schema_version = 1\ndefault_action = \"deny\"\n[services.speak]\nmode = \"prompt-user\"\n",
     )?;
     let calls_before = calls.load(Ordering::SeqCst);
     let (st_prompt, prompt_body) = unix_http_request(

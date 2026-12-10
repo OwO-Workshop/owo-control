@@ -71,7 +71,7 @@ pub fn run_doctor(config_dir: &Path, runtime_dir: &Path) -> DoctorReport {
     let policy_error = diag.map(|d| d.message);
     if !policy_valid {
         recommendations.push(format!(
-            "Create a valid 0600 {} (mode 0600) to enable desired MCP services; failing closed to 'off' until valid.",
+            "Fix or remove invalid {} (must be 0600 non-symlink); failing closed to 'deny' until valid.",
             policy_path.display()
         ));
     }
@@ -119,7 +119,7 @@ pub fn run_doctor(config_dir: &Path, runtime_dir: &Path) -> DoctorReport {
         let exposed = service_tiers
             .iter()
             .find(|(svc, _)| svc == &comp.service_id)
-            .is_some_and(|(_, tier)| tier != "off");
+            .is_some_and(|(_, tier)| tier != "off" && tier != "deny");
         if !exposed {
             continue;
         }
@@ -254,10 +254,12 @@ pub fn render_doctor_text(report: &DoctorReport) -> String {
     out.push_str(&format!(
         "  MCP policy   : {} ({})\n",
         report.policy_path.display(),
-        if report.policy_valid {
+        if !report.policy_valid {
+            "fail-closed -> deny"
+        } else if report.policy_path.exists() {
             "valid 0600"
         } else {
-            "fail-closed -> off"
+            "default-open (allow all; create 0600 mcp-policy.toml to restrict)"
         }
     ));
     if let Some(ref err) = report.policy_error {

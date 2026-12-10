@@ -781,6 +781,10 @@ mod tests {
             output_schema,
             risk_tier: RiskTier::Write,
             requires_approval: true,
+            async_job: false,
+            idempotent: false,
+            deprecated: false,
+            since_version: None,
         }
     }
 

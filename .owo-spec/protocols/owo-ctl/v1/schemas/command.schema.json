@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/command.schema.json",
   "title": "owo-ctl/v1 command.invoke Payloads",
-  "description": "Schemas for unified command.invoke requests and responses gated by mcp-policy.toml and Pillar 5 Micro-Approval tokens.",
+  "description": "Schemas for unified command.invoke requests and responses evaluated by opt-in mcp-policy.toml (default 'allow') and Pillar 5 Micro-Approval tokens when 'prompt-user' is configured.",
   "oneOf": [
     { "$ref": "#/$defs/commandInvokeParams" },
     { "$ref": "#/$defs/commandInvokeResult" }

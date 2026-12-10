@@ -290,7 +290,7 @@ fn speak_meeting_route_target_and_loopback_url() -> Result<(), Box<dyn Error>> {
 fn speak_live_snapshot_rpc_over_unix_server_with_seq_cursor() -> Result<(), Box<dyn Error>> {
     let env = TranscriptTestEnv::new("rpc")?;
     env.write_mcp_policy(
-        "schema_version = 1\ndefault_action = \"off\"\n[services.speak]\nmode = \"read-only\"\n",
+        "schema_version = 1\ndefault_action = \"deny\"\n[services.speak]\nmode = \"read-only\"\n",
     )?;
 
     let speak_sock = env.runtime_dir.join("speak").join("control.sock");

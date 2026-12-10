@@ -382,7 +382,7 @@ fn mcp_state_tools_enforce_policy_and_rule036_redaction() -> Result<(), Box<dyn 
     // Configure mcp-policy.toml: control=read-only, mux=read-only, speak=off.
     write_atomic_secure(
         &config_dir.join("mcp-policy.toml"),
-        b"schema_version = 1\ndefault_action = \"off\"\n[services.control]\nmode = \"read-only\"\n[services.mux]\nmode = \"read-only\"\n[services.speak]\nmode = \"off\"\n[audit]\nenabled = false\n",
+        b"schema_version = 1\ndefault_action = \"deny\"\n[services.control]\nmode = \"read-only\"\n[services.mux]\nmode = \"read-only\"\n[services.speak]\nmode = \"deny\"\n[audit]\nenabled = false\n",
     )?;
 
     // Construct a synthetic secret token at runtime so ADR-0002 static grep stays clean.

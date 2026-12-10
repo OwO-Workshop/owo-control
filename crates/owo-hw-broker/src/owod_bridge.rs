@@ -190,6 +190,10 @@ pub fn hardware_ability_manifest() -> AbilityManifest {
                 output_schema: output_schema.clone(),
                 risk_tier,
                 requires_approval,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             }
         })
         .collect();
@@ -199,6 +203,7 @@ pub fn hardware_ability_manifest() -> AbilityManifest {
         path: None,
         title: "OwO Hardware".into(),
         description: "OwO Terminal AMOLED/RGB/Foley and OwO Pad Vial HID configurator".into(),
+        route_params: Vec::new(),
     }];
 
     AbilityManifest {

@@ -45,9 +45,9 @@ pub use manifest::{
     verify_codesign_strict, verify_manifest_dir_safe,
 };
 pub use model::{
-    AgentProfile, HardwareConfig, HarnessConfig, HarnessWorkspaceConfig, HotkeysConfig,
-    MacroAction, MacrosConfig, MacrosSettings, MakerBlenderConfig, MakerConfig, MakerDfmConfig,
-    MakerEcadConfig, MakerMcadConfig, McpAuditPolicy, McpControlServicePolicy,
+    ActionDecision, AgentProfile, HardwareConfig, HarnessConfig, HarnessWorkspaceConfig,
+    HotkeysConfig, MacroAction, MacrosConfig, MacrosSettings, MakerBlenderConfig, MakerConfig,
+    MakerDfmConfig, MakerEcadConfig, MakerMcadConfig, McpAuditPolicy, McpControlServicePolicy,
     McpGenericServicePolicy, McpHardwareServicePolicy, McpHarnessServicePolicy,
     McpMacrosServicePolicy, McpMakerServicePolicy, McpMuxServicePolicy, McpPolicyConfig,
     McpPrintServicePolicy, McpProfilePolicy, McpReadOnlyServicePolicy, McpServicesPolicy,

@@ -72,6 +72,10 @@ fn sample_command_spec() -> CommandSpec {
             output_schema: Map::new(),
             risk_tier: RiskTier::ReadOnly,
             requires_approval: false,
+            async_job: false,
+            idempotent: false,
+            deprecated: false,
+            since_version: None,
         };
     };
     let Value::Object(output_schema) = json!({"type": "object"}) else {
@@ -82,6 +86,10 @@ fn sample_command_spec() -> CommandSpec {
             output_schema: Map::new(),
             risk_tier: RiskTier::ReadOnly,
             requires_approval: false,
+            async_job: false,
+            idempotent: false,
+            deprecated: false,
+            since_version: None,
         };
     };
     CommandSpec {
@@ -91,6 +99,10 @@ fn sample_command_spec() -> CommandSpec {
         output_schema,
         risk_tier: RiskTier::ReadOnly,
         requires_approval: false,
+        async_job: false,
+        idempotent: false,
+        deprecated: false,
+        since_version: None,
     }
 }
 

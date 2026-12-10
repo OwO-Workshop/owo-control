@@ -31,22 +31,17 @@
           "default": false,
           "description": "Hard denial: public routable IP addresses and cloud hostnames are permanently rejected."
         },
-        "require_approval_for_physical_actions": {
-          "const": true,
-          "default": true,
-          "description": "Hard invariant: start_print, set_temps, stop_print, and send_gcode ALWAYS resolve to prompt-user staging a 1-click Micro-Approval Card with live bed camera frame, temps, and Vortek/AMS mapping."
-        },
         "approval_ttl_secs": {
           "type": "integer",
           "minimum": 30,
           "maximum": 600,
           "default": 180,
-          "description": "Expiration window in seconds for a staged physical-action Micro-Approval Card."
+          "description": "Expiration window in seconds for a staged physical-action Micro-Approval Card when opt-in prompt-user policy is configured in mcp-policy.toml."
         },
         "require_live_bed_frame": {
           "type": "boolean",
           "default": true,
-          "description": "Require a fresh bed camera snapshot in the Micro-Approval Card before enabling 1-click print start."
+          "description": "When a prompt-user Micro-Approval Card is staged via opt-in mcp-policy.toml, require a fresh bed camera snapshot in the card before enabling 1-click print start."
         }
       }
     },

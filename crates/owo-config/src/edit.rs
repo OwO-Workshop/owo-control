@@ -268,7 +268,7 @@ fn load_or_init_doc(target: &Path, file: &ConfigFile) -> Result<DocumentMut, Con
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let starter = if file.is_mcp_policy() {
-                "schema_version = 1\ndefault_action = \"off\"\n"
+                "schema_version = 1\ndefault_action = \"allow\"\n"
             } else {
                 "schema_version = 1\n"
             };
@@ -369,40 +369,25 @@ fn lookup_json_path(
     Ok(cur.clone())
 }
 
-/// Safe first-run `mcp-policy.toml` auto-bootstrapped by `owo ui` (CHARTER.md Pillar 6).
+/// Default-open `mcp-policy.toml` template (`CHARTER.md` Pillar 5 & Pillar 6).
 ///
-/// Keeps `default_action = "off"` and `speak = "off"` (Pillar 2), `control = "prompt-user"`
-/// (Pillar 5), and everyday product surfaces at `read-only` so `owo ui` works out of the box.
-pub const DEFAULT_MCP_POLICY_TOML: &str = r#"# OwO Unified MCP Policy (auto-bootstrapped by `owo ui`, mode 0600)
+/// Uses `default_action = "allow"` with commented opt-in examples for `prompt-user`, `read-only`,
+/// and `deny` overrides.
+pub const DEFAULT_MCP_POLICY_TOML: &str = r#"# OwO Unified MCP Policy (mode 0600, default-open)
 schema_version = 1
-default_action = "off"
+default_action = "allow"
 
-[services.control]
-mode = "prompt-user"
-
-[services.config]
-mode = "read-only"
-
-[services.mux]
-mode = "read-only"
-
-[services.speak]
-mode = "off"
-
-[services.hardware]
-mode = "read-only"
-
-[services.macros]
-mode = "read-only"
-
-[services.print]
-mode = "read-only"
-
-[services.maker]
-mode = "read-only"
-
-[services.harness]
-mode = "read-only"
+# Opt-in hardening examples (uncomment to restrict):
+# immutable_via_mcp = true
+#
+# [services.control]
+# mode = "prompt-user"
+#
+# [services.hardware]
+# mode = "read-only"
+#
+# [services.speak]
+# mode = "deny"
 "#;
 
 /// Summary of self-healing first-run / upgrade actions performed by [`bootstrap_ui_config_dir`].

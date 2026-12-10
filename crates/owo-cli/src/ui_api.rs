@@ -31,8 +31,8 @@ use crate::ctl_client::{connect_owod_client, is_fallback_eligible, owod_call_typ
 use crate::discovery::{
     SOCKET_PROBE_TIMEOUT, SocketProbe, collect_service_sockets,
     collect_service_sockets_with_manifests, discover_app_bundles, discover_validated_manifests,
-    is_allowed_safety_kill_switch, is_hard_denied_with_safety, is_privileged_hardware_action,
-    normalize_wire_tool_name, probe_socket,
+    is_allowed_safety_kill_switch, is_hard_denied_with_safety, normalize_wire_tool_name,
+    probe_socket,
 };
 use crate::install::InstallPaths;
 use crate::mcp_doctor::run_doctor;
@@ -428,10 +428,28 @@ impl UiAppState {
             raw_tool.safety_kill_switch,
             raw_tool.destructive,
         );
-        let must_prompt_user = !safety_kill_switch
-            && (matches!(tier, PolicyTier::PromptUser)
-                || (service == "hardware"
-                    && is_privileged_hardware_action(tool, raw_tool.destructive)));
+        let action_override = effective
+            .mcp_policy
+            .effective_action_override(service, tool, None);
+        if matches!(action_override, Some(owo_config::ActionDecision::Deny)) {
+            return ApiReply::forbidden(format!(
+                "tool '{service}.{tool}' is denied by mcp-policy.toml"
+            ));
+        }
+        let must_prompt_user = match action_override {
+            Some(owo_config::ActionDecision::PromptUser) => true,
+            Some(owo_config::ActionDecision::Allow) => false,
+            Some(owo_config::ActionDecision::Deny) => unreachable!(),
+            None => {
+                !safety_kill_switch
+                    && (matches!(tier, PolicyTier::PromptUser)
+                        || effective.mcp_policy.requires_opt_in_approval(
+                            service,
+                            !raw_tool.read_only,
+                            raw_tool.destructive,
+                        ))
+            }
+        };
 
         if must_prompt_user {
             let kind = ApprovalKind::ServiceCall {
@@ -497,7 +515,7 @@ impl UiAppState {
             .map_err(|err| ApiReply::err(500, err.to_string()))?;
         if !effective.mcp_policy_valid {
             return Err(ApiReply::forbidden(
-                "mcp-policy.toml is missing or invalid (fail-closed)",
+                "mcp-policy.toml is invalid or insecurely permissioned (fail-closed)",
             ));
         }
 
@@ -506,20 +524,6 @@ impl UiAppState {
             return Err(ApiReply::forbidden(format!(
                 "service '{service}' is disabled by mcp-policy.toml"
             )));
-        }
-        if service == "hardware"
-            && effective
-                .mcp_policy
-                .services
-                .hardware
-                .as_ref()
-                .is_some_and(|h| {
-                    h.allow_factory_wipe || h.allow_firmware_flash || h.allow_vial_eeprom_write
-                })
-        {
-            return Err(ApiReply::forbidden(
-                "hardware policy violates fail-closed Pillar 5 invariants (allow_factory_wipe, allow_firmware_flash, and allow_vial_eeprom_write must be false)",
-            ));
         }
 
         Ok((socket_path.clone(), tier, effective))
@@ -554,7 +558,7 @@ impl UiAppState {
             .services
             .mux
             .as_ref()
-            .is_some_and(|m| m.allow_orchestrate);
+            .is_none_or(|m| m.allow_orchestrate);
         if is_hard_denied_with_safety(
             service,
             tool,
@@ -673,10 +677,17 @@ impl UiAppState {
             return ApiReply::err(400, format!("unknown config file '{}'", req.file));
         };
         if file.is_mcp_policy() {
-            return ApiReply::err(
-                403,
-                "mcp-policy.toml requires a Concept C Micro-Approval Card via /api/approve/stage",
-            );
+            let lkg = LkgConfigStore::new(&self.config_dir, None);
+            let locked = lkg
+                .current()
+                .map(|eff| eff.mcp_policy.immutable_via_mcp)
+                .unwrap_or(true);
+            if locked {
+                return ApiReply::err(
+                    403,
+                    "mcp-policy.toml is locked (immutable_via_mcp = true); use /api/approve/stage",
+                );
+            }
         }
 
         let Some(raw_val) = req.value.as_str() else {
@@ -1276,8 +1287,30 @@ impl UiAppState {
             }
         };
 
-        if tier == PolicyTier::PromptUser {
-            return self.stage_console_approval(service, command, action, args_val);
+        let action_override = effective
+            .mcp_policy
+            .effective_action_override(service, action, None);
+        match action_override {
+            Some(owo_config::ActionDecision::Deny) => {
+                return ApiReply {
+                    status: 403,
+                    body: json!({
+                        "ok": false,
+                        "code": "POLICY_DENIED",
+                        "error": format!("command '{command}' is denied by mcp-policy.toml"),
+                    }),
+                    should_shutdown: false,
+                };
+            }
+            Some(owo_config::ActionDecision::PromptUser) => {
+                return self.stage_console_approval(service, command, action, args_val);
+            }
+            Some(owo_config::ActionDecision::Allow) => {}
+            None => {
+                if tier == PolicyTier::PromptUser {
+                    return self.stage_console_approval(service, command, action, args_val);
+                }
+            }
         }
 
         let (mut client, raw_tool) =
@@ -1286,7 +1319,13 @@ impl UiAppState {
                 Err(reply) => return reply,
             };
 
-        if service == "hardware" && is_privileged_hardware_action(action, raw_tool.destructive) {
+        if action_override.is_none()
+            && effective.mcp_policy.requires_opt_in_approval(
+                service,
+                !raw_tool.read_only,
+                raw_tool.destructive,
+            )
+        {
             return self.stage_console_approval(service, command, action, args_val);
         }
 

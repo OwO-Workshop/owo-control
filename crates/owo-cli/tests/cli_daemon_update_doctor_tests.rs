@@ -704,7 +704,7 @@ fn doctor_reports_owod_status_and_stays_healthy_in_standalone_mode() -> Result<(
     // Write a valid 0600 mcp-policy.toml so MCP doctor is healthy.
     write_atomic_secure(
         &cfg_dir.join("mcp-policy.toml"),
-        b"schema_version = 1\ndefault_action = \"off\"\n",
+        b"schema_version = 1\ndefault_action = \"deny\"\n",
     )
     .map_err(|e| e.to_string())?;
     fs::write(libexec.join("owod"), "#!/bin/sh\n").map_err(|e| e.to_string())?;

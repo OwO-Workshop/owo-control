@@ -101,13 +101,14 @@ Must execute with zero filesystem/socket syscalls and zero wall-clock sleeps:
 2. **Kernel Peer Auth & Trust Boundaries (`peer.rs`):**
    - `getpeereid()` same-UID check + mandatory `LOCAL_PEERTOKEN` (`validate_audit_token_fields` cross-checking `euid`, `egid`, `pid` against `LOCAL_PEERPID`, and rejecting all-zero + `INVALID_AUDIT_TOKEN` `[u32::MAX; 8]`).
    - Offline `Security.framework` verification (`PeerAuthPolicy { verify_code_signing: true, .. }`) without network access (`kSecCSNoNetworkAccess`).
-   - PTY-ancestry enforcement (`is_pid_descendant_of` up to `MAX_PID_ANCESTRY_HOPS = 64`): spawn a child under a registered mock Mux PID and assert `command.invoke` for Mux orchestration fails closed with `ErrorCode::PtyAncestryDenied`.
+   - Opt-in PTY-ancestry enforcement (`is_pid_descendant_of` up to `MAX_PID_ANCESTRY_HOPS = 64`): verify `PeerAuthPolicy::default().reject_pty_descendants == false` allows PTY descendants by default (tagging `CallerOrigin::PtyDescendant`), and when `deny_pty_descendants = true` (`reject_pty_descendants = true`), assert a child under a registered mock Mux PID fails closed with `ErrorCode::PtyAncestryDenied`.
    - Filesystem hardening: reject `0644` socket, `0755`/`0777` parent dir (or verify auto-tighten to `0700` for user-owned `0755` dir per `SPEC.md` §2.2), symlinked parent dir, symlinked socket (`CtlError::SymlinkRefused`), and regular file at socket path.
 3. **`abilities.get` Aggregation:**
    - Verify live `AbilityManifest` aggregation across all connected mock products, single-service `service_id` filtering, and `include_offline: true` reading `0600` cached manifests (`online: false`, `pid` omitted).
-4. **`command.invoke` + `mcp-policy.toml` + Pillar 5 Micro-Approval Gate:**
-   - `read_only` command under `read-only` policy -> succeeds and returns bounded `CommandInvokeResult`.
-   - `privileged` / `physical` command (or `requires_approval: true`) under `prompt-user` without `approval_token` -> fails closed with `ErrorCode::ApprovalRequired`, valid `apr_<hex>` `approval_id`, and `control.approval.staged` event.
+4. **`command.invoke` + `mcp-policy.toml` + Opt-In Pillar 5 Micro-Approval Gate:**
+   - Absent `mcp-policy.toml` or minimal `{ "schema_version": 1 }` -> all commands (including `requires_approval: true`) execute directly with zero prompts (`allow`).
+   - `read_only` command under opt-in `read-only` policy -> succeeds and returns bounded `CommandInvokeResult`; non-`read_only` command -> `ErrorCode::PolicyDenied`.
+   - Command under opt-in `prompt-user` policy without `approval_token` -> fails closed with `ErrorCode::ApprovalRequired`, valid `apr_<hex>` `approval_id`, and `control.approval.staged` event.
    - Replay or argument-mutated `approval_token` -> fails closed with `ErrorCode::Unauthorized`; valid single-use token -> executes once and second use fails closed with `ErrorCode::Unauthorized`.
    - Secret canary in `arguments` or product output -> fails closed with `ErrorCode::SecretRejected` without echoing the secret (`RULE-036`).
 5. **Live Theme & Config Fan-Out:**
@@ -122,7 +123,7 @@ Must execute with zero filesystem/socket syscalls and zero wall-clock sleeps:
 8. **Tier 3 Sim-Transcript Drift Replay (`PROG-006`):**
    - Replay recorded Tier 3 simulation transcripts (wire frames crossing the `CtlTransport` / `PeerAuth` seam) against real `owod` over real Darwin `AF_UNIX` sockets and assert identical `Envelope` responses, `ErrorCode`s, and final registry/epoch state (`0` sim-to-real drift).
 9. **Centralized Update Orchestration (`update.check`, `update.prepare`, `update.drain`, `update.apply`, `hub.draining`):**
-   - **Pillar 5 gate:** `update.apply` from `AgentMcp` or `HumanUi` without `approval_token` (or from `LocalCli` without `confirmed: true`) fails closed with `ErrorCode::ApprovalRequired` and stages a Micro-Approval Card; replaying a consumed `approval_token` fails with `ErrorCode::Unauthorized`.
+   - **Opt-in policy gate (`prompt-user`):** When `owo_control_apply_update` (or `services.control`) is configured to `prompt-user` in `mcp-policy.toml`, `update.apply` from `AgentMcp` or `HumanUi` without `approval_token` (or from `LocalCli` without `confirmed: true`) fails closed with `ErrorCode::ApprovalRequired` and stages a Micro-Approval Card; replaying a consumed `approval_token` fails with `ErrorCode::Unauthorized`. Under default `allow`, `update.apply` executes directly.
    - **Busy-product refusal (`update.prepare` `ready: false`):** Mock `print` replies `{ ready: false, busy_reason: "active_print_job", retry_after_ms: 5000 }`; assert `owod` skips draining/swapping `print` (`outcome: "refused_busy"`), leaves the mock `print` process untouched, and only proceeds when `force: true` is explicitly confirmed.
    - **Drain timeout (`update.drain` `deadline_ms`):** Mock product accepts `update.prepare` (`ready: true`) but stalls on `update.drain` past `deadline_ms` (`500 ms`); assert `owod` aborts the swap (`outcome: "failed"`, `reason: "drain_timeout"`) and preserves the original binary untouched on disk.
    - **Failed-health rollback:** Swap a mock product binary with a deliberately broken target (exits non-zero or reconnects reporting `status: "error"` / wrong version); assert `owod` detects health verification failure/timeout, atomically restores the previous backup, relaunches it until `healthy`, and reports `outcome: "rolled_back"` (`rolled_back: true`).

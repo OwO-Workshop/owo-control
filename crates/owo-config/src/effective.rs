@@ -61,8 +61,8 @@ impl Default for EffectiveConfig {
             components: BTreeMap::new(),
             helper_hotkeys: None,
             helper_actions: None,
-            mcp_policy: McpPolicyConfig::fail_closed_all_off(),
-            mcp_policy_valid: false,
+            mcp_policy: McpPolicyConfig::default_open_allow_all(),
+            mcp_policy_valid: true,
             loaded_files: Vec::new(),
         }
     }
@@ -293,7 +293,7 @@ impl ConfigStore {
                     })?;
                 (parsed, true)
             }
-            None => (McpPolicyConfig::fail_closed_all_off(), false),
+            None => (McpPolicyConfig::default_open_allow_all(), true),
         };
 
         let helper_hotkeys = match read_helper_hotkeys(&self.dir)? {
@@ -330,8 +330,8 @@ impl ConfigStore {
         ))
     }
 
-    /// Loads `mcp-policy.toml` fail-closed: any missing, malformed, symlinked, or insecure-mode
-    /// file returns `(McpPolicyConfig::fail_closed_all_off(), false, Some(diagnostic))`.
+    /// Loads `mcp-policy.toml` with default-open semantics on missing files and fail-closed on
+    /// malformed, symlinked, or insecure-mode files.
     #[must_use]
     pub fn load_mcp_policy_fail_closed(&self) -> (McpPolicyConfig, bool, Option<ConfigDiagnostic>) {
         let policy_file = ConfigFile::mcp_policy();
@@ -343,24 +343,17 @@ impl ConfigStore {
                     false,
                     Some(ConfigDiagnostic {
                         file: policy_file.filename(),
-                        message: format!("fail-closed to off: decode error: {err}"),
+                        message: format!("fail-closed to deny: decode error: {err}"),
                     }),
                 ),
             },
-            Ok(None) => (
-                McpPolicyConfig::fail_closed_all_off(),
-                false,
-                Some(ConfigDiagnostic {
-                    file: policy_file.filename(),
-                    message: "mcp-policy.toml missing; failing closed to off".into(),
-                }),
-            ),
+            Ok(None) => (McpPolicyConfig::default_open_allow_all(), true, None),
             Err(err) => (
                 McpPolicyConfig::fail_closed_all_off(),
                 false,
                 Some(ConfigDiagnostic {
                     file: policy_file.filename(),
-                    message: format!("fail-closed to off: {err}"),
+                    message: format!("fail-closed to deny: {err}"),
                 }),
             ),
         }
@@ -572,8 +565,8 @@ impl LkgConfigStore {
                 }
             }
             Ok(None) => {
-                next.mcp_policy = McpPolicyConfig::fail_closed_all_off();
-                next.mcp_policy_valid = false;
+                next.mcp_policy = McpPolicyConfig::default_open_allow_all();
+                next.mcp_policy_valid = true;
             }
             Err(err) => {
                 next.mcp_policy = McpPolicyConfig::fail_closed_all_off();

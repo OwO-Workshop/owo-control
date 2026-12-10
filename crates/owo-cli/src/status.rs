@@ -89,12 +89,18 @@ pub fn render_status_text(report: &StatusReport) -> String {
             report.loaded_config_files.join(", ")
         ));
     }
+    let policy_file_loaded = report
+        .loaded_config_files
+        .iter()
+        .any(|f| f == "mcp-policy.toml");
     out.push_str(&format!(
         "  MCP policy   : {}\n",
-        if report.mcp_policy_valid {
+        if !report.mcp_policy_valid {
+            "fail-closed (all services deny)"
+        } else if policy_file_loaded {
             "valid (0600)"
         } else {
-            "fail-closed (all services off)"
+            "default-open (allow all; create 0600 mcp-policy.toml to restrict)"
         }
     ));
 

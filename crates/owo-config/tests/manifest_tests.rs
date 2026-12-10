@@ -148,7 +148,7 @@ fn synthetic_drop_in_manifest_enables_get_set_validate_without_code_changes()
     // Open-world mcp-policy.toml also accepts `[services.synthwave]` natively!
     let policy_toml = r#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.synthwave]
 mode = "prompt-user"

@@ -465,7 +465,7 @@ fn mcp_exposes_setup_update_and_uninstall_with_pillar5_micro_approvals()
     let sb = TestSandbox::new("mcp-setup-update")?;
     let policy = r#"
 schema_version = 1
-default_action = "off"
+default_action = "deny"
 
 [services.control]
 mode = "prompt-user"

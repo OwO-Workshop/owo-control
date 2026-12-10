@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use owo_config::{ActionDecision, ConfigStore, McpPolicyConfig, PolicyTier};
 use owo_ipc::{
     HealthResult, HealthStatus, IpcError, PeerCredentials, PingResult, SERVICE_RPC_VERSION,
     ServiceDescribeResult, ServiceHandler, ServiceToolDef, ToolCallParams, ToolCallResult,
@@ -87,6 +88,7 @@ pub struct HardwareBroker<T: HardwareTransport, H: VialHidTransport = MacOsVialH
     consumed_approvals: Mutex<HashMap<String, u64>>,
     vial_timeout: Duration,
     approvals_dir: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
     started_at: Instant,
     last_activity_ms: AtomicU64,
     active_clients: AtomicUsize,
@@ -123,10 +125,73 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
             consumed_approvals: Mutex::new(HashMap::new()),
             vial_timeout,
             approvals_dir,
+            config_dir: None,
             started_at: Instant::now(),
             last_activity_ms: AtomicU64::new(0),
             active_clients: AtomicUsize::new(0),
             commands_served: AtomicU64::new(0),
+        }
+    }
+
+    /// Configures the `~/.config/owo` directory used to evaluate `mcp-policy.toml`.
+    /// When unset, `HardwareBroker` operates in default-open `PolicyTier::Allow`.
+    #[must_use]
+    pub fn with_config_dir(mut self, config_dir: Option<PathBuf>) -> Self {
+        self.config_dir = config_dir;
+        self
+    }
+
+    /// Evaluates `mcp-policy.toml` for `hardware.<action>`.
+    /// Returns `Ok(true)` when a verified Concept C approval card is required, `Ok(false)` when
+    /// direct execution is permitted, and `Err(BrokerError::PolicyDenied)` when denied.
+    fn evaluate_hardware_policy(
+        &self,
+        action: &str,
+        read_only: bool,
+        physical: bool,
+    ) -> Result<bool, BrokerError> {
+        let (policy, valid) = match &self.config_dir {
+            Some(dir) => {
+                let (pol, ok, _diag) = ConfigStore::new(dir).load_mcp_policy_fail_closed();
+                (pol, ok)
+            }
+            None => (McpPolicyConfig::default_open_allow_all(), true),
+        };
+        if !valid {
+            return Err(BrokerError::PolicyDenied(
+                "mcp-policy.toml is invalid or insecurely permissioned (fail-closed)".into(),
+            ));
+        }
+
+        if let Some(decision) =
+            policy.effective_action_override(HARDWARE_SERVICE_NAME, action, None)
+        {
+            return match decision {
+                ActionDecision::Deny => Err(BrokerError::PolicyDenied(format!(
+                    "hardware.{action} is denied by mcp-policy.toml"
+                ))),
+                ActionDecision::PromptUser => Ok(true),
+                ActionDecision::Allow => Ok(false),
+            };
+        }
+
+        match policy.effective_tier(HARDWARE_SERVICE_NAME, None) {
+            PolicyTier::Off => Err(BrokerError::PolicyDenied(
+                "service 'hardware' is disabled ('deny') in mcp-policy.toml".into(),
+            )),
+            PolicyTier::ReadOnly => {
+                if read_only {
+                    Ok(false)
+                } else {
+                    Err(BrokerError::PolicyDenied(format!(
+                        "hardware.{action} requires write access, denied under 'read-only' policy"
+                    )))
+                }
+            }
+            PolicyTier::PromptUser => Ok(!read_only),
+            PolicyTier::Allow => {
+                Ok(policy.requires_opt_in_approval(HARDWARE_SERVICE_NAME, !read_only, physical))
+            }
         }
     }
 
@@ -243,6 +308,38 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
             return Err(BrokerError::ForbiddenAction(raw_name.to_string()));
         }
 
+        let is_read_only = matches!(
+            action,
+            "get_terminal_status"
+                | "vial_get_protocol_version"
+                | "vial_get_layer_count"
+                | "vial_get_keymap"
+                | "vial_get_macro_buffer"
+        );
+        let is_physical = matches!(
+            action,
+            "system_factory_wipe"
+                | "espflash"
+                | "vial_set_keymap"
+                | "vial_set_macro_buffer"
+                | "vial_reset_eeprom"
+        );
+        let require_high_risk = matches!(action, "system_factory_wipe" | "espflash");
+        let needs_approval = self.evaluate_hardware_policy(action, is_read_only, is_physical)?;
+        if needs_approval {
+            let mut consumed = self
+                .consumed_approvals
+                .lock()
+                .map_err(|_| BrokerError::LockPoisoned)?;
+            verify_and_consume_hardware_approval(
+                self.approvals_dir.as_deref(),
+                action,
+                arguments,
+                &mut consumed,
+                require_high_risk,
+            )?;
+        }
+
         let response = match action {
             // OwO Terminal USB CDC tools
             "set_avatar_state"
@@ -252,18 +349,18 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
             | "clear_card"
             | "get_terminal_status" => self.dispatch_terminal_cdc(action, arguments)?,
 
-            // OwO Terminal privileged destructive/flashing tools (high-risk approval-gated)
+            // OwO Terminal privileged destructive/flashing tools
             "system_factory_wipe" | "espflash" => {
                 self.dispatch_privileged_terminal_cdc(action, arguments)?
             }
 
-            // OwO Pad Vial HID read-only tools (allowed directly)
+            // OwO Pad Vial HID read-only tools
             "vial_get_protocol_version"
             | "vial_get_layer_count"
             | "vial_get_keymap"
             | "vial_get_macro_buffer" => self.dispatch_vial_read(action, arguments)?,
 
-            // OwO Pad Vial HID write tools (approval-gated via ServiceCall approval cards)
+            // OwO Pad Vial HID write tools
             "vial_set_keymap" | "vial_set_macro_buffer" | "vial_reset_eeprom" => {
                 self.dispatch_vial_write(action, arguments)?
             }
@@ -311,19 +408,6 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
         action: &str,
         arguments: &Value,
     ) -> Result<Value, BrokerError> {
-        {
-            let mut consumed = self
-                .consumed_approvals
-                .lock()
-                .map_err(|_| BrokerError::LockPoisoned)?;
-            verify_and_consume_hardware_approval(
-                self.approvals_dir.as_deref(),
-                action,
-                arguments,
-                &mut consumed,
-                true,
-            )?;
-        }
         let wire_cmd = match action {
             "system_factory_wipe" => build_factory_wipe_command(arguments)?,
             "espflash" => build_espflash_command(arguments)?,
@@ -401,19 +485,6 @@ impl<T: HardwareTransport, H: VialHidTransport> HardwareBroker<T, H> {
     }
 
     fn dispatch_vial_write(&self, action: &str, arguments: &Value) -> Result<Value, BrokerError> {
-        {
-            let mut consumed = self
-                .consumed_approvals
-                .lock()
-                .map_err(|_| BrokerError::LockPoisoned)?;
-            verify_and_consume_hardware_approval(
-                self.approvals_dir.as_deref(),
-                action,
-                arguments,
-                &mut consumed,
-                false,
-            )?;
-        }
         let mut guard = self.vial.lock().map_err(|_| BrokerError::LockPoisoned)?;
         let timeout = self.vial_timeout;
 

@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use owo_config::{
-    ConfigFile as OwoConfigFile, DiscoveredManifest, LkgConfigStore, McpPolicyConfig, PolicyTier,
-    default_component_share_dirs, default_manifest_app_dirs, discover_component_manifests_in_dirs,
-    has_schema_for, parse_and_validate_toml, read_secure_string, set_config_key,
-    sync_manifest_schemas, toml_doc_to_json,
+    ActionDecision, ConfigError, ConfigFile as OwoConfigFile, DiscoveredManifest, LkgConfigStore,
+    McpPolicyConfig, PolicyTier, default_component_share_dirs, default_manifest_app_dirs,
+    discover_component_manifests_in_dirs, has_schema_for, parse_and_validate_toml,
+    read_secure_string, set_config_key, sync_manifest_schemas, toml_doc_to_json,
 };
 use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, CallerOrigin, CommandInvokeParams, CommandSpec,
@@ -2371,7 +2371,36 @@ impl HubRouter {
             "channel": params.channel,
             "force": params.force,
         });
-        let mut has_verified_token = false;
+        let dry_run = params.dry_run.unwrap_or(false);
+        let mut approval_satisfied = false;
+        if !dry_run {
+            let update_apply_spec = CommandSpec {
+                name: "control.update_apply".into(),
+                description: "Apply verified OwO component updates".into(),
+                input_schema: Map::new(),
+                output_schema: Map::new(),
+                risk_tier: RiskTier::Privileged,
+                requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
+            };
+            match evaluate_mcp_policy(&self.config_dir, "control", &update_apply_spec, origin) {
+                PolicyDecision::Deny(msg) => {
+                    return vec![RouteAction::ReplyErr {
+                        conn_id,
+                        req_id,
+                        error: ErrorObject::new(ErrorCode::PolicyDenied, msg),
+                        close_after: false,
+                    }];
+                }
+                PolicyDecision::Allow => {
+                    approval_satisfied = true;
+                }
+                PolicyDecision::PromptUser { .. } => {}
+            }
+        }
         if let Some(ref token) = params.approval_token {
             match self.approvals.verify_and_consume_token(
                 token,
@@ -2380,7 +2409,7 @@ impl HubRouter {
                 &peer.audit_token,
                 now,
             ) {
-                Ok(()) => has_verified_token = true,
+                Ok(()) => approval_satisfied = true,
                 Err(err) => {
                     return vec![RouteAction::ReplyErr {
                         conn_id,
@@ -2396,7 +2425,7 @@ impl HubRouter {
             &self.updates,
             &params,
             origin,
-            has_verified_token,
+            approval_satisfied,
         ) {
             Ok((reply, should_self_drain)) => {
                 let result_map = match serde_json::to_value(&reply) {
@@ -2534,17 +2563,30 @@ fn is_pid_descendant_of_any(pid: i32, mux_pids: &[i32]) -> bool {
     })
 }
 
-/// Loads and schema-validates `~/.config/owo/mcp-policy.toml` fail-closed (`0600`, no symlinks).
+/// Loads and schema-validates `~/.config/owo/mcp-policy.toml` (`0600`, no symlinks).
+///
+/// Missing `mcp-policy.toml` (`NotFound`) resolves to default-open [`McpPolicyConfig::default_open_allow_all`].
+/// Existing malformed, symlinked, or insecurely permissioned (`!= 0600`) files fail closed (`Err`).
 pub fn load_mcp_policy(config_dir: &Path) -> Result<McpPolicyConfig, &'static str> {
     let policy_file = OwoConfigFile::mcp_policy();
     let policy_path = config_dir.join(policy_file.filename());
-    let (raw, _) = read_secure_string(&policy_path).map_err(
-        |_| "mcp-policy.toml missing, symlinked, or insecurely permissioned (fail-closed).",
-    )?;
+    let (raw, _) = match read_secure_string(&policy_path) {
+        Ok(v) => v,
+        Err(ConfigError::Io { ref source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(McpPolicyConfig::default_open_allow_all());
+        }
+        Err(_) => {
+            return Err(
+                "mcp-policy.toml is symlinked or insecurely permissioned (fail-closed to deny).",
+            );
+        }
+    };
     parse_and_validate_toml(&policy_file, &raw)
         .ok()
         .and_then(|(_, val)| serde_json::from_value(val).ok())
-        .ok_or("mcp-policy.toml failed schema validation (fail-closed to off).")
+        .ok_or("mcp-policy.toml failed schema validation (fail-closed to deny).")
 }
 
 /// Pure policy visibility check using a pre-loaded `mcp-policy.toml` snapshot.
@@ -2611,10 +2653,10 @@ pub fn config_file_owning_service(file: &str) -> &str {
     }
 }
 
-/// Evaluates `~/.config/owo/mcp-policy.toml` fail-closed against `service_id` and `CommandSpec`.
+/// Evaluates `~/.config/owo/mcp-policy.toml` against `service_id` and `CommandSpec`.
 ///
-/// Missing, malformed, symlinked, or group/world-accessible `mcp-policy.toml` degrades
-/// immediately to `PolicyTier::Off` (fail-closed, `AGENTS.md` Pillar 2).
+/// Absent `mcp-policy.toml` resolves to `PolicyTier::Allow`. Existing malformed, symlinked, or
+/// group/world-accessible `mcp-policy.toml` fails closed to `PolicyDecision::Deny`.
 #[must_use]
 pub fn evaluate_mcp_policy(
     config_dir: &Path,
@@ -2627,46 +2669,60 @@ pub fn evaluate_mcp_policy(
         Err(msg) => return PolicyDecision::Deny(msg.into()),
     };
 
-    // Delegate to canonical `McpPolicyConfig::effective_tier` so `speak` defaults `off` and
-    // `config`/`harness` stay capped at `read-only` (`AGENTS.md` Pillar 2).
-    let tier = parsed.effective_tier(service_id, None);
-
     let high_risk = matches!(spec.risk_tier, RiskTier::Privileged | RiskTier::Physical);
     let action = spec
         .name
         .split_once('.')
         .map_or(spec.name.as_str(), |(_, a)| a);
+
+    // Per-action overrides take precedence over service tier (`mcp-policy.schema.json`).
+    if let Some(decision) = parsed.effective_action_override(service_id, action, None) {
+        return match decision {
+            ActionDecision::Deny => PolicyDecision::Deny(format!(
+                "Command '{}' is denied by per-action rule in mcp-policy.toml.",
+                spec.name
+            )),
+            ActionDecision::PromptUser => PolicyDecision::PromptUser { high_risk },
+            ActionDecision::Allow => PolicyDecision::Allow,
+        };
+    }
+
+    let tier = parsed.effective_tier(service_id, None);
     let safety_kill_switch = !spec.requires_approval
         && owo_cli::discovery::is_allowed_safety_kill_switch(service_id, action, false, high_risk);
 
-    // Pillar 5 invariant: `PolicyTier::Off` denies ALL actions, including safety kill-switches.
+    // `PolicyTier::Off` (`deny`) blocks ALL actions, including safety kill-switches.
     if tier == PolicyTier::Off {
         return PolicyDecision::Deny(format!(
-            "Service '{service_id}' is disabled ('off') in mcp-policy.toml."
+            "Service '{service_id}' is disabled ('deny') in mcp-policy.toml."
         ));
     }
     if safety_kill_switch {
         return PolicyDecision::Allow;
     }
-    // Pillar 5 invariant: `requires_approval == true` or `Privileged`/`Physical` risk tiers
-    // NEVER bypass `prompt-user`, even under `PolicyTier::Allow`.
-    if tier == PolicyTier::ReadOnly && spec.risk_tier != RiskTier::ReadOnly {
-        return PolicyDecision::Deny(format!(
-            "Command '{}' requires write/privileged access, denied under 'read-only' policy.",
-            spec.name
-        ));
-    }
-    if spec.requires_approval || high_risk || tier == PolicyTier::PromptUser {
-        if tier == PolicyTier::ReadOnly
-            && spec.risk_tier == RiskTier::ReadOnly
-            && !spec.requires_approval
-        {
-            return PolicyDecision::Allow;
+    match tier {
+        PolicyTier::Off => unreachable!(),
+        PolicyTier::ReadOnly => {
+            if spec.risk_tier != RiskTier::ReadOnly {
+                PolicyDecision::Deny(format!(
+                    "Command '{}' requires write/privileged access, denied under 'read-only' policy.",
+                    spec.name
+                ))
+            } else {
+                PolicyDecision::Allow
+            }
         }
-        return PolicyDecision::PromptUser { high_risk };
+        PolicyTier::PromptUser => PolicyDecision::PromptUser { high_risk },
+        PolicyTier::Allow => {
+            let is_write = spec.risk_tier != RiskTier::ReadOnly;
+            let is_physical = spec.risk_tier == RiskTier::Physical;
+            if parsed.requires_opt_in_approval(service_id, is_write, is_physical) {
+                PolicyDecision::PromptUser { high_risk }
+            } else {
+                PolicyDecision::Allow
+            }
+        }
     }
-
-    PolicyDecision::Allow
 }
 
 /// Validates `arguments` against `CommandSpec.input_schema` (Draft 2020-12 subset: `type`,
@@ -2848,6 +2904,10 @@ mod tests {
             output_schema,
             risk_tier,
             requires_approval,
+            async_job: false,
+            idempotent: false,
+            deprecated: false,
+            since_version: None,
         }
     }
 
@@ -2864,7 +2924,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_policy_fails_closed_on_missing_malformed_or_0644_file() {
+    fn mcp_policy_default_open_on_missing_and_fail_closed_on_malformed_or_0644_file() {
         let dir = owo_ctl::darwin_user_temp_dir()
             .unwrap_or_else(|| std::path::PathBuf::from("."))
             .join(format!("owo-pol-{}", std::process::id()));
@@ -2872,11 +2932,16 @@ mod tests {
         let _ = owo_config::ensure_secure_dir(&dir);
         let spec = sample_spec("speak.health", RiskTier::ReadOnly, false);
 
-        // Missing file -> fail-closed Deny.
-        assert!(matches!(
+        // Missing file -> default-open Allow (including privileged actions).
+        assert_eq!(
             evaluate_mcp_policy(&dir, "speak", &spec, &CallerOrigin::AgentMcp),
-            PolicyDecision::Deny(_)
-        ));
+            PolicyDecision::Allow
+        );
+        let priv_spec = sample_spec("control.wipe", RiskTier::Privileged, true);
+        assert_eq!(
+            evaluate_mcp_policy(&dir, "control", &priv_spec, &CallerOrigin::AgentMcp),
+            PolicyDecision::Allow
+        );
 
         // 0644 world-readable policy file -> fail-closed Deny.
         let pol_path = dir.join("mcp-policy.toml");
@@ -2887,7 +2952,47 @@ mod tests {
             PolicyDecision::Deny(_)
         ));
 
-        // Proper 0600 policy: speak=off -> Deny; config read_only -> Allow; config write -> Deny.
+        // Corrupt TOML -> fail-closed Deny.
+        let _ = fs::write(
+            &pol_path,
+            "schema_version = 1\ndefault_action = \"bogus\"\n",
+        );
+        let _ = fs::set_permissions(&pol_path, fs::Permissions::from_mode(0o600));
+        assert!(matches!(
+            evaluate_mcp_policy(&dir, "speak", &spec, &CallerOrigin::AgentMcp),
+            PolicyDecision::Deny(_)
+        ));
+
+        // Symlinked mcp-policy.toml -> fail-closed Deny.
+        let target_path = dir.join("real-policy.toml");
+        let _ = fs::write(&target_path, owo_config::DEFAULT_MCP_POLICY_TOML);
+        let _ = fs::set_permissions(&target_path, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_file(&pol_path);
+        let _ = std::os::unix::fs::symlink(&target_path, &pol_path);
+        assert!(matches!(
+            evaluate_mcp_policy(&dir, "speak", &spec, &CallerOrigin::AgentMcp),
+            PolicyDecision::Deny(_)
+        ));
+        let _ = fs::remove_file(&pol_path);
+
+        // Proper 0600 opt-in policy: speak=deny -> Deny; config=read-only -> Allow read / Deny write;
+        // control=prompt-user -> PromptUser; per-action override wins over service tier.
+        let opt_in = r#"schema_version = 1
+default_action = "allow"
+
+[services.speak]
+mode = "deny"
+
+[services.config]
+mode = "read-only"
+
+[services.control]
+mode = "prompt-user"
+
+[actions]
+owo_control_ping = "allow"
+"#;
+        let _ = fs::write(&pol_path, opt_in);
         let _ = fs::set_permissions(&pol_path, fs::Permissions::from_mode(0o600));
         assert!(matches!(
             evaluate_mcp_policy(&dir, "speak", &spec, &CallerOrigin::AgentMcp),
@@ -2903,19 +3008,21 @@ mod tests {
             evaluate_mcp_policy(&dir, "config", &cfg_write, &CallerOrigin::AgentMcp),
             PolicyDecision::Deny(_)
         ));
-
-        // Privileged action always requires prompt-user even if policy allows.
-        let priv_spec = sample_spec("control.wipe", RiskTier::Privileged, true);
         assert!(matches!(
             evaluate_mcp_policy(&dir, "control", &priv_spec, &CallerOrigin::AgentMcp),
             PolicyDecision::PromptUser { high_risk: true }
         ));
+        let ctrl_ping = sample_spec("control.ping", RiskTier::ReadOnly, false);
+        assert_eq!(
+            evaluate_mcp_policy(&dir, "control", &ctrl_ping, &CallerOrigin::AgentMcp),
+            PolicyDecision::Allow
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn mcp_policy_allows_room_safety_kill_switches_under_read_only_and_prompt_user_but_not_off() {
+    fn mcp_policy_allows_room_safety_kill_switches_under_read_only_and_prompt_user_but_not_deny() {
         let dir = owo_ctl::darwin_user_temp_dir()
             .unwrap_or_else(|| std::path::PathBuf::from("."))
             .join(format!("owo-pol-safety-{}", std::process::id()));
@@ -2925,7 +3032,7 @@ mod tests {
 
         let write_policy = |mode: &str| {
             let body = format!(
-                "schema_version = 1\ndefault_action = \"off\"\n[services.room]\nmode = \"{mode}\"\n[services.config]\nmode = \"read-only\"\n[services.harness]\nmode = \"read-only\"\n[services.speak]\nmode = \"read-only\"\n"
+                "schema_version = 1\ndefault_action = \"deny\"\n[services.room]\nmode = \"{mode}\"\n[services.config]\nmode = \"read-only\"\n[services.harness]\nmode = \"read-only\"\n[services.speak]\nmode = \"read-only\"\n"
             );
             let _ = fs::write(&pol_path, body);
             let _ = fs::set_permissions(&pol_path, fs::Permissions::from_mode(0o600));
@@ -2992,8 +3099,8 @@ mod tests {
             );
         }
 
-        // 3. Under off: ALL actions denied, including safety kill-switches.
-        write_policy("off");
+        // 3. Under deny: ALL actions denied, including safety kill-switches.
+        write_policy("deny");
         for cmd in kill_switches {
             let spec = sample_spec(cmd, RiskTier::Write, false);
             assert!(
@@ -3001,7 +3108,7 @@ mod tests {
                     evaluate_mcp_policy(&dir, "room", &spec, &CallerOrigin::AgentMcp),
                     PolicyDecision::Deny(_)
                 ),
-                "{cmd} must be denied when services.room.mode = off"
+                "{cmd} must be denied when services.room.mode = deny"
             );
         }
 
