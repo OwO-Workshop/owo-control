@@ -198,6 +198,40 @@ fn build_compressed_ui_assets(
         ));
     }
 
+    const ICON_NAMES: &[&str] = &[
+        "owo-line.svg",
+        "owo-mux.svg",
+        "owo-control.svg",
+        "owo-speak.svg",
+        "owo-terminal.svg",
+        "owo-pad.svg",
+        "owo-studio.svg",
+        "owo-macros.svg",
+        "owo-maker.svg",
+        "owo-print.svg",
+        "owo-harness.svg",
+        "owo-monitor.svg",
+        "owo-room.svg",
+        "owo-engine.svg",
+        "owo-pixel.svg",
+    ];
+    generated.push_str("const EMBEDDED_ICONS_Z: &[(&str, usize, &[u8])] = &[\n");
+    for (idx, name) in ICON_NAMES.iter().enumerate() {
+        let src_path = spec_root.join("assets/product-icons/svg").join(name);
+        println!("cargo:rerun-if-changed={}", src_path.display());
+        let raw = fs::read(&src_path).map_err(|e| format!("read {}: {e}", src_path.display()))?;
+        let compressed = compress_zlib(&raw)?;
+        let bin_name = format!("icon_{idx}.zlib");
+        let bin_path = assets_dir.join(&bin_name);
+        fs::write(&bin_path, &compressed)
+            .map_err(|e| format!("write {}: {e}", bin_path.display()))?;
+        generated.push_str(&format!(
+            "    (\"icons/{name}\", {}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/ui_assets_z/{bin_name}\"))),\n",
+            raw.len()
+        ));
+    }
+    generated.push_str("];\n");
+
     let rs_path = out_dir.join("embedded_ui_assets.rs");
     fs::write(&rs_path, generated).map_err(|e| format!("write {}: {e}", rs_path.display()))?;
     Ok(())

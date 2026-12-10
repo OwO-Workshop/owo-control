@@ -39,6 +39,7 @@ pub const BUILTIN_COMMANDS: &[&str] = &[
     "doctor",
     "abilities",
     "health",
+    "state",
     "run",
     "daemon",
     "monitor",

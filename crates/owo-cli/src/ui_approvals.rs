@@ -126,6 +126,18 @@ fn truncate_utf8(raw: &str, max_bytes: usize) -> String {
 pub enum ApprovalKind {
     InstallComponent {
         component: String,
+        #[serde(default)]
+        from_file: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        sha256: Option<String>,
+        #[serde(default)]
+        sha256sums: Option<String>,
+        #[serde(default)]
+        verify_codesign: bool,
+        #[serde(default)]
+        slsa_bundle: Option<String>,
     },
     ApplyUpdate {
         component: String,
@@ -137,6 +149,14 @@ pub enum ApprovalKind {
         url: Option<String>,
         #[serde(default)]
         sha256: Option<String>,
+        #[serde(default)]
+        sha256sums: Option<String>,
+        #[serde(default)]
+        channel: Option<String>,
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        force: bool,
     },
     UninstallComponent {
         component: String,
@@ -158,6 +178,12 @@ pub enum ApprovalKind {
     },
     RemoveMuxApp {
         id: String,
+    },
+    DaemonAction {
+        action: String,
+    },
+    DeleteWorkspace {
+        slug: String,
     },
     ServiceCall {
         service: String,
@@ -766,35 +792,14 @@ fn validate_and_describe(
     config_dir: Option<&Path>,
 ) -> Result<CardDescriptor, String> {
     match kind {
-        ApprovalKind::InstallComponent { component } => {
-            let trimmed = component.trim().to_ascii_lowercase();
-            let allowed = allowed_components();
-            if !allowed.iter().any(|c| c == &trimmed) {
-                return Err(format!(
-                    "unknown OwO component '{component}' (allowed: {})",
-                    allowed.join(", ")
-                ));
-            }
-            Ok((
-                format!("Install {trimmed}"),
-                "Zone B2/B3".into(),
-                "Human confirmation required before invoking Zone B2 owo-fetch / Homebrew verification.".into(),
-                format!("component={trimmed} · verify=SHA-256 + codesign + stapler"),
-                vec![
-                    "@@ modular install plan @@".into(),
-                    format!("+ brew install OwO-Workshop/tap/{trimmed}"),
-                    format!("+ # or offline: owo-fetch --from-file {trimmed}.owo-pkg --sha256sums SHA256SUMS.txt --verify-codesign"),
-                ],
-                false,
-                ApprovalKind::InstallComponent { component: trimmed },
-            ))
-        }
-        ApprovalKind::ApplyUpdate {
+        ApprovalKind::InstallComponent {
             component,
-            version,
             from_file,
             url,
             sha256,
+            sha256sums,
+            verify_codesign,
+            slsa_bundle,
         } => {
             let trimmed = component.trim().to_ascii_lowercase();
             let allowed = allowed_components();
@@ -805,10 +810,102 @@ fn validate_and_describe(
                 ));
             }
             for opt_str in [
+                from_file.as_deref(),
+                url.as_deref(),
+                sha256.as_deref(),
+                sha256sums.as_deref(),
+                slsa_bundle.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if opt_str.bytes().any(|b| b < 0x20 || b == 0x7f) || opt_str.contains("..") {
+                    return Err(
+                        "install parameters contain disallowed control characters or traversal"
+                            .into(),
+                    );
+                }
+            }
+            let mut diff_lines = vec!["@@ modular install plan @@".to_string()];
+            if let Some(ref f) = from_file {
+                diff_lines.push(format!(
+                    "+ owo install {trimmed} --from-file {}",
+                    escape_diff_value(f)
+                ));
+            } else if let Some(ref u) = url {
+                diff_lines.push(format!(
+                    "+ owo install {trimmed} --url {}",
+                    escape_diff_value(u)
+                ));
+            } else {
+                diff_lines.push(format!("+ brew install OwO-Workshop/tap/{trimmed}"));
+                diff_lines.push(format!(
+                    "+ # or offline: owo-fetch --from-file {trimmed}.owo-pkg --sha256sums SHA256SUMS.txt --verify-codesign"
+                ));
+            }
+            if let Some(ref s) = sha256 {
+                diff_lines.push(format!("+ sha256 = \"{}\"", escape_diff_value(s)));
+            }
+            if let Some(ref s) = sha256sums {
+                diff_lines.push(format!("+ sha256sums = \"{}\"", escape_diff_value(s)));
+            }
+            if verify_codesign {
+                diff_lines.push("+ verify_codesign = true".into());
+            }
+            if let Some(ref s) = slsa_bundle {
+                diff_lines.push(format!("+ slsa_bundle = \"{}\"", escape_diff_value(s)));
+            }
+            Ok((
+                format!("Install {trimmed}"),
+                "Zone B2/B3".into(),
+                "Human confirmation required before invoking Zone B2 owo-fetch / Homebrew verification.".into(),
+                format!("component={trimmed} · verify=SHA-256 + codesign + stapler"),
+                diff_lines,
+                false,
+                ApprovalKind::InstallComponent {
+                    component: trimmed,
+                    from_file,
+                    url,
+                    sha256,
+                    sha256sums,
+                    verify_codesign,
+                    slsa_bundle,
+                },
+            ))
+        }
+        ApprovalKind::ApplyUpdate {
+            component,
+            version,
+            from_file,
+            url,
+            sha256,
+            sha256sums,
+            channel,
+            all,
+            force,
+        } => {
+            let trimmed = component.trim().to_ascii_lowercase();
+            let allowed = allowed_components();
+            if !(all && trimmed.is_empty()) && !allowed.iter().any(|c| c == &trimmed) {
+                return Err(format!(
+                    "unknown OwO component '{component}' (allowed: {})",
+                    allowed.join(", ")
+                ));
+            }
+            if let Some(ref ch) = channel
+                && !matches!(ch.as_str(), "release" | "homebrew" | "dev")
+            {
+                return Err(format!(
+                    "invalid update channel '{ch}' (allowed: release, homebrew, dev)"
+                ));
+            }
+            for opt_str in [
                 version.as_deref(),
                 from_file.as_deref(),
                 url.as_deref(),
                 sha256.as_deref(),
+                sha256sums.as_deref(),
+                channel.as_deref(),
             ]
             .into_iter()
             .flatten()
@@ -820,21 +917,28 @@ fn validate_and_describe(
                     );
                 }
             }
+            let target_label = if all && trimmed.is_empty() {
+                "all".to_string()
+            } else {
+                trimmed.clone()
+            };
             let mut diff_lines = vec!["@@ verified update plan (Zone B2/B3) @@".to_string()];
             if let Some(ref f) = from_file {
                 diff_lines.push(format!(
-                    "+ owo update {trimmed} --from-file {} --verify-codesign",
+                    "+ owo update {target_label} --from-file {} --verify-codesign",
                     escape_diff_value(f)
                 ));
             } else if let Some(ref u) = url {
                 diff_lines.push(format!(
-                    "+ owo update {trimmed} --url {} --verify-codesign",
+                    "+ owo update {target_label} --url {} --verify-codesign",
                     escape_diff_value(u)
                 ));
+            } else if all {
+                diff_lines.push("+ owo update --all --check".into());
             } else {
-                diff_lines.push(format!("+ owo update {trimmed} --check"));
+                diff_lines.push(format!("+ owo update {target_label} --check"));
                 diff_lines.push(format!(
-                    "+ # or Homebrew: brew upgrade OwO-Workshop/tap/{trimmed}"
+                    "+ # or Homebrew: brew upgrade OwO-Workshop/tap/{target_label}"
                 ));
             }
             if let Some(ref v) = version {
@@ -843,12 +947,21 @@ fn validate_and_describe(
             if let Some(ref s) = sha256 {
                 diff_lines.push(format!("+ sha256 = \"{}\"", escape_diff_value(s)));
             }
+            if let Some(ref s) = sha256sums {
+                diff_lines.push(format!("+ sha256sums = \"{}\"", escape_diff_value(s)));
+            }
+            if let Some(ref ch) = channel {
+                diff_lines.push(format!("+ channel = \"{}\"", escape_diff_value(ch)));
+            }
+            if force {
+                diff_lines.push("+ force = true".into());
+            }
             Ok((
-                format!("Update {trimmed}"),
+                format!("Update {target_label}"),
                 "Zone B2/B3".into(),
                 "Human confirmation required before applying a verified Zone B2/B3 update (zero background auto-apply)."
                     .into(),
-                format!("component={trimmed} · verify=SHA-256 + codesign + stapler"),
+                format!("component={target_label} · verify=SHA-256 + codesign + stapler"),
                 diff_lines,
                 false,
                 ApprovalKind::ApplyUpdate {
@@ -857,6 +970,10 @@ fn validate_and_describe(
                     from_file,
                     url,
                     sha256,
+                    sha256sums,
+                    channel,
+                    all,
+                    force,
                 },
             ))
         }
@@ -972,6 +1089,11 @@ fn validate_and_describe(
                 value.trim().to_string()
             };
             let key_clean = key.trim().to_string();
+            if let Some(reason) = owo_config::detect_secret_in_str(&key_clean)
+                .or_else(|| owo_config::detect_secret_in_str(&normalized_val))
+            {
+                return Err(format!("RULE-036 secret rejected in ConfigSet: {reason}"));
+            }
             let fname = cfg_file.filename();
             Ok((
                 format!("Update {fname} ({key_clean})"),
@@ -980,7 +1102,11 @@ fn validate_and_describe(
                 format!("~/.config/owo/{fname} · {key_clean}"),
                 vec![
                     format!("@@ ~/.config/owo/{fname} @@"),
-                    format!("+ {key_clean} = \"{normalized_val}\""),
+                    format!(
+                        "+ {} = \"{}\"",
+                        escape_diff_value(&key_clean),
+                        escape_diff_value(&normalized_val)
+                    ),
                 ],
                 false,
                 ApprovalKind::ConfigSet {
@@ -1048,6 +1174,44 @@ fn validate_and_describe(
                 diff_lines,
                 true,
                 ApprovalKind::RemoveMuxApp { id },
+            ))
+        }
+        ApprovalKind::DaemonAction { action } => {
+            let trimmed = action.trim().to_ascii_lowercase();
+            if !matches!(
+                trimmed.as_str(),
+                "install" | "uninstall" | "restart" | "drain"
+            ) {
+                return Err(format!(
+                    "invalid daemon action '{action}' (expected: install, uninstall, restart, drain)"
+                ));
+            }
+            Ok((
+                format!("Daemon {trimmed}"),
+                "launchd".into(),
+                format!("Runs `owo daemon {trimmed}` on the local owod LaunchAgent."),
+                format!("launchd · dev.constdecimalserrno.owod · {trimmed}"),
+                vec![
+                    "@@ owod LaunchAgent @@".into(),
+                    format!("+ owo daemon {trimmed}"),
+                ],
+                trimmed == "uninstall",
+                ApprovalKind::DaemonAction { action: trimmed },
+            ))
+        }
+        ApprovalKind::DeleteWorkspace { slug } => {
+            let clean = crate::ui_api::validate_workspace_slug(slug.trim())?.to_string();
+            Ok((
+                format!("Delete workspace '{clean}'"),
+                "workspaces".into(),
+                format!("Deletes ~/.config/owo/workspaces/{clean}.toml."),
+                format!("~/.config/owo/workspaces/{clean}.toml"),
+                vec![
+                    "@@ ~/.config/owo/workspaces @@".into(),
+                    format!("- {clean}.toml"),
+                ],
+                false,
+                ApprovalKind::DeleteWorkspace { slug: clean },
             ))
         }
         ApprovalKind::ServiceCall {
@@ -1195,7 +1359,7 @@ pub fn execute_direct_action(action: ApprovalKind, config_dir: &Path) -> Result<
 
 fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<String, String> {
     match action {
-        ApprovalKind::InstallComponent { component } => {
+        ApprovalKind::InstallComponent { component, .. } => {
             if !is_allowed_component(component) {
                 return Err(format!("component '{component}' not in allowlist"));
             }
@@ -1207,24 +1371,30 @@ fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<Str
             component,
             from_file,
             url,
+            all,
             ..
         } => {
-            if !is_allowed_component(component) {
+            if !(*all && component.is_empty()) && !is_allowed_component(component) {
                 return Err(format!("component '{component}' not in allowlist"));
             }
+            let target = if *all && component.is_empty() {
+                "--all"
+            } else {
+                component.as_str()
+            };
             let cmd = if let Some(f) = from_file {
                 format!(
-                    "owo update {component} --from-file {f} --sha256sums SHA256SUMS.txt --verify-codesign"
+                    "owo update {target} --from-file {f} --sha256sums SHA256SUMS.txt --verify-codesign"
                 )
             } else if let Some(u) = url {
                 format!(
-                    "owo update {component} --url {u} --sha256sums SHA256SUMS.txt --verify-codesign"
+                    "owo update {target} --url {u} --sha256sums SHA256SUMS.txt --verify-codesign"
                 )
             } else {
-                format!("owo update {component} --check")
+                format!("owo update {target} --check")
             };
             Ok(format!(
-                "approved update plan for {component}; run `{cmd}` (Zone B1 never initiates background network downloads)"
+                "approved update plan for {target}; run `{cmd}` (Zone B1 never initiates background network downloads)"
             ))
         }
         ApprovalKind::UninstallComponent {
@@ -1285,6 +1455,13 @@ fn apply_approved_action(action: &ApprovalKind, config_dir: &Path) -> Result<Str
             Ok(format!(
                 "removed [mux.apps.{id}] from ~/.config/owo/mux.toml"
             ))
+        }
+        ApprovalKind::DaemonAction { action } => {
+            crate::daemon::run_daemon_command(std::slice::from_ref(action))
+        }
+        ApprovalKind::DeleteWorkspace { slug } => {
+            crate::ui_api::delete_workspace_file(config_dir, slug).map_err(|(_, m)| m)?;
+            Ok(format!("deleted workspace preset '{slug}'"))
         }
         ApprovalKind::ServiceCall { service, tool, .. } => Err(format!(
             "service call '{service}/{tool}' must be resolved via resolve_with_service_caller"

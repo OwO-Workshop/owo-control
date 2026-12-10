@@ -62,6 +62,7 @@ static OWO_UI_CSS_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
 static OWO_UI_JS_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
 static APP_CSS_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
 static APP_JS_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static ICON_CACHES: [OnceLock<Option<Vec<u8>>>; 15] = [const { OnceLock::new() }; 15];
 
 /// Embedded static asset with MIME content type.
 #[derive(Debug, Clone, Copy)]
@@ -76,37 +77,6 @@ const FONT_SPACE_GROTESK: &[u8] =
     include_bytes!("../../../.owo-spec/ui-kit/fonts/sub-SpaceGrotesk-700.woff2");
 const FONT_JETBRAINS_MONO: &[u8] =
     include_bytes!("../../../.owo-spec/ui-kit/fonts/sub-JetBrainsMono-400.woff2");
-
-const ICON_OWO_LINE: &[u8] =
-    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-line.svg");
-const ICON_OWO_MUX: &[u8] =
-    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-mux.svg");
-const ICON_OWO_CONTROL: &[u8] =
-    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-control.svg");
-const ICON_OWO_SPEAK: &[u8] =
-    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-speak.svg");
-const ICON_OWO_TERMINAL: &[u8] =
-    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-terminal.svg");
-const ICON_OWO_PAD: &[u8] =
-    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-pad.svg");
-const ICON_OWO_STUDIO: &[u8] =
-    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-studio.svg");
-const ICON_OWO_MACROS: &[u8] =
-    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-macros.svg");
-const ICON_OWO_MAKER: &[u8] =
-    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-maker.svg");
-const ICON_OWO_PRINT: &[u8] =
-    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-print.svg");
-const ICON_OWO_HARNESS: &[u8] =
-    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-harness.svg");
-const ICON_OWO_MONITOR: &[u8] =
-    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-monitor.svg");
-const ICON_OWO_ROOM: &[u8] =
-    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-room.svg");
-const ICON_OWO_ENGINE: &[u8] =
-    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-engine.svg");
-const ICON_OWO_PIXEL: &[u8] =
-    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-pixel.svg");
 
 /// Canonical 9 shared theme preset identifiers matching `.owo-spec/themes/themes.json`.
 pub const CANONICAL_THEME_PRESETS: [&str; 9] = [
@@ -245,66 +215,6 @@ pub fn embedded_asset(relative_path: &str) -> Option<EmbeddedAsset> {
             content_type: "font/woff2",
             bytes: FONT_JETBRAINS_MONO,
         }),
-        "icons/owo-line.svg" => Some(EmbeddedAsset {
-            content_type: "image/svg+xml; charset=utf-8",
-            bytes: ICON_OWO_LINE,
-        }),
-        "icons/owo-mux.svg" => Some(EmbeddedAsset {
-            content_type: "image/svg+xml; charset=utf-8",
-            bytes: ICON_OWO_MUX,
-        }),
-        "icons/owo-control.svg" => Some(EmbeddedAsset {
-            content_type: "image/svg+xml; charset=utf-8",
-            bytes: ICON_OWO_CONTROL,
-        }),
-        "icons/owo-speak.svg" => Some(EmbeddedAsset {
-            content_type: "image/svg+xml; charset=utf-8",
-            bytes: ICON_OWO_SPEAK,
-        }),
-        "icons/owo-terminal.svg" => Some(EmbeddedAsset {
-            content_type: "image/svg+xml; charset=utf-8",
-            bytes: ICON_OWO_TERMINAL,
-        }),
-        "icons/owo-pad.svg" => Some(EmbeddedAsset {
-            content_type: "image/svg+xml; charset=utf-8",
-            bytes: ICON_OWO_PAD,
-        }),
-        "icons/owo-studio.svg" => Some(EmbeddedAsset {
-            content_type: "image/svg+xml; charset=utf-8",
-            bytes: ICON_OWO_STUDIO,
-        }),
-        "icons/owo-macros.svg" => Some(EmbeddedAsset {
-            content_type: "image/svg+xml; charset=utf-8",
-            bytes: ICON_OWO_MACROS,
-        }),
-        "icons/owo-maker.svg" => Some(EmbeddedAsset {
-            content_type: "image/svg+xml; charset=utf-8",
-            bytes: ICON_OWO_MAKER,
-        }),
-        "icons/owo-print.svg" => Some(EmbeddedAsset {
-            content_type: "image/svg+xml; charset=utf-8",
-            bytes: ICON_OWO_PRINT,
-        }),
-        "icons/owo-harness.svg" => Some(EmbeddedAsset {
-            content_type: "image/svg+xml; charset=utf-8",
-            bytes: ICON_OWO_HARNESS,
-        }),
-        "icons/owo-monitor.svg" => Some(EmbeddedAsset {
-            content_type: "image/svg+xml; charset=utf-8",
-            bytes: ICON_OWO_MONITOR,
-        }),
-        "icons/owo-room.svg" => Some(EmbeddedAsset {
-            content_type: "image/svg+xml; charset=utf-8",
-            bytes: ICON_OWO_ROOM,
-        }),
-        "icons/owo-engine.svg" => Some(EmbeddedAsset {
-            content_type: "image/svg+xml; charset=utf-8",
-            bytes: ICON_OWO_ENGINE,
-        }),
-        "icons/owo-pixel.svg" => Some(EmbeddedAsset {
-            content_type: "image/svg+xml; charset=utf-8",
-            bytes: ICON_OWO_PIXEL,
-        }),
         "app.css" => inflate_once(&APP_CSS_CACHE, APP_CSS_Z).map(|bytes| EmbeddedAsset {
             content_type: "text/css; charset=utf-8",
             bytes,
@@ -317,7 +227,19 @@ pub fn embedded_asset(relative_path: &str) -> Option<EmbeddedAsset> {
             content_type: "application/javascript; charset=utf-8",
             bytes: HARDWARE_BOOTSTRAP_JS.as_bytes(),
         }),
-        _ => None,
+        other => EMBEDDED_ICONS_Z
+            .iter()
+            .enumerate()
+            .find(|(_, (p, _, _))| *p == other)
+            .and_then(|(idx, (_, len, data))| {
+                ICON_CACHES
+                    .get(idx)
+                    .and_then(|slot| inflate_once(slot, (*len, data)))
+                    .map(|bytes| EmbeddedAsset {
+                        content_type: "image/svg+xml; charset=utf-8",
+                        bytes,
+                    })
+            }),
     }
 }
 
