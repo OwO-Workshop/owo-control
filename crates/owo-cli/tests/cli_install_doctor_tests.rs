@@ -234,6 +234,98 @@ fn install_from_file_delegates_to_owo_fetch_and_commits_atomically() {
 }
 
 #[test]
+fn owo_room_offline_catalog_fallback_and_zone_b1_p2p_policy_passthrough() {
+    let allowed = allowed_components();
+    assert!(
+        allowed.iter().any(|c| c == "owo-room"),
+        "expected owo-room in allowed_components(): {allowed:?}"
+    );
+
+    let spec = lookup_component("owo-room");
+    assert!(
+        spec.is_some(),
+        "expected offline fallback ComponentSpec for owo-room"
+    );
+    if let Some(spec) = spec {
+        assert_eq!(spec.id, "owo-room");
+        assert_eq!(spec.app_bundle_name, None);
+        assert_eq!(spec.binary_names, vec!["owo-roomd".to_string()]);
+        assert_eq!(spec.bundle_id, "dev.constdecimalserrno.owo-room");
+        assert_eq!(
+            spec.launchd_label.as_deref(),
+            Some("dev.constdecimalserrno.owo-room")
+        );
+        assert_eq!(spec.overlay_toml.as_deref(), Some("room.toml"));
+        assert_eq!(spec.runtime_subdir, "room");
+        assert_eq!(spec.runtime_sockets, vec!["control.sock".to_string()]);
+        assert!(
+            spec.keychain_services
+                .iter()
+                .any(|k| k == "dev.constdecimalserrno.owo-room")
+        );
+        assert!(spec.keychain_services.iter().any(|k| k == "owo-room"));
+    }
+
+    let root = make_temp_root("install-owo-room");
+    let paths = setup_paths(&root);
+    let pkg = root.join("owo-roomd.owo-pkg");
+    let payload = b"verified-owo-roomd-payload";
+    assert!(fs::write(&pkg, payload).is_ok());
+
+    let mut ops = RecordingOps::new();
+    ops.simulate_fetch_bytes = Some(payload.to_vec());
+
+    let res = run_install(
+        &InstallOptions {
+            component: "owo-room".into(),
+            from_file: Some(pkg),
+            sha256: Some("b".repeat(64)),
+            entitlements_policy: Some("zone-b1-p2p".into()),
+            ..InstallOptions::default()
+        },
+        &paths,
+        &ops,
+    );
+    assert!(
+        res.is_ok(),
+        "expected owo-room install to succeed, got: {res:?}"
+    );
+    if let Ok(report) = res {
+        assert_eq!(report.component, "owo-room");
+        assert_eq!(report.zone_mode, "zone-b3-air-gap");
+        assert_eq!(
+            report.output_path,
+            paths.home_dir.join(".local").join("bin").join("owo-roomd")
+        );
+        assert_eq!(
+            fs::read(&report.output_path).ok().as_deref(),
+            Some(payload.as_slice())
+        );
+    }
+
+    let events = ops.events();
+    assert_eq!(events.len(), 2);
+    assert!(
+        events[0].contains("--entitlements-policy zone-b1-p2p"),
+        "expected --entitlements-policy zone-b1-p2p in fetch args: {}",
+        events[0]
+    );
+    assert!(events[1].starts_with("rename_atomic:"));
+
+    // Verify Install & Updates UI catalog lists owo-room.
+    let app_js_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("assets")
+        .join("app.js");
+    let app_js = fs::read_to_string(&app_js_path).unwrap_or_default();
+    assert!(
+        app_js.contains("id: 'owo-room'"),
+        "expected owo-room entry in crates/owo-cli/assets/app.js COMPONENTS"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn install_rejects_tmp_and_symlink_destinations() {
     let root = make_temp_root("install-unsafe");
     let paths = setup_paths(&root);

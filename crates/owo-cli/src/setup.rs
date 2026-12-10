@@ -1407,7 +1407,7 @@ pub fn run_update_command(
 /// Usage text for `owo update`.
 #[must_use]
 pub fn update_usage() -> &'static str {
-    "Usage:\n  owo update [<service>...] [--all] [--check] [--channel <release|homebrew|dev>] [--dry-run] [--yes|-y] [--force] [--approval-token <apr_...>] [--from-file <bundle>.owo-pkg | --url <https-url>] [--sha256 <hex> | --sha256sums <file>] [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--team-id <id>] [--verify-stapler] [--slsa-bundle <path>] [--slsa-repo <repo>] [--entitlements-policy <zone-b1|zone-b2>] [--json]\n"
+    "Usage:\n  owo update [<service>...] [--all] [--check] [--channel <release|homebrew|dev>] [--dry-run] [--yes|-y] [--force] [--approval-token <apr_...>] [--from-file <bundle>.owo-pkg | --url <https-url>] [--sha256 <hex> | --sha256sums <file>] [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--team-id <id>] [--verify-stapler] [--slsa-bundle <path>] [--slsa-repo <repo>] [--entitlements-policy <zone-b1|zone-b1-p2p|zone-b2>] [--json]\n"
 }
 
 fn detect_component_status(

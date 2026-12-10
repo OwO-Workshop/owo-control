@@ -59,6 +59,10 @@ pub enum EntitlementPolicy {
     /// Zone B1 zero-network runtime: forbids both `com.apple.security.network.client`
     /// and `com.apple.security.network.server`.
     ZoneB1ZeroNetwork,
+    /// Zone B1 scoped P2P session runtime (`owo-roomd`): requires `com.apple.security.app-sandbox = true`
+    /// and permits ONLY `com.apple.security.app-sandbox`, `com.apple.security.network.client`,
+    /// and `com.apple.security.network.server` (zero TCC / zero dangerous entitlements).
+    ZoneB1ScopedP2p,
     /// Zone B2 isolated fetcher (`owo-fetch`): requires `com.apple.security.app-sandbox = true`
     /// and permits ONLY `com.apple.security.app-sandbox` and `com.apple.security.network.client`.
     ZoneB2Fetcher,
@@ -69,18 +73,22 @@ impl EntitlementPolicy {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ZoneB1ZeroNetwork => "zone-b1",
+            Self::ZoneB1ScopedP2p => "zone-b1-p2p",
             Self::ZoneB2Fetcher => "zone-b2",
         }
     }
 
-    /// Parses a CLI policy name (`zone-b1` or `zone-b2`).
+    /// Parses a CLI policy name (`zone-b1`, `zone-b1-p2p`, or `zone-b2`).
     pub fn parse(raw: &str) -> Result<Self, FetchError> {
         match raw.trim() {
             "zone-b1" => Ok(Self::ZoneB1ZeroNetwork),
+            "zone-b1-p2p" => Ok(Self::ZoneB1ScopedP2p),
             "zone-b2" => Ok(Self::ZoneB2Fetcher),
             other => Err(FetchError::VerificationFailed {
                 tool: "entitlements-policy".into(),
-                message: format!("unknown policy '{other}' (expected 'zone-b1' or 'zone-b2')"),
+                message: format!(
+                    "unknown policy '{other}' (expected 'zone-b1', 'zone-b1-p2p', or 'zone-b2')"
+                ),
             }),
         }
     }
@@ -90,6 +98,13 @@ impl EntitlementPolicy {
             Self::ZoneB1ZeroNetwork => matches!(
                 entitlement,
                 "com.apple.security.network.client" | "com.apple.security.network.server"
+            ),
+            // Explicit allowlist for Zone B1 scoped P2P: app-sandbox + network.client + network.server ONLY (zero TCC).
+            Self::ZoneB1ScopedP2p => !matches!(
+                entitlement,
+                "com.apple.security.app-sandbox"
+                    | "com.apple.security.network.client"
+                    | "com.apple.security.network.server"
             ),
             // Explicit allowlist for Zone B2: app-sandbox + network.client ONLY (zero TCC).
             Self::ZoneB2Fetcher => !matches!(
@@ -582,7 +597,7 @@ pub fn verify_codesign(path: &Path, expected_team_id: Option<&str>) -> Result<()
 }
 
 /// Lints an Apple XML entitlements plist against `policy` using macOS `/usr/bin/plutil`
-/// (fail-closed on forbidden enabled entitlements, missing Zone B2 sandbox, or malformed plist).
+/// (fail-closed on forbidden enabled entitlements, missing required sandbox, or malformed plist).
 pub fn lint_entitlements_plist(
     plist_xml: &str,
     policy: EntitlementPolicy,
@@ -590,10 +605,12 @@ pub fn lint_entitlements_plist(
     if plist_xml.trim().is_empty() {
         return match policy {
             EntitlementPolicy::ZoneB1ZeroNetwork => Ok(()),
-            EntitlementPolicy::ZoneB2Fetcher => Err(FetchError::ForbiddenEntitlement {
-                entitlement: "missing required com.apple.security.app-sandbox".into(),
-                policy: policy.as_str().to_string(),
-            }),
+            EntitlementPolicy::ZoneB1ScopedP2p | EntitlementPolicy::ZoneB2Fetcher => {
+                Err(FetchError::ForbiddenEntitlement {
+                    entitlement: "missing required com.apple.security.app-sandbox".into(),
+                    policy: policy.as_str().to_string(),
+                })
+            }
         };
     }
 
@@ -625,12 +642,13 @@ pub fn lint_entitlements_plist(
         }
     }
 
-    if policy == EntitlementPolicy::ZoneB2Fetcher
-        && !matches!(
-            map.get("com.apple.security.app-sandbox"),
-            Some(serde_json::Value::Bool(true))
-        )
-    {
+    if matches!(
+        policy,
+        EntitlementPolicy::ZoneB1ScopedP2p | EntitlementPolicy::ZoneB2Fetcher
+    ) && !matches!(
+        map.get("com.apple.security.app-sandbox"),
+        Some(serde_json::Value::Bool(true))
+    ) {
         return Err(FetchError::ForbiddenEntitlement {
             entitlement: "missing required com.apple.security.app-sandbox".into(),
             policy: policy.as_str().to_string(),

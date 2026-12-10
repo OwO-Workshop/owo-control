@@ -381,7 +381,12 @@ fn uninstall_all_dry_run_orders_owo_control_last() -> Result<(), Box<dyn Error>>
     let ops = MockOps::ok("unused");
 
     let reports = run_uninstall_all(false, true, &paths, &ops)?;
-    assert_eq!(reports.len(), 9);
+    assert_eq!(
+        reports.len(),
+        owo_cli::ui_approvals::allowed_components().len()
+    );
+    assert!(reports.len() >= 10);
+    assert!(reports.iter().any(|r| r.component == "owo-room"));
     assert_eq!(
         reports.last().map(|r| r.component.as_str()),
         Some("owo-control")

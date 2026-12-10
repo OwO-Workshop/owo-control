@@ -19,8 +19,8 @@ fn main() -> ExitCode {
 fn usage() -> &'static str {
     "owo-fetch — Zone B2 isolated zero-TCC downloader & Zone B3 air-gap verifier\n\n\
 Usage:\n\
-  owo-fetch --from-file <path> (--sha256 <hex> | --sha256sums <file>) [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--team-id <id>] [--verify-stapler] [--slsa-bundle <path>] [--slsa-repo <repo>] [--entitlements-policy <zone-b1|zone-b2>] [--json]\n\
-  owo-fetch --url <https-url>  (--sha256 <hex> | --sha256sums <file>) [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--team-id <id>] [--verify-stapler] [--slsa-bundle <path>] [--slsa-repo <repo>] [--entitlements-policy <zone-b1|zone-b2>] [--json]\n\
+  owo-fetch --from-file <path> (--sha256 <hex> | --sha256sums <file>) [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--team-id <id>] [--verify-stapler] [--slsa-bundle <path>] [--slsa-repo <repo>] [--entitlements-policy <zone-b1|zone-b1-p2p|zone-b2>] [--json]\n\
+  owo-fetch --url <https-url>  (--sha256 <hex> | --sha256sums <file>) [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--team-id <id>] [--verify-stapler] [--slsa-bundle <path>] [--slsa-repo <repo>] [--entitlements-policy <zone-b1|zone-b1-p2p|zone-b2>] [--json]\n\
   owo-fetch check-release <component> [--json]\n\
   owo-fetch verify-url <https-url>\n\
   owo-fetch --version | --help\n"
@@ -151,9 +151,9 @@ fn run() -> Result<(), String> {
             }
             "--entitlements-policy" => {
                 i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or("--entitlements-policy requires 'zone-b1' or 'zone-b2'")?;
+                let raw = args.get(i).ok_or(
+                    "--entitlements-policy requires 'zone-b1', 'zone-b1-p2p', or 'zone-b2'",
+                )?;
                 entitlement_policy =
                     Some(EntitlementPolicy::parse(raw).map_err(|e| e.to_string())?);
             }

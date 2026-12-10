@@ -200,6 +200,17 @@ fn builtin_component_specs() -> Vec<ComponentSpec> {
             &["dev.constdecimalserrno.owo-print", "owo-print"],
         ),
         spec(
+            "owo-room",
+            None,
+            &["owo-roomd"],
+            "dev.constdecimalserrno.owo-room",
+            Some("dev.constdecimalserrno.owo-room"),
+            Some("room.toml"),
+            "room",
+            &["control.sock"],
+            &["dev.constdecimalserrno.owo-room", "owo-room"],
+        ),
+        spec(
             "owo-maker",
             None,
             &["owo-maker"],
@@ -1192,7 +1203,9 @@ pub fn run_install_command(
                 i += 1;
                 opts.entitlements_policy = Some(
                     args.get(i)
-                        .ok_or("--entitlements-policy requires 'zone-b1' or 'zone-b2'")?
+                        .ok_or(
+                            "--entitlements-policy requires 'zone-b1', 'zone-b1-p2p', or 'zone-b2'",
+                        )?
                         .clone(),
                 );
             }
@@ -1397,7 +1410,7 @@ fn render_uninstall_text(report: &UninstallReport) -> String {
 }
 
 fn install_usage() -> &'static str {
-    "Usage:\n  owo install <component> (--from-file <bundle>.owo-pkg | --url <https-url>) (--sha256 <hex> | --sha256sums <file>) [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--team-id <id>] [--verify-stapler] [--slsa-bundle <path>] [--slsa-repo <repo>] [--entitlements-policy <zone-b1|zone-b2>] [--dry-run] [--json]\n"
+    "Usage:\n  owo install <component> (--from-file <bundle>.owo-pkg | --url <https-url>) (--sha256 <hex> | --sha256sums <file>) [--out <path>] [--stage-dir <dir>] [--verify-codesign] [--team-id <id>] [--verify-stapler] [--slsa-bundle <path>] [--slsa-repo <repo>] [--entitlements-policy <zone-b1|zone-b1-p2p|zone-b2>] [--dry-run] [--json]\n"
 }
 
 fn uninstall_usage() -> &'static str {
