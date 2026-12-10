@@ -101,6 +101,8 @@ const ICON_OWO_HARNESS: &[u8] =
     include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-harness.svg");
 const ICON_OWO_MONITOR: &[u8] =
     include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-monitor.svg");
+const ICON_OWO_ROOM: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-room.svg");
 
 /// Canonical 9 shared theme preset identifiers matching `.owo-spec/themes/themes.json`.
 pub const CANONICAL_THEME_PRESETS: [&str; 9] = [
@@ -286,6 +288,10 @@ pub fn embedded_asset(relative_path: &str) -> Option<EmbeddedAsset> {
         "icons/owo-monitor.svg" => Some(EmbeddedAsset {
             content_type: "image/svg+xml; charset=utf-8",
             bytes: ICON_OWO_MONITOR,
+        }),
+        "icons/owo-room.svg" => Some(EmbeddedAsset {
+            content_type: "image/svg+xml; charset=utf-8",
+            bytes: ICON_OWO_ROOM,
         }),
         "app.css" => inflate_once(&APP_CSS_CACHE, APP_CSS_Z).map(|bytes| EmbeddedAsset {
             content_type: "text/css; charset=utf-8",

@@ -306,6 +306,7 @@ fn embedded_ui_assets_contain_zero_external_urls_and_all_spec_files() -> Result<
         "icons/owo-print.svg",
         "icons/owo-harness.svg",
         "icons/owo-monitor.svg",
+        "icons/owo-room.svg",
     ] {
         let asset = embedded_asset(path).ok_or_else(|| format!("missing embedded icon {path}"))?;
         assert_eq!(asset.content_type, "image/svg+xml; charset=utf-8");
@@ -358,6 +359,7 @@ fn embedded_ui_assets_contain_zero_external_urls_and_all_spec_files() -> Result<
         "/icons/owo-macros.svg",
         "/icons/owo-maker.svg",
         "/icons/owo-print.svg",
+        "/icons/owo-room.svg",
         "/icons/owo-terminal.svg",
     ] {
         assert!(
@@ -3281,5 +3283,79 @@ fn ui_svc_proxy_resolves_drop_in_manifest_direct_socket() -> Result<(), Box<dyn 
         denied.body
     );
 
+    Ok(())
+}
+
+#[test]
+fn owo_room_icon_served_over_http_and_resolved_in_shell_nav() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("rm101")?;
+    let share_dir = env.root.join("share");
+    let bin_dir = env.root.join("bin");
+    ensure_secure_dir(&share_dir)?;
+    ensure_secure_dir(&bin_dir)?;
+
+    let room_bin = bin_dir.join("owo-room");
+    fs::write(&room_bin, b"#!/bin/sh\n")?;
+    fs::set_permissions(&room_bin, fs::Permissions::from_mode(0o700))?;
+
+    let manifest = json!({
+        "schema_version": 1,
+        "service_id": "room",
+        "display_name": "OwO Room",
+        "binary_path": room_bin.to_string_lossy(),
+        "direct_socket": "room/control.sock",
+        "default_policy_tier": "read-only",
+        "purge_metadata": {
+            "runtime_dir": "room",
+            "bundle_id": "dev.constdecimalserrno.owo-room"
+        }
+    });
+    write_atomic_secure(
+        &share_dir.join("room.json"),
+        &serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    write_atomic_secure(
+        &env.config_dir.join("owo.toml"),
+        b"schema_version = 1\n\n[security]\nrequire_signed_components = false\n",
+    )?;
+
+    let state = env.ui_state().with_manifest_share_dirs(vec![share_dir]);
+    let sock_path = env.runtime_dir.join("ui.sock");
+    let server = UiUnixServer::bind(&sock_path, state, Duration::from_secs(10))?;
+    let sock_for_client = sock_path.clone();
+    let handle = thread::spawn(move || server.serve());
+
+    let r_icon = send_unix_request(
+        &sock_for_client,
+        "GET /icons/owo-room.svg HTTP/1.1\r\nHost: owo-ui\r\nConnection: close\r\n\r\n",
+    )?;
+    assert_eq!(r_icon.status, 200);
+    assert_eq!(
+        r_icon.header("content-type"),
+        Some("image/svg+xml; charset=utf-8")
+    );
+    assert_eq!(r_icon.header("content-security-policy"), Some(STRICT_CSP));
+    assert!(std::str::from_utf8(&r_icon.body)?.contains("<svg"));
+
+    let r_nav = send_unix_request(
+        &sock_for_client,
+        "GET /api/shell/nav HTTP/1.1\r\nHost: owo-ui\r\nConnection: close\r\n\r\n",
+    )?;
+    assert_eq!(r_nav.status, 200);
+    let nav = r_nav.json()?;
+    let room_entry = nav["products"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|p| p["surface"] == "room"))
+        .ok_or("expected room product entry in /api/shell/nav")?;
+    assert_eq!(room_entry["icon"], "/icons/owo-room.svg");
+
+    let r_bye = send_unix_request(
+        &sock_for_client,
+        "POST /api/bye HTTP/1.1\r\nHost: owo-ui\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )?;
+    assert_eq!(r_bye.status, 200);
+
+    let join_res = handle.join().map_err(|_| "unix server panicked")?;
+    join_res.map_err(|e| format!("unix server error: {e}"))?;
     Ok(())
 }

@@ -1730,6 +1730,7 @@ fn product_icon_for(surface: &str, manifest_icon: Option<&str>) -> String {
         "harness" => "/icons/owo-harness.svg",
         "print" => "/icons/owo-print.svg",
         "monitor" => "/icons/owo-monitor.svg",
+        "room" => "/icons/owo-room.svg",
         _ => "/icons/owo-line.svg",
     }
     .to_string()

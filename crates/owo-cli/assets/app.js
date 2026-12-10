@@ -27,7 +27,7 @@
     { id: 'owo-macros', title: 'OwO Macros', icon: '/icons/owo-macros.svg', desc: 'Headless global-hotkey, keypad profile & macro daemon' },
     { id: 'owo-maker', title: 'OwO Maker', icon: '/icons/owo-maker.svg', desc: 'Local-only build123d, KiCad 10, Blender & offline DFM toolchain' },
     { id: 'owo-print', title: 'OwO Print', icon: '/icons/owo-print.svg', desc: 'Local LAN 3D printing, slicing & Micro-Approval safety gates' },
-    { id: 'owo-room', title: 'OwO Room', icon: '/icons/owo-line.svg', desc: 'Direct P2P voice, video & co-working rooms with Micro-Approval knocking' },
+    { id: 'owo-room', title: 'OwO Room', icon: '/icons/owo-room.svg', desc: 'Direct P2P voice, video & co-working rooms with Micro-Approval knocking' },
     { id: 'owo-harness', title: 'OwO Harness', icon: '/icons/owo-harness.svg', desc: 'Zone A agent workflow rules, skills & OwO Monitor' },
     { id: 'owo-mcp', title: 'OwO MCP', icon: '/icons/owo-control.svg', desc: 'Standalone zero-network MCP stdio router' },
   ];
