@@ -28,6 +28,9 @@ pub const VIAL_HID_REPORT_LEN: usize = 32;
 /// Maximum payload bytes carried in one VIA macro/keymap buffer chunk (`32 - 4` header bytes).
 const VIAL_MACRO_CHUNK_MAX_BYTES: usize = 28;
 
+/// Maximum payload bytes carried after `[cmd, subcmd/value_id]` in a 32-byte VIA report.
+pub const VIAL_SUBCMD_PAYLOAD_MAX_BYTES: usize = VIAL_HID_REPORT_LEN - 2;
+
 /// Hard upper bound on macro or keymap buffer bytes read or written in a single RPC call.
 pub const VIAL_MAX_BUFFER_BYTES: usize = 1024;
 
@@ -36,14 +39,19 @@ pub const VIAL_DEFAULT_TIMEOUT_MS: u64 = 1500;
 
 /// VIA Raw HID command IDs (QMK/Vial protocol).
 const VIA_CMD_GET_PROTOCOL_VERSION: u8 = 0x01;
+const VIA_CMD_GET_KEYBOARD_VALUE: u8 = 0x02;
+pub const VIA_KB_VALUE_SWITCH_MATRIX_STATE: u8 = 0x03;
 const VIA_CMD_DYNAMIC_KEYMAP_GET_KEYCODE: u8 = 0x04;
 const VIA_CMD_DYNAMIC_KEYMAP_SET_KEYCODE: u8 = 0x05;
+const VIA_CMD_LIGHTING_SET_VALUE: u8 = 0x07;
+const VIA_CMD_LIGHTING_GET_VALUE: u8 = 0x08;
 const VIA_CMD_EEPROM_RESET: u8 = 0x0A;
 const VIA_CMD_DYNAMIC_KEYMAP_MACRO_GET_BUFFER_SIZE: u8 = 0x0D;
 const VIA_CMD_DYNAMIC_KEYMAP_MACRO_GET_BUFFER: u8 = 0x0E;
 const VIA_CMD_DYNAMIC_KEYMAP_MACRO_SET_BUFFER: u8 = 0x0F;
 const VIA_CMD_DYNAMIC_KEYMAP_GET_LAYER_COUNT: u8 = 0x11;
 const VIA_CMD_DYNAMIC_KEYMAP_GET_BUFFER: u8 = 0x12;
+pub const VIALRGB_CMD_MODE: u8 = 0x41;
 
 /// USB VID/PID and HID Usage Page/Usage filter matching an OwO Pad Vial interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,6 +353,70 @@ pub fn vial_reset_eeprom(
     req[0] = VIA_CMD_EEPROM_RESET;
     let _ = transact_vial_report(transport, &req, timeout)?;
     Ok(())
+}
+
+/// Reads a VIA keyboard value (`0x02`, e.g. `0x03` `SWITCH_MATRIX_STATE`) returning the 30-byte
+/// payload after `[0x02, value_id]`.
+pub fn vial_get_keyboard_value(
+    transport: &mut dyn VialHidTransport,
+    value_id: u8,
+    timeout: Duration,
+) -> Result<Vec<u8>, BrokerError> {
+    let mut req = [0u8; VIAL_HID_REPORT_LEN];
+    req[0] = VIA_CMD_GET_KEYBOARD_VALUE;
+    req[1] = value_id;
+    let rep = transact_vial_report(transport, &req, timeout)?;
+    Ok(rep[2..].to_vec())
+}
+
+/// Reads the live VIA switch matrix state (`0x02` / `0x03`), returning the 30-byte matrix payload.
+pub fn vial_get_switch_matrix(
+    transport: &mut dyn VialHidTransport,
+    timeout: Duration,
+) -> Result<Vec<u8>, BrokerError> {
+    vial_get_keyboard_value(transport, VIA_KB_VALUE_SWITCH_MATRIX_STATE, timeout)
+}
+
+/// Writes a VIA/VialRGB lighting value (`0x07`) with `subcmd` and up to 30 payload bytes.
+pub fn vial_set_lighting_value(
+    transport: &mut dyn VialHidTransport,
+    subcmd: u8,
+    data: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, BrokerError> {
+    if data.len() > VIAL_SUBCMD_PAYLOAD_MAX_BYTES {
+        return Err(BrokerError::VialPacketTooLarge {
+            actual: data.len(),
+            max: VIAL_SUBCMD_PAYLOAD_MAX_BYTES,
+        });
+    }
+    let mut req = [0u8; VIAL_HID_REPORT_LEN];
+    req[0] = VIA_CMD_LIGHTING_SET_VALUE;
+    req[1] = subcmd;
+    req[2..2 + data.len()].copy_from_slice(data);
+    let rep = transact_vial_report(transport, &req, timeout)?;
+    Ok(rep[2..].to_vec())
+}
+
+/// Reads a VIA/VialRGB lighting value (`0x08`) with `subcmd` and optional query bytes (<= 30 B).
+pub fn vial_get_lighting_value(
+    transport: &mut dyn VialHidTransport,
+    subcmd: u8,
+    data: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, BrokerError> {
+    if data.len() > VIAL_SUBCMD_PAYLOAD_MAX_BYTES {
+        return Err(BrokerError::VialPacketTooLarge {
+            actual: data.len(),
+            max: VIAL_SUBCMD_PAYLOAD_MAX_BYTES,
+        });
+    }
+    let mut req = [0u8; VIAL_HID_REPORT_LEN];
+    req[0] = VIA_CMD_LIGHTING_GET_VALUE;
+    req[1] = subcmd;
+    req[2..2 + data.len()].copy_from_slice(data);
+    let rep = transact_vial_report(transport, &req, timeout)?;
+    Ok(rep[2..].to_vec())
 }
 
 // --- Native macOS IOKit IOHIDManager + CoreFoundation FFI ---
@@ -891,6 +963,8 @@ pub struct MockVialHidTransport {
     pub keymap: Vec<u16>,
     pub default_keymap: Vec<u16>,
     pub macro_buffer: Vec<u8>,
+    pub switch_matrix: Vec<u8>,
+    pub lighting_values: std::collections::BTreeMap<u8, Vec<u8>>,
     pub force_timeout: bool,
     pub oversize_response: bool,
 }
@@ -904,6 +978,9 @@ impl Default for MockVialHidTransport {
             0x006D, 0x4300, 0x0001, // Layer 2: KC_F18, LT(3, RGB_MOD), KC_TRNS
             0x7C00, 0x0001, 0x7C01, // Layer 3: QK_BOOT, KC_TRNS, EE_CLR
         ];
+        let mut lighting_values = std::collections::BTreeMap::new();
+        // Default VialRGB mode (0x41): effect_id=1 (solid), speed=128, hue=28, sat=255, val=85.
+        lighting_values.insert(VIALRGB_CMD_MODE, vec![1, 0, 128, 28, 255, 85]);
         Self {
             info: VialDeviceInfo {
                 vendor_id: OWO_PAD_DEFAULT_VID,
@@ -920,6 +997,8 @@ impl Default for MockVialHidTransport {
             keymap: default_keymap.clone(),
             default_keymap,
             macro_buffer: vec![0u8; 256],
+            switch_matrix: vec![0u8; 1],
+            lighting_values,
             force_timeout: false,
             oversize_response: false,
         }
@@ -988,6 +1067,31 @@ impl VialHidTransport for MockVialHidTransport {
                 let [hi, lo] = self.protocol_version.to_be_bytes();
                 rep[1] = hi;
                 rep[2] = lo;
+            }
+            VIA_CMD_GET_KEYBOARD_VALUE => {
+                let value_id = request[1];
+                rep[1] = value_id;
+                if value_id == VIA_KB_VALUE_SWITCH_MATRIX_STATE {
+                    let copy_len = self.switch_matrix.len().min(VIAL_SUBCMD_PAYLOAD_MAX_BYTES);
+                    rep[2..2 + copy_len].copy_from_slice(&self.switch_matrix[..copy_len]);
+                } else if value_id == 0x01 {
+                    // Uptime milliseconds (4-byte big-endian placeholder).
+                    rep[2..6].copy_from_slice(&42_000_u32.to_be_bytes());
+                }
+            }
+            VIA_CMD_LIGHTING_SET_VALUE => {
+                let subcmd = request[1];
+                let payload = request[2..].to_vec();
+                self.lighting_values.insert(subcmd, payload);
+                rep[1..].copy_from_slice(&request[1..]);
+            }
+            VIA_CMD_LIGHTING_GET_VALUE => {
+                let subcmd = request[1];
+                rep[1] = subcmd;
+                if let Some(stored) = self.lighting_values.get(&subcmd) {
+                    let copy_len = stored.len().min(VIAL_SUBCMD_PAYLOAD_MAX_BYTES);
+                    rep[2..2 + copy_len].copy_from_slice(&stored[..copy_len]);
+                }
             }
             VIA_CMD_DYNAMIC_KEYMAP_GET_LAYER_COUNT => {
                 rep[1] = self.layer_count;

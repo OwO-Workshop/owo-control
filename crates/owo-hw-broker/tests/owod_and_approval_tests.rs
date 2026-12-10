@@ -102,9 +102,38 @@ fn hardware_ability_manifest_is_valid_and_matches_pillar5_risk_tiers()
 -> Result<(), Box<dyn std::error::Error>> {
     let manifest = hardware_ability_manifest();
     manifest.validate()?;
-    assert_eq!(manifest.commands.len(), 15);
-    assert_eq!(manifest.surfaces.len(), 1);
-    assert_eq!(manifest.surfaces[0].surface, "hardware");
+    assert_eq!(manifest.commands.len(), 40);
+    assert_eq!(manifest.surfaces.len(), 3);
+    let surface_paths: Vec<Option<&str>> = manifest
+        .surfaces
+        .iter()
+        .map(|s| s.path.as_deref())
+        .collect();
+    assert_eq!(
+        surface_paths,
+        vec![Some("terminal"), Some("pad"), Some("viewer")]
+    );
+    assert!(manifest.surfaces.iter().all(|s| s.surface == "hardware"));
+
+    for viewer_cmd in [
+        "hardware.viewer_get_state",
+        "hardware.viewer_set_view",
+        "hardware.viewer_set_camera",
+        "hardware.viewer_set_blowout",
+        "hardware.viewer_select_parts",
+        "hardware.viewer_set_schematic",
+        "hardware.viewer_reset",
+        "hardware.viewer_capture_screenshot",
+        "hardware.viewer_ack_state",
+    ] {
+        let spec = manifest
+            .commands
+            .iter()
+            .find(|c| c.name == viewer_cmd)
+            .ok_or_else(|| format!("missing {viewer_cmd}"))?;
+        assert_eq!(spec.risk_tier, RiskTier::ReadOnly);
+        assert!(!spec.requires_approval);
+    }
 
     let wipe = manifest
         .commands
@@ -295,7 +324,7 @@ fn hw_broker_registers_on_owod_publishes_presence_mirrors_state_watch_and_handle
     let reg: RegisterParams = serde_json::from_value(Value::Object(params))?;
     reg.validate()?;
     assert_eq!(reg.service_id, "hardware");
-    assert_eq!(reg.abilities.commands.len(), 15);
+    assert_eq!(reg.abilities.commands.len(), 40);
     let reg_res = RegisterResult {
         registered: true,
         service_id: "hardware".into(),
@@ -326,6 +355,21 @@ fn hw_broker_registers_on_owod_publishes_presence_mirrors_state_watch_and_handle
     );
     let mut pub_ok = Map::new();
     pub_ok.insert("published".into(), Value::Bool(true));
+    session.send_response_ok(id, pub_ok.clone())?;
+
+    // 3b. Initial `state.publish` for declarative `viewer_state`.
+    let Envelope::Req { id, method, params } = session.recv_envelope()? else {
+        return Err("expected viewer_state state.publish request".into());
+    };
+    assert_eq!(method, "state.publish");
+    let viewer_pub: StatePublishParams = serde_json::from_value(Value::Object(params))?;
+    assert_eq!(viewer_pub.service_id, "hardware");
+    assert_eq!(viewer_pub.key, "viewer_state");
+    assert_eq!(
+        viewer_pub.payload.get("schema_version"),
+        Some(&Value::from(1))
+    );
+    assert_eq!(viewer_pub.payload.get("revision"), Some(&Value::from(0)));
     session.send_response_ok(id, pub_ok)?;
 
     // 4. `state.watch` subscription returning initial snapshot (`mux` = Working).

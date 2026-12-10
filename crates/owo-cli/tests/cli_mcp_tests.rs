@@ -1763,6 +1763,31 @@ fn maker_is_hard_denied_enforces_adr0014_cloud_upload_guard() {
 }
 
 #[test]
+fn hardware_config_set_and_asset_delete_are_not_hard_denied() {
+    for action in ["config_set", "asset_delete"] {
+        assert!(
+            !is_hard_denied("hardware", action, false, false, PolicyTier::Allow, false),
+            "expected hardware.{action} to be allowed under PolicyTier::Allow"
+        );
+        assert!(
+            is_hard_denied(
+                "hardware",
+                action,
+                false,
+                false,
+                PolicyTier::ReadOnly,
+                false
+            ),
+            "expected hardware.{action} to remain denied under PolicyTier::ReadOnly"
+        );
+        assert!(
+            is_hard_denied("hardware", action, false, false, PolicyTier::Off, false),
+            "expected hardware.{action} to remain denied under PolicyTier::Off"
+        );
+    }
+}
+
+#[test]
 fn maker_service_policy_discovery_approvals_and_mcp_routing() -> Result<(), Box<dyn Error>> {
     let env = ShortEnv::new("mkr")?;
 

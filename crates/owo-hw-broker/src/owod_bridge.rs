@@ -31,6 +31,7 @@ use crate::broker::{
 use crate::error::BrokerError;
 use crate::serial::HardwareTransport;
 use crate::vial::VialHidTransport;
+use crate::viewer::{VIEWER_STATE_TABLE_KEY, ViewerStateV1};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const POLL_SLICE: Duration = Duration::from_millis(50);
@@ -198,19 +199,54 @@ pub fn hardware_ability_manifest() -> AbilityManifest {
         })
         .collect();
 
-    let surfaces = vec![SurfaceSpec {
-        surface: HARDWARE_SERVICE_NAME.into(),
-        path: None,
-        title: "OwO Hardware".into(),
-        description: "OwO Terminal AMOLED/RGB/Foley and OwO Pad Vial HID configurator".into(),
-        route_params: Vec::new(),
-    }];
+    let surfaces = vec![
+        SurfaceSpec {
+            surface: HARDWARE_SERVICE_NAME.into(),
+            path: Some("terminal".into()),
+            title: "OwO Terminal".into(),
+            description: "OwO Terminal AMOLED, Ambient RGB, Foley audio, and system controls"
+                .into(),
+            route_params: Vec::new(),
+        },
+        SurfaceSpec {
+            surface: HARDWARE_SERVICE_NAME.into(),
+            path: Some("pad".into()),
+            title: "OwO Pad".into(),
+            description:
+                "OwO Pad 4-layer Vial HID keymap, macro, VialRGB, and switch matrix configurator"
+                    .into(),
+            route_params: Vec::new(),
+        },
+        SurfaceSpec {
+            surface: HARDWARE_SERVICE_NAME.into(),
+            path: Some("viewer".into()),
+            title: "OwO Hardware Viewer".into(),
+            description:
+                "Interactive 3D CAD/component-granular blowout viewer and KiCad 10 schematic inspector"
+                    .into(),
+            route_params: Vec::new(),
+        },
+    ];
 
     AbilityManifest {
         commands,
         events: Vec::new(),
         surfaces,
     }
+}
+
+/// Builds the `state.publish` params advertising declarative `ViewerStateV1` to `owod`'s
+/// `StateTable` under `service_id: "hardware"`, `key: "viewer_state"`.
+pub fn build_viewer_state_publish_params(
+    state: &ViewerStateV1,
+) -> Result<StatePublishParams, CtlError> {
+    let payload = serialize_params(state)?;
+    Ok(StatePublishParams {
+        service_id: HARDWARE_SERVICE_NAME.into(),
+        key: VIEWER_STATE_TABLE_KEY.into(),
+        summary_state: None,
+        payload,
+    })
 }
 
 /// Builds the `state.publish` params advertising live USB CDC + Vial HID presence to `owod`.
@@ -359,6 +395,14 @@ fn run_single_session<T: HardwareTransport, H: VialHidTransport>(
         client.call("state.publish", serialize_params(&publish)?)?;
     }
 
+    // Publish initial declarative ViewerStateV1 to owod's StateTable (`key: "viewer_state"`).
+    let mut last_viewer_state = broker.viewer_state_snapshot().ok();
+    if let Some(ref vstate) = last_viewer_state {
+        let publish = build_viewer_state_publish_params(vstate)?;
+        publish.validate()?;
+        client.call("state.publish", serialize_params(&publish)?)?;
+    }
+
     // Subscribe to product-agnostic state.watch for OwO Terminal 6-state Buddy mirroring.
     let watch_params = StateWatchParams::default();
     let watch_map = client.call("state.watch", serialize_params(&watch_params)?)?;
@@ -393,6 +437,19 @@ fn run_single_session<T: HardwareTransport, H: VialHidTransport>(
                 write_frame(&mut stream, &notify, max_frame_bytes)?;
                 last_presence = Some(current);
             }
+            if let Ok(current_viewer) = broker.viewer_state_snapshot()
+                && last_viewer_state.as_ref() != Some(&current_viewer)
+            {
+                let publish = build_viewer_state_publish_params(&current_viewer)?;
+                let notify = Envelope::Notify {
+                    method: "state.publish".into(),
+                    seq: None,
+                    ts_ms: None,
+                    params: serialize_params(&publish)?,
+                };
+                write_frame(&mut stream, &notify, max_frame_bytes)?;
+                last_viewer_state = Some(current_viewer);
+            }
         }
 
         let ready = wait_ready(stream.as_raw_fd(), PollInterest::Readable, POLL_SLICE)?;
@@ -424,6 +481,19 @@ fn run_single_session<T: HardwareTransport, H: VialHidTransport>(
                 if method == "command.invoke" {
                     let reply = handle_forwarded_invoke(broker, id, params);
                     write_frame(&mut stream, &reply, max_frame_bytes)?;
+                    if let Ok(current_viewer) = broker.viewer_state_snapshot()
+                        && last_viewer_state.as_ref() != Some(&current_viewer)
+                    {
+                        let publish = build_viewer_state_publish_params(&current_viewer)?;
+                        let notify = Envelope::Notify {
+                            method: "state.publish".into(),
+                            seq: None,
+                            ts_ms: None,
+                            params: serialize_params(&publish)?,
+                        };
+                        write_frame(&mut stream, &notify, max_frame_bytes)?;
+                        last_viewer_state = Some(current_viewer);
+                    }
                 } else {
                     let reply = Envelope::ResErr {
                         id,

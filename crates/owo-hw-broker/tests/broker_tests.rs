@@ -121,7 +121,7 @@ fn port_discovery_selects_vid_303a_and_excludes_cp2102n_10c4() {
 #[test]
 fn broker_exposes_safe_terminal_and_vial_tools_and_blocks_destructive_actions() {
     let tools = safe_hardware_tools();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 40);
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(
         names,
@@ -141,6 +141,31 @@ fn broker_exposes_safe_terminal_and_vial_tools_and_blocks_destructive_actions() 
             "owo_hardware_vial_reset_eeprom",
             "owo_hardware_system_factory_wipe",
             "owo_hardware_espflash",
+            "owo_hardware_get_status",
+            "owo_hardware_list_devices",
+            "owo_hardware_foley_stop",
+            "owo_hardware_foley_mute",
+            "owo_hardware_config_get",
+            "owo_hardware_config_set",
+            "owo_hardware_anim_play",
+            "owo_hardware_frame_push",
+            "owo_hardware_asset_upload",
+            "owo_hardware_asset_list",
+            "owo_hardware_asset_delete",
+            "owo_hardware_telemetry_subscribe",
+            "owo_hardware_vial_get_switch_matrix",
+            "owo_hardware_vial_get_keyboard_value",
+            "owo_hardware_vial_set_lighting_value",
+            "owo_hardware_vial_get_lighting_value",
+            "owo_hardware_viewer_get_state",
+            "owo_hardware_viewer_set_view",
+            "owo_hardware_viewer_set_camera",
+            "owo_hardware_viewer_set_blowout",
+            "owo_hardware_viewer_select_parts",
+            "owo_hardware_viewer_set_schematic",
+            "owo_hardware_viewer_reset",
+            "owo_hardware_viewer_capture_screenshot",
+            "owo_hardware_viewer_ack_state",
         ]
     );
     let destructive_names: Vec<&str> = tools
@@ -154,7 +179,8 @@ fn broker_exposes_safe_terminal_and_vial_tools_and_blocks_destructive_actions() 
     );
 
     // Non-canonical raw wipe/flash/bootloader aliases remain forbidden; canonical Pillar 5
-    // tools (`system_factory_wipe`, `espflash`, Vial writes) are approval-gated instead.
+    // tools (`system_factory_wipe`, `espflash`, Vial writes) are approval-gated instead, and
+    // `config_set` / `asset_delete` are now allowed with strict bounds.
     for forbidden in [
         "factory_wipe",
         "system.factory_wipe",
@@ -163,8 +189,6 @@ fn broker_exposes_safe_terminal_and_vial_tools_and_blocks_destructive_actions() 
         "flash",
         "owo_hardware_flash",
         "bootloader_reset",
-        "config.set",
-        "asset.delete",
     ] {
         assert!(
             is_forbidden_hardware_action(forbidden),
@@ -172,7 +196,7 @@ fn broker_exposes_safe_terminal_and_vial_tools_and_blocks_destructive_actions() 
         );
     }
 
-    for approval_gated_surface in [
+    for allowed_surface in [
         "owo_hardware_vial_get_keymap",
         "owo_hardware_vial_set_keymap",
         "owo_hardware_vial_set_macro_buffer",
@@ -181,10 +205,14 @@ fn broker_exposes_safe_terminal_and_vial_tools_and_blocks_destructive_actions() 
         "system_factory_wipe",
         "owo_hardware_espflash",
         "espflash",
+        "owo_hardware_config_set",
+        "config.set",
+        "owo_hardware_asset_delete",
+        "asset.delete",
     ] {
         assert!(
-            !is_forbidden_hardware_action(approval_gated_surface),
-            "expected {approval_gated_surface} not to be blanket-forbidden"
+            !is_forbidden_hardware_action(allowed_surface),
+            "expected {allowed_surface} not to be blanket-forbidden"
         );
     }
 }
@@ -228,7 +256,7 @@ fn broker_multiplexes_concurrent_clients_cleanly_over_0600_unix_socket()
         assert!(ping.ok);
         assert_eq!(ping.service, "hardware");
         let desc = client.describe()?;
-        assert_eq!(desc.tools.len(), 15);
+        assert_eq!(desc.tools.len(), 40);
         let wiped = client.call_tool("system.factory_wipe", json!({"confirm": "FACTORY_WIPE"}));
         assert!(wiped.is_err(), "raw system.factory_wipe must be refused");
         let flashed = client.call_tool("owo_hardware_flash", json!({"firmware": "bad.bin"}));
