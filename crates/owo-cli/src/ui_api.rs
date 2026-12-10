@@ -31,7 +31,8 @@ use crate::ctl_client::{connect_owod_client, is_fallback_eligible, owod_call_typ
 use crate::discovery::{
     SOCKET_PROBE_TIMEOUT, SocketProbe, collect_service_sockets,
     collect_service_sockets_with_manifests, discover_app_bundles, discover_validated_manifests,
-    is_hard_denied, is_privileged_hardware_action, normalize_wire_tool_name, probe_socket,
+    is_allowed_safety_kill_switch, is_hard_denied_with_safety, is_privileged_hardware_action,
+    normalize_wire_tool_name, probe_socket,
 };
 use crate::install::InstallPaths;
 use crate::mcp_doctor::run_doctor;
@@ -421,8 +422,16 @@ impl UiAppState {
                 Err(reply) => return reply,
             };
 
-        let must_prompt_user = matches!(tier, PolicyTier::PromptUser)
-            || (service == "hardware" && is_privileged_hardware_action(tool, raw_tool.destructive));
+        let safety_kill_switch = is_allowed_safety_kill_switch(
+            service,
+            tool,
+            raw_tool.safety_kill_switch,
+            raw_tool.destructive,
+        );
+        let must_prompt_user = !safety_kill_switch
+            && (matches!(tier, PolicyTier::PromptUser)
+                || (service == "hardware"
+                    && is_privileged_hardware_action(tool, raw_tool.destructive)));
 
         if must_prompt_user {
             let kind = ApprovalKind::ServiceCall {
@@ -546,11 +555,12 @@ impl UiAppState {
             .mux
             .as_ref()
             .is_some_and(|m| m.allow_orchestrate);
-        if is_hard_denied(
+        if is_hard_denied_with_safety(
             service,
             tool,
             raw_tool.read_only,
             raw_tool.destructive,
+            raw_tool.safety_kill_switch,
             tier,
             mux_allow_orch,
         ) {

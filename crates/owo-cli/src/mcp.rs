@@ -27,8 +27,8 @@ use serde_json::{Map, Value, json};
 use crate::ctl_client::{connect_owod_client, is_fallback_eligible, owod_call_typed};
 use crate::discovery::{
     SOCKET_PROBE_TIMEOUT, collect_service_sockets, default_app_search_dirs,
-    ensure_manifest_schemas_registered, is_hard_denied, is_privileged_hardware_action,
-    normalize_wire_tool_name,
+    ensure_manifest_schemas_registered, is_allowed_safety_kill_switch, is_hard_denied_with_safety,
+    is_privileged_hardware_action, normalize_wire_tool_name,
 };
 use crate::install::{InstallPaths, RealSystemOps, known_component_specs};
 use crate::setup::{UpdateOptions, build_setup_status, lookup_persona_suite, run_update};
@@ -547,13 +547,16 @@ impl McpGateway {
                         let read_only = cmd.risk_tier == RiskTier::ReadOnly;
                         let destructive =
                             matches!(cmd.risk_tier, RiskTier::Privileged | RiskTier::Physical);
+                        let safety_kill_switch = !cmd.requires_approval
+                            && is_allowed_safety_kill_switch(&svc, &action, false, destructive);
                         let hard_deny_destructive =
                             matches!(svc.as_str(), "speak" | "maker") && destructive;
-                        if is_hard_denied(
+                        if is_hard_denied_with_safety(
                             &svc,
                             &action,
                             read_only,
                             hard_deny_destructive,
+                            safety_kill_switch,
                             tier,
                             mux_allow_orch,
                         ) {
@@ -562,10 +565,11 @@ impl McpGateway {
                         if !passes_profile_lists(&wire_name, profile_cfg) {
                             continue;
                         }
-                        let stage_approval = cmd.requires_approval
-                            || tier == PolicyTier::PromptUser
-                            || (svc == "hardware"
-                                && is_privileged_hardware_action(&action, destructive));
+                        let stage_approval = !safety_kill_switch
+                            && (cmd.requires_approval
+                                || tier == PolicyTier::PromptUser
+                                || (svc == "hardware"
+                                    && is_privileged_hardware_action(&action, destructive)));
                         let legacy_fallback =
                             legacy_sock.as_ref().map(|p| (p.clone(), action.clone()));
                         tools.insert(
@@ -643,11 +647,18 @@ impl McpGateway {
                 else {
                     continue;
                 };
-                if is_hard_denied(
+                let safety_kill_switch = is_allowed_safety_kill_switch(
+                    &svc,
+                    &action,
+                    raw_tool.safety_kill_switch,
+                    raw_tool.destructive,
+                );
+                if is_hard_denied_with_safety(
                     &svc,
                     &action,
                     raw_tool.read_only,
                     raw_tool.destructive,
+                    safety_kill_switch,
                     tier,
                     mux_allow_orch,
                 ) {
@@ -657,8 +668,12 @@ impl McpGateway {
                     continue;
                 }
 
-                let stage_approval = svc == "hardware"
-                    && is_privileged_hardware_action(&action, raw_tool.destructive);
+                let stage_approval = !safety_kill_switch
+                    && ((svc == "hardware"
+                        && is_privileged_hardware_action(&action, raw_tool.destructive))
+                        || (svc == "room"
+                            && tier == PolicyTier::PromptUser
+                            && !raw_tool.read_only));
                 tools.insert(
                     wire_name.clone(),
                     ResolvedTool {

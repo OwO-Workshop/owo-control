@@ -2421,14 +2421,24 @@ pub fn evaluate_mcp_policy(
     let tier = parsed.effective_tier(service_id, None);
 
     let high_risk = matches!(spec.risk_tier, RiskTier::Privileged | RiskTier::Physical);
+    let action = spec
+        .name
+        .split_once('.')
+        .map_or(spec.name.as_str(), |(_, a)| a);
+    let safety_kill_switch = !spec.requires_approval
+        && owo_cli::discovery::is_allowed_safety_kill_switch(service_id, action, false, high_risk);
 
-    // Pillar 5 invariant: `requires_approval == true` or `Privileged`/`Physical` risk tiers
-    // NEVER bypass `prompt-user`, even under `PolicyTier::Allow`.
+    // Pillar 5 invariant: `PolicyTier::Off` denies ALL actions, including safety kill-switches.
     if tier == PolicyTier::Off {
         return PolicyDecision::Deny(format!(
             "Service '{service_id}' is disabled ('off') in mcp-policy.toml."
         ));
     }
+    if safety_kill_switch {
+        return PolicyDecision::Allow;
+    }
+    // Pillar 5 invariant: `requires_approval == true` or `Privileged`/`Physical` risk tiers
+    // NEVER bypass `prompt-user`, even under `PolicyTier::Allow`.
     if tier == PolicyTier::ReadOnly && spec.risk_tier != RiskTier::ReadOnly {
         return PolicyDecision::Deny(format!(
             "Command '{}' requires write/privileged access, denied under 'read-only' policy.",
@@ -2689,6 +2699,112 @@ mod tests {
             evaluate_mcp_policy(&dir, "control", &priv_spec, &CallerOrigin::AgentMcp),
             PolicyDecision::PromptUser { high_risk: true }
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_policy_allows_room_safety_kill_switches_under_read_only_and_prompt_user_but_not_off() {
+        let dir = owo_ctl::darwin_user_temp_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join(format!("owo-pol-safety-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = owo_config::ensure_secure_dir(&dir);
+        let pol_path = dir.join("mcp-policy.toml");
+
+        let write_policy = |mode: &str| {
+            let body = format!(
+                "schema_version = 1\ndefault_action = \"off\"\n[services.room]\nmode = \"{mode}\"\n[services.config]\nmode = \"read-only\"\n[services.harness]\nmode = \"read-only\"\n[services.speak]\nmode = \"read-only\"\n"
+            );
+            let _ = fs::write(&pol_path, body);
+            let _ = fs::set_permissions(&pol_path, fs::Permissions::from_mode(0o600));
+        };
+
+        let kill_switches = [
+            "room.stop_room",
+            "room.stop",
+            "room.kick_peer",
+            "room.reject_knock",
+            "room.revoke_terminal_share",
+            "room.mute_local",
+        ];
+        let gated_writes = ["room.start_room", "room.admit_peer", "room.share_terminal"];
+
+        // 1. Under read-only: kill-switches execute immediately; non-kill-switch writes denied.
+        write_policy("read-only");
+        for cmd in kill_switches {
+            let spec = sample_spec(cmd, RiskTier::Write, false);
+            assert_eq!(
+                evaluate_mcp_policy(&dir, "room", &spec, &CallerOrigin::AgentMcp),
+                PolicyDecision::Allow,
+                "{cmd} should bypass read-only as AllowSafety"
+            );
+        }
+        for cmd in gated_writes {
+            let spec = sample_spec(cmd, RiskTier::Write, true);
+            assert!(
+                matches!(
+                    evaluate_mcp_policy(&dir, "room", &spec, &CallerOrigin::AgentMcp),
+                    PolicyDecision::Deny(_)
+                ),
+                "{cmd} must remain denied under read-only"
+            );
+        }
+        // Even a kill-switch name marked requires_approval=true or Privileged MUST NOT bypass.
+        let priv_ks = sample_spec("room.stop_room", RiskTier::Privileged, false);
+        assert!(matches!(
+            evaluate_mcp_policy(&dir, "room", &priv_ks, &CallerOrigin::AgentMcp),
+            PolicyDecision::Deny(_)
+        ));
+        let appr_ks = sample_spec("room.stop_room", RiskTier::Write, true);
+        assert!(matches!(
+            evaluate_mcp_policy(&dir, "room", &appr_ks, &CallerOrigin::AgentMcp),
+            PolicyDecision::Deny(_)
+        ));
+
+        // 2. Under prompt-user: kill-switches execute immediately; gated writes require approval.
+        write_policy("prompt-user");
+        for cmd in kill_switches {
+            let spec = sample_spec(cmd, RiskTier::Write, false);
+            assert_eq!(
+                evaluate_mcp_policy(&dir, "room", &spec, &CallerOrigin::AgentMcp),
+                PolicyDecision::Allow,
+                "{cmd} should bypass prompt-user as AllowSafety"
+            );
+        }
+        for cmd in gated_writes {
+            let spec = sample_spec(cmd, RiskTier::Write, true);
+            assert_eq!(
+                evaluate_mcp_policy(&dir, "room", &spec, &CallerOrigin::AgentMcp),
+                PolicyDecision::PromptUser { high_risk: false },
+                "{cmd} must stay gated behind Pillar 5 approval under prompt-user"
+            );
+        }
+
+        // 3. Under off: ALL actions denied, including safety kill-switches.
+        write_policy("off");
+        for cmd in kill_switches {
+            let spec = sample_spec(cmd, RiskTier::Write, false);
+            assert!(
+                matches!(
+                    evaluate_mcp_policy(&dir, "room", &spec, &CallerOrigin::AgentMcp),
+                    PolicyDecision::Deny(_)
+                ),
+                "{cmd} must be denied when services.room.mode = off"
+            );
+        }
+
+        // 4. config / harness / speak never receive safety bypass.
+        for svc in ["config", "harness", "speak"] {
+            let spec = sample_spec(&format!("{svc}.stop_room"), RiskTier::Write, false);
+            assert!(
+                matches!(
+                    evaluate_mcp_policy(&dir, svc, &spec, &CallerOrigin::AgentMcp),
+                    PolicyDecision::Deny(_)
+                ),
+                "{svc} must never get safety kill-switch bypass"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

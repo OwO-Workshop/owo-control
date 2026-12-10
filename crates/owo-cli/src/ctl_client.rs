@@ -921,6 +921,7 @@ pub fn fallback_invoke(
 
     let read_only = matched_tool.is_some_and(|t| t.read_only);
     let destructive = matched_tool.is_some_and(|t| t.destructive);
+    let explicit_kill_switch = matched_tool.is_some_and(|t| t.safety_kill_switch);
     let call_name = matched_tool.map(|t| t.name.as_str()).unwrap_or(action);
 
     // Fail-closed local mcp-policy.toml evaluation.
@@ -928,6 +929,13 @@ pub fn fallback_invoke(
     let tier = standalone_service_tier(&policy, service_id);
     let privileged_hw = service_id == "hardware"
         && crate::discovery::is_privileged_hardware_action(action, destructive);
+    let safety_kill_switch = !privileged_hw
+        && crate::discovery::is_allowed_safety_kill_switch(
+            service_id,
+            action,
+            explicit_kill_switch,
+            destructive,
+        );
 
     let needs_approval = match tier {
         PolicyTier::Off => {
@@ -936,14 +944,17 @@ pub fn fallback_invoke(
             ));
         }
         PolicyTier::ReadOnly => {
-            if !read_only || destructive || privileged_hw {
+            if safety_kill_switch {
+                false
+            } else if !read_only || destructive || privileged_hw {
                 return Err(format!(
                     "POLICY_DENIED: '{service_id}.{action}' is not read-only under policy tier 'read-only'."
                 ));
+            } else {
+                false
             }
-            false
         }
-        PolicyTier::PromptUser => true,
+        PolicyTier::PromptUser => !safety_kill_switch,
         PolicyTier::Allow => destructive || privileged_hw,
     };
 

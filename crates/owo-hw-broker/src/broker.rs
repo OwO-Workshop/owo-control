@@ -539,6 +539,7 @@ pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
             }),
             read_only: false,
             destructive: false,
+            safety_kill_switch: false,
         },
         ServiceToolDef {
             name: "owo_hardware_play_foley".into(),
@@ -554,6 +555,7 @@ pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
             }),
             read_only: false,
             destructive: false,
+            safety_kill_switch: false,
         },
         ServiceToolDef {
             name: "owo_hardware_set_ambient_rgb".into(),
@@ -571,6 +573,7 @@ pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
             }),
             read_only: false,
             destructive: false,
+            safety_kill_switch: false,
         },
         ServiceToolDef {
             name: "owo_hardware_show_status_card".into(),
@@ -589,6 +592,7 @@ pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
             }),
             read_only: false,
             destructive: false,
+            safety_kill_switch: false,
         },
         ServiceToolDef {
             name: "owo_hardware_clear_card".into(),
@@ -600,6 +604,7 @@ pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
             }),
             read_only: false,
             destructive: false,
+            safety_kill_switch: false,
         },
         ServiceToolDef {
             name: "owo_hardware_get_terminal_status".into(),
@@ -611,6 +616,7 @@ pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
             }),
             read_only: true,
             destructive: false,
+            safety_kill_switch: false,
         },
         ServiceToolDef {
             name: "owo_hardware_vial_get_protocol_version".into(),
@@ -622,6 +628,7 @@ pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
             }),
             read_only: true,
             destructive: false,
+            safety_kill_switch: false,
         },
         ServiceToolDef {
             name: "owo_hardware_vial_get_layer_count".into(),
@@ -633,6 +640,7 @@ pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
             }),
             read_only: true,
             destructive: false,
+            safety_kill_switch: false,
         },
         ServiceToolDef {
             name: "owo_hardware_vial_get_keymap".into(),
@@ -650,6 +658,7 @@ pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
             }),
             read_only: true,
             destructive: false,
+            safety_kill_switch: false,
         },
         ServiceToolDef {
             name: "owo_hardware_vial_get_macro_buffer".into(),
@@ -664,6 +673,7 @@ pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
             }),
             read_only: true,
             destructive: false,
+            safety_kill_switch: false,
         },
         ServiceToolDef {
             name: "owo_hardware_vial_set_keymap".into(),
@@ -681,6 +691,7 @@ pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
             }),
             read_only: false,
             destructive: false,
+            safety_kill_switch: false,
         },
         ServiceToolDef {
             name: "owo_hardware_vial_set_macro_buffer".into(),
@@ -700,6 +711,7 @@ pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
             }),
             read_only: false,
             destructive: false,
+            safety_kill_switch: false,
         },
         ServiceToolDef {
             name: "owo_hardware_vial_reset_eeprom".into(),
@@ -714,6 +726,7 @@ pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
             }),
             read_only: false,
             destructive: false,
+            safety_kill_switch: false,
         },
         ServiceToolDef {
             name: "owo_hardware_system_factory_wipe".into(),
@@ -728,6 +741,7 @@ pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
             }),
             read_only: false,
             destructive: true,
+            safety_kill_switch: false,
         },
         ServiceToolDef {
             name: "owo_hardware_espflash".into(),
@@ -744,6 +758,7 @@ pub fn safe_hardware_tools() -> Vec<ServiceToolDef> {
             }),
             read_only: false,
             destructive: true,
+            safety_kill_switch: false,
         },
     ]
 }

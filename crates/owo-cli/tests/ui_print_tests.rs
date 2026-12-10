@@ -91,6 +91,7 @@ impl FakePrintService {
             input_schema: json!({ "type": "object" }),
             read_only,
             destructive,
+            safety_kill_switch: false,
         }
     }
 }

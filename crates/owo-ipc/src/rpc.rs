@@ -127,6 +127,11 @@ pub struct ServiceToolDef {
     pub read_only: bool,
     #[serde(default)]
     pub destructive: bool,
+    /// Opt-in emergency safety kill-switch (`AllowSafety`): when `true` and non-destructive,
+    /// executes immediately without Pillar 5 approval cards under `read-only` or `prompt-user`
+    /// policy tiers (still denied under `off` and never bypasses hard-denied services/actions).
+    #[serde(default)]
+    pub safety_kill_switch: bool,
 }
 
 /// Result for Service RPC v1 `service/describe`.

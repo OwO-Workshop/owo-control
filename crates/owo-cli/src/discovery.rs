@@ -531,6 +531,42 @@ pub fn is_privileged_hardware_action(action: &str, destructive: bool) -> bool {
         || lower == "vial_reset_eeprom"
 }
 
+/// Returns `true` for canonical emergency safety kill-switch actions (`AllowSafety`) that may
+/// execute immediately without Pillar 5 approval cards under `read-only` or `prompt-user` policy
+/// tiers (`products/owo-room.md` §5).
+#[must_use]
+pub fn is_safety_kill_switch_action(service: &str, action: &str) -> bool {
+    matches!(
+        (service, action),
+        (
+            "room",
+            "stop"
+                | "stop_room"
+                | "kick_peer"
+                | "reject_knock"
+                | "revoke_terminal_share"
+                | "mute_local"
+        )
+    )
+}
+
+/// Resolves whether a tool/command qualifies for the `AllowSafety` kill-switch bypass.
+///
+/// Never grants bypass to `config`, `harness`, or `speak` (strictly bounded by Pillar 2 /
+/// Pillar 5 hard denials) or to destructive / privileged actions.
+#[must_use]
+pub fn is_allowed_safety_kill_switch(
+    service: &str,
+    action: &str,
+    explicit_flag: bool,
+    destructive: bool,
+) -> bool {
+    if destructive || matches!(service, "config" | "harness" | "speak") {
+        return false;
+    }
+    explicit_flag || is_safety_kill_switch_action(service, action)
+}
+
 /// Non-overridable per-service hard denials matching `mcp-policy.schema.json`.
 #[must_use]
 pub fn is_hard_denied(
@@ -541,10 +577,36 @@ pub fn is_hard_denied(
     tier: owo_config::PolicyTier,
     mux_allow_orchestrate: bool,
 ) -> bool {
+    is_hard_denied_with_safety(
+        service,
+        action,
+        read_only,
+        destructive,
+        false,
+        tier,
+        mux_allow_orchestrate,
+    )
+}
+
+/// Non-overridable per-service hard denials matching `mcp-policy.schema.json`, honoring opt-in
+/// `AllowSafety` kill-switches under `PolicyTier::ReadOnly` (still denied under `PolicyTier::Off`
+/// and never bypassing `config`/`harness`/`speak` or per-service hard-denied actions).
+#[must_use]
+pub fn is_hard_denied_with_safety(
+    service: &str,
+    action: &str,
+    read_only: bool,
+    destructive: bool,
+    safety_kill_switch: bool,
+    tier: owo_config::PolicyTier,
+    mux_allow_orchestrate: bool,
+) -> bool {
     if !tier.is_enabled() {
         return true;
     }
-    if matches!(tier, owo_config::PolicyTier::ReadOnly) && !read_only {
+    let allow_safety =
+        is_allowed_safety_kill_switch(service, action, safety_kill_switch, destructive);
+    if matches!(tier, owo_config::PolicyTier::ReadOnly) && !read_only && !allow_safety {
         return true;
     }
 
