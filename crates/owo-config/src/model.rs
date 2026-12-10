@@ -1497,64 +1497,6 @@ impl McpPolicyConfig {
             }
         }
     }
-
-    /// Returns `true` when the user explicitly opted into `deny_pty_descendants = true` for `service`.
-    /// Defaults to `false` (default-open) when unset.
-    #[must_use]
-    pub fn denies_pty_descendants(&self, service: &str) -> bool {
-        match service {
-            "control" => self
-                .services
-                .control
-                .as_ref()
-                .is_some_and(|s| s.deny_pty_descendants),
-            "mux" => self
-                .services
-                .mux
-                .as_ref()
-                .is_some_and(|s| s.deny_pty_descendants),
-            "speak" => self
-                .services
-                .speak
-                .as_ref()
-                .is_some_and(|s| s.deny_pty_descendants),
-            "hardware" => self
-                .services
-                .hardware
-                .as_ref()
-                .is_some_and(|s| s.deny_pty_descendants),
-            "macros" => self
-                .services
-                .macros
-                .as_ref()
-                .is_some_and(|s| s.deny_pty_descendants),
-            "print" => self
-                .services
-                .print
-                .as_ref()
-                .is_some_and(|s| s.deny_pty_descendants),
-            "maker" => self
-                .services
-                .maker
-                .as_ref()
-                .is_some_and(|s| s.deny_pty_descendants),
-            "config" => self
-                .services
-                .config
-                .as_ref()
-                .is_some_and(|s| s.deny_pty_descendants),
-            "harness" => self
-                .services
-                .harness
-                .as_ref()
-                .is_some_and(|s| s.deny_pty_descendants),
-            other => self
-                .services
-                .extra
-                .get(other)
-                .is_some_and(|s| s.deny_pty_descendants),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

@@ -190,7 +190,9 @@ pub fn is_pty_descendant_blocked(
         return denies("control") || target_service.is_some_and(denies);
     }
     if method == "command.invoke" {
-        let svc = target_service.unwrap_or("control");
+        let Some(svc) = target_service else {
+            return false;
+        };
         return denies(svc) || ((svc == "mux" || svc == "control") && denies("control"));
     }
     false
@@ -303,6 +305,19 @@ mod tests {
             Some("mux"),
             Some(&locked_control)
         ));
+        assert!(
+            !is_pty_descendant_blocked(&origin, "command.invoke", None, Some(&locked_control)),
+            "route-level command.invoke with target_service=None defers to handle_command_invoke"
+        );
+        assert!(
+            !is_pty_descendant_blocked(
+                &origin,
+                "command.invoke",
+                Some("print"),
+                Some(&locked_control)
+            ),
+            "control.deny_pty_descendants=true must not block unrelated services like print"
+        );
         assert!(is_pty_descendant_blocked(
             &origin,
             "theme.set",

@@ -530,12 +530,10 @@ fn backup_and_write_default_policy_locked(
     Ok(backup_path)
 }
 
-/// Detects a legacy v1 `mcp-policy.toml` (stale `"off"` or removed v1 keys), backs it up with
-/// `0600` permissions, and migrates it to the default-open (`allow`) policy.
-///
-/// Fails closed on symlinks, foreign UIDs, or insecure permissions; leaves valid or genuinely
-/// corrupt non-legacy files untouched.
-pub fn migrate_legacy_mcp_policy(dir: &Path) -> Result<PolicyMigrationReport, ConfigError> {
+fn rewrite_mcp_policy(
+    dir: &Path,
+    only_if_legacy: bool,
+) -> Result<PolicyMigrationReport, ConfigError> {
     let policy_path = ConfigFile::mcp_policy().path_in(dir);
     match std::fs::symlink_metadata(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -571,7 +569,8 @@ pub fn migrate_legacy_mcp_policy(dir: &Path) -> Result<PolicyMigrationReport, Co
         Err(err) => return Err(err),
     };
 
-    if !is_legacy_v1_mcp_policy(&raw) {
+    let is_legacy = is_legacy_v1_mcp_policy(&raw);
+    if only_if_legacy && !is_legacy {
         return Ok(PolicyMigrationReport {
             migrated: false,
             backup_path: None,
@@ -580,66 +579,38 @@ pub fn migrate_legacy_mcp_policy(dir: &Path) -> Result<PolicyMigrationReport, Co
         });
     }
 
-    let backup_path =
-        backup_and_write_default_policy_locked(dir, &policy_path, &raw, "mcp-policy.toml.v1")?;
-    Ok(PolicyMigrationReport {
-        migrated: true,
-        backup_path: Some(backup_path),
-        policy_path,
-        reason: "migrated legacy v1 mcp-policy.toml to default-open (allow)".into(),
-    })
-}
-
-/// Resets `mcp-policy.toml` to default-open (`allow`), writing a `0600` backup of the existing
-/// file first. Refuses symlinks, foreign UIDs, or insecurely permissioned files.
-pub fn reset_mcp_policy(dir: &Path) -> Result<PolicyMigrationReport, ConfigError> {
-    let policy_path = ConfigFile::mcp_policy().path_in(dir);
-    match std::fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(PolicyMigrationReport {
-                migrated: false,
-                backup_path: None,
-                policy_path,
-                reason: "config directory absent (already default-open)".into(),
-            });
-        }
-        Err(source) => {
-            return Err(ConfigError::Io {
-                path: dir.to_path_buf(),
-                source,
-            });
-        }
-        Ok(_) => crate::fs_sec::verify_dir_permissions(dir)?,
-    }
-
-    let _lock = DirFlock::acquire(dir)?;
-    let (raw, _fp) = match read_secure_string(&policy_path) {
-        Ok(pair) => pair,
-        Err(ConfigError::Io { ref source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            return Ok(PolicyMigrationReport {
-                migrated: false,
-                backup_path: None,
-                policy_path,
-                reason: "mcp-policy.toml absent (already default-open)".into(),
-            });
-        }
-        Err(err) => return Err(err),
-    };
-
-    let stem = if is_legacy_v1_mcp_policy(&raw) {
+    let stem = if is_legacy {
         "mcp-policy.toml.v1"
     } else {
         "mcp-policy.toml"
     };
     let backup_path = backup_and_write_default_policy_locked(dir, &policy_path, &raw, stem)?;
+    let reason = if only_if_legacy {
+        "migrated legacy v1 mcp-policy.toml to default-open (allow)"
+    } else {
+        "reset mcp-policy.toml to default-open (allow)"
+    };
     Ok(PolicyMigrationReport {
         migrated: true,
         backup_path: Some(backup_path),
         policy_path,
-        reason: "reset mcp-policy.toml to default-open (allow)".into(),
+        reason: reason.into(),
     })
+}
+
+/// Detects a legacy v1 `mcp-policy.toml` (stale `"off"` or removed v1 keys), backs it up with
+/// `0600` permissions, and migrates it to the default-open (`allow`) policy.
+///
+/// Fails closed on symlinks, foreign UIDs, or insecure permissions; leaves valid or genuinely
+/// corrupt non-legacy files untouched.
+pub fn migrate_legacy_mcp_policy(dir: &Path) -> Result<PolicyMigrationReport, ConfigError> {
+    rewrite_mcp_policy(dir, true)
+}
+
+/// Resets `mcp-policy.toml` to default-open (`allow`), writing a `0600` backup of the existing
+/// file first. Refuses symlinks, foreign UIDs, or insecurely permissioned files.
+pub fn reset_mcp_policy(dir: &Path) -> Result<PolicyMigrationReport, ConfigError> {
+    rewrite_mcp_policy(dir, false)
 }
 
 /// Self-healing first-run and legacy upgrade helper invoked strictly by the `owo ui` launcher
