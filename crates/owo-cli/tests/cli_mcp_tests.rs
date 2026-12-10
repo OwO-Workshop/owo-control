@@ -230,7 +230,15 @@ fn run_mcp_session(gw: &McpGateway, requests: &[Value]) -> Result<Vec<Value>, Bo
     for line in BufReader::new(Cursor::new(output)).lines() {
         let l = line?;
         if !l.trim().is_empty() {
-            responses.push(serde_json::from_str(&l)?);
+            let parsed: Value = serde_json::from_str(&l)?;
+            // Ignore async kqueue notifications so request/response indexing stays deterministic.
+            if parsed.get("id").is_none()
+                && parsed.get("method").and_then(Value::as_str)
+                    == Some("notifications/tools/list_changed")
+            {
+                continue;
+            }
+            responses.push(parsed);
         }
     }
     Ok(responses)
@@ -304,7 +312,7 @@ redact_arguments = true
         runtime_dir: env.runtime_dir.clone(),
         services_filter: Vec::new(),
         profile: None,
-        watch_kqueue: false,
+        watch_kqueue: true,
     });
 
     let responses = run_mcp_session(
@@ -408,7 +416,7 @@ enabled = false
         runtime_dir: env.runtime_dir.clone(),
         services_filter: vec!["config".into(), "speak".into()],
         profile: None,
-        watch_kqueue: false,
+        watch_kqueue: true,
     });
     let res1 = run_mcp_session(
         &gw_narrow,
@@ -679,7 +687,7 @@ enabled = false
         runtime_dir: env.runtime_dir.clone(),
         services_filter: Vec::new(),
         profile: None,
-        watch_kqueue: false,
+        watch_kqueue: true,
     });
 
     let responses = run_mcp_session(
@@ -946,7 +954,7 @@ enabled = false
         runtime_dir: env.runtime_dir.clone(),
         services_filter: Vec::new(),
         profile: None,
-        watch_kqueue: false,
+        watch_kqueue: true,
     });
 
     let ro_res = run_mcp_session(
@@ -1076,7 +1084,7 @@ enabled = false
         runtime_dir: env.runtime_dir.clone(),
         services_filter: Vec::new(),
         profile: None,
-        watch_kqueue: false,
+        watch_kqueue: true,
     });
 
     // Legacy hotkeys.json and actions.json remain readable with deprecation diagnostics,
@@ -1218,7 +1226,7 @@ enabled = false
         runtime_dir: env.runtime_dir.clone(),
         services_filter: Vec::new(),
         profile: None,
-        watch_kqueue: false,
+        watch_kqueue: true,
     });
 
     let ro_res = run_mcp_session(
@@ -1470,7 +1478,7 @@ dock = true
         runtime_dir: env.runtime_dir.clone(),
         services_filter: Vec::new(),
         profile: None,
-        watch_kqueue: false,
+        watch_kqueue: true,
     });
 
     let replies = run_mcp_session(
@@ -1844,7 +1852,7 @@ enabled = false
         runtime_dir: env.runtime_dir.clone(),
         services_filter: Vec::new(),
         profile: None,
-        watch_kqueue: false,
+        watch_kqueue: true,
     });
 
     let ro_res = run_mcp_session(
@@ -2087,7 +2095,7 @@ enabled = false
         runtime_dir: env.runtime_dir.clone(),
         services_filter: Vec::new(),
         profile: None,
-        watch_kqueue: false,
+        watch_kqueue: true,
     });
 
     let ro_res = run_mcp_session(
@@ -2297,7 +2305,7 @@ enabled = false
             runtime_dir: env.runtime_dir.clone(),
             services_filter: Vec::new(),
             profile: Some(prof.to_string()),
-            watch_kqueue: false,
+            watch_kqueue: true,
         });
         let res = run_mcp_session(
             &gw,
@@ -2542,7 +2550,7 @@ mode = "prompt-user"
         runtime_dir: env.runtime_dir.clone(),
         services_filter: vec!["hardware".into()],
         profile: None,
-        watch_kqueue: false,
+        watch_kqueue: true,
     });
 
     // Agent calls factory_wipe and espflash via MCP: BOTH must stage high-risk cards and NEVER execute!
@@ -2674,7 +2682,7 @@ enabled = false
         runtime_dir: env.runtime_dir.clone(),
         services_filter: Vec::new(),
         profile: None,
-        watch_kqueue: false,
+        watch_kqueue: true,
     });
 
     let responses = run_mcp_session(
@@ -2782,7 +2790,7 @@ fn mcp_read_spec_includes_owo_ctl_v1_protocol_docs() -> Result<(), Box<dyn Error
         runtime_dir: env.runtime_dir.clone(),
         services_filter: vec!["control".into()],
         profile: None,
-        watch_kqueue: false,
+        watch_kqueue: true,
     });
 
     let docs = [
@@ -3111,7 +3119,7 @@ mode = "allow"
         runtime_dir: env.runtime_dir.clone(),
         services_filter: vec!["macros".into()],
         profile: None,
-        watch_kqueue: false,
+        watch_kqueue: true,
     });
 
     // Use a pipe reader so `initialize` can receive `notifications/tools/list_changed` before EOF.
@@ -3467,7 +3475,7 @@ fn room_safety_kill_switches_bypass_read_only_and_prompt_user_in_mcp_and_cli_but
         runtime_dir: env.runtime_dir.clone(),
         services_filter: Vec::new(),
         profile: None,
-        watch_kqueue: false,
+        watch_kqueue: true,
     });
 
     // 1. Under services.room.mode = "read-only":
@@ -3684,7 +3692,7 @@ fn default_open_policy_direct_exec_hot_reload_and_adversarial_fail_closed()
         runtime_dir: env.runtime_dir.clone(),
         services_filter: Vec::new(),
         profile: None,
-        watch_kqueue: false,
+        watch_kqueue: true,
     });
 
     // 1. Absent mcp-policy.toml -> default-open PolicyTier::Allow:
