@@ -149,7 +149,7 @@ fn build_compressed_ui_assets(
     let assets_dir = out_dir.join("ui_assets_z");
     fs::create_dir_all(&assets_dir).map_err(|e| format!("create ui_assets_z dir: {e}"))?;
 
-    let items: [(&str, &str, PathBuf); 6] = [
+    let items: [(&str, &str, PathBuf); 5] = [
         (
             "TOKENS_CSS_Z",
             "tokens_css.zlib",
@@ -175,11 +175,6 @@ fn build_compressed_ui_assets(
             "app_css.zlib",
             manifest_dir.join("assets/app.css"),
         ),
-        (
-            "APP_JS_Z",
-            "app_js.zlib",
-            manifest_dir.join("assets/app.js"),
-        ),
     ];
 
     let mut generated = String::from(
@@ -197,6 +192,32 @@ fn build_compressed_ui_assets(
             raw.len()
         ));
     }
+
+    const APP_JS_PARTS: &[&str] = &[
+        "assets/panels/mux.js",
+        "assets/panels/speak.js",
+        "assets/panels/print.js",
+        "assets/panels/surfaces.js",
+        "assets/app.js",
+    ];
+    let mut app_js_raw = Vec::new();
+    for part in APP_JS_PARTS {
+        let src_path = manifest_dir.join(part);
+        println!("cargo:rerun-if-changed={}", src_path.display());
+        let bytes = fs::read(&src_path).map_err(|e| format!("read {}: {e}", src_path.display()))?;
+        app_js_raw.extend_from_slice(&bytes);
+        if !app_js_raw.ends_with(b"\n") {
+            app_js_raw.push(b'\n');
+        }
+    }
+    let app_js_compressed = compress_zlib(&app_js_raw)?;
+    let app_js_bin_path = assets_dir.join("app_js.zlib");
+    fs::write(&app_js_bin_path, &app_js_compressed)
+        .map_err(|e| format!("write {}: {e}", app_js_bin_path.display()))?;
+    generated.push_str(&format!(
+        "const APP_JS_Z: (usize, &[u8]) = ({}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/ui_assets_z/app_js.zlib\")));\n",
+        app_js_raw.len()
+    ));
 
     const ICON_NAMES: &[&str] = &[
         "owo-line.svg",
