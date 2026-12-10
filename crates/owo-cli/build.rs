@@ -113,28 +113,33 @@ fn build_compressed_spec_docs(spec_root: &Path, out_dir: &Path) -> Result<(), St
     let docs_dir = out_dir.join("spec_docs_z");
     fs::create_dir_all(&docs_dir).map_err(|e| format!("create spec_docs_z dir: {e}"))?;
 
-    let mut generated = String::from(
-        "/// Static allowlist of zlib-compressed `.owo-spec/` docs (zero filesystem/network I/O).\n\
-         const EMBEDDED_SPEC_DOCS: &[(&str, &str, usize, &[u8])] = &[\n",
-    );
+    let mut solid_raw = Vec::new();
+    let mut index_entries = String::new();
 
-    for (idx, key) in SPEC_DOC_KEYS.iter().enumerate() {
+    for key in SPEC_DOC_KEYS {
         let src_path = spec_root.join(key);
         println!("cargo:rerun-if-changed={}", src_path.display());
         let raw = fs::read_to_string(&src_path)
             .map_err(|e| format!("read {}: {e}", src_path.display()))?;
         let title = extract_title(key, &raw);
-        let compressed = compress_zlib(raw.as_bytes())?;
-        let bin_name = format!("doc_{idx}.zlib");
-        let bin_path = docs_dir.join(&bin_name);
-        fs::write(&bin_path, &compressed)
-            .map_err(|e| format!("write {}: {e}", bin_path.display()))?;
-        generated.push_str(&format!(
-            "    ({key:?}, {title:?}, {}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/spec_docs_z/{bin_name}\"))),\n",
-            raw.len()
-        ));
+        let offset = solid_raw.len();
+        let len = raw.len();
+        solid_raw.extend_from_slice(raw.as_bytes());
+        index_entries.push_str(&format!("    ({key:?}, {title:?}, {offset}, {len}),\n"));
     }
-    generated.push_str("];\n");
+
+    let compressed = compress_zlib(&solid_raw)?;
+    let bin_path = docs_dir.join("spec_docs_solid.zlib");
+    fs::write(&bin_path, &compressed).map_err(|e| format!("write {}: {e}", bin_path.display()))?;
+
+    let generated = format!(
+        "/// Solid zlib-compressed `.owo-spec/` doc archive (zero filesystem/network I/O).\n\
+         const EMBEDDED_SPEC_DOCS_SOLID: (usize, &[u8]) = ({}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/spec_docs_z/spec_docs_solid.zlib\")));\n\
+         const EMBEDDED_SPEC_DOCS: &[(&str, &str, usize, usize)] = &[\n\
+         {index_entries}\
+         ];\n",
+        solid_raw.len()
+    );
 
     let rs_path = out_dir.join("embedded_spec_docs.rs");
     fs::write(&rs_path, generated).map_err(|e| format!("write {}: {e}", rs_path.display()))?;
@@ -149,7 +154,7 @@ fn build_compressed_ui_assets(
     let assets_dir = out_dir.join("ui_assets_z");
     fs::create_dir_all(&assets_dir).map_err(|e| format!("create ui_assets_z dir: {e}"))?;
 
-    let items: [(&str, &str, PathBuf); 5] = [
+    let items: [(&str, &str, PathBuf); 6] = [
         (
             "TOKENS_CSS_Z",
             "tokens_css.zlib",
@@ -159,6 +164,11 @@ fn build_compressed_ui_assets(
             "THEMES_CSS_Z",
             "themes_css.zlib",
             spec_root.join("themes/themes.css"),
+        ),
+        (
+            "THEMES_JSON_Z",
+            "themes_json.zlib",
+            spec_root.join("themes/themes.json"),
         ),
         (
             "OWO_UI_CSS_Z",

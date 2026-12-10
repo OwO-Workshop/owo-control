@@ -9,9 +9,11 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
-    CtlServerSession, CtlUnixListener, Envelope, HelloSnapshot, PeerAuthPolicy, PeerRole,
-    RegisterParams, RegisterResult, RiskTier, ServerConfig, StateDeltaParams, StateEntry,
-    StatePublishParams, StateWatchResult, SummaryState, ThemePreset, is_valid_approval_id,
+    CAPABILITY_LIFECYCLE, CtlServerSession, CtlUnixListener, Envelope, HelloSnapshot,
+    LifecycleCloseWindowsResult, LifecycleQuitResult, PeerAuthPolicy, PeerRole, RegisterParams,
+    RegisterResult, RiskTier, ServerConfig, StateDeltaParams, StateEntry, StatePublishParams,
+    StateWatchResult, SummaryState, ThemePreset, UpdateDrainResult, UpdatePrepareResult,
+    is_valid_approval_id,
 };
 use owo_hw_broker::{
     BrokerError, BrokerExitReason, BrokerServerConfig, BuddyMirrorState, HardwareBroker,
@@ -569,6 +571,199 @@ fn approval_scan_cap_is_256_and_uses_canonical_owo_ctl_approval_ids()
         &mut consumed,
         false,
     )?;
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+fn accept_broker_bridge_session(
+    listener: &CtlUnixListener,
+) -> Result<
+    (
+        CtlServerSession<std::os::unix::net::UnixStream>,
+        owo_ctl::HelloParams,
+        RegisterParams,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let (stream, peer) = listener.accept_verified()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let mut session = CtlServerSession::new(stream, peer);
+
+    let hello = session.accept_hello(
+        &ServerConfig::default(),
+        "ses_0123456789abcdef".into(),
+        HelloSnapshot {
+            theme_preset: ThemePreset::OwoBrass,
+            config_rev: 1,
+        },
+    )?;
+
+    let Envelope::Req { id, method, params } = session.recv_envelope()? else {
+        return Err("expected register request".into());
+    };
+    assert_eq!(method, "register");
+    let reg: RegisterParams = serde_json::from_value(Value::Object(params))?;
+    let Value::Object(reg_res_map) = serde_json::to_value(RegisterResult {
+        registered: true,
+        service_id: "hardware".into(),
+        registry_rev: 1,
+    })?
+    else {
+        return Err("register result not object".into());
+    };
+    session.send_response_ok(id, reg_res_map)?;
+
+    let mut pub_ok = Map::new();
+    pub_ok.insert("published".into(), Value::Bool(true));
+    for _ in 0..2 {
+        let Envelope::Req { id, method, .. } = session.recv_envelope()? else {
+            return Err("expected state.publish request".into());
+        };
+        assert_eq!(method, "state.publish");
+        session.send_response_ok(id, pub_ok.clone())?;
+    }
+    let Envelope::Req { id, method, .. } = session.recv_envelope()? else {
+        return Err("expected state.watch request".into());
+    };
+    assert_eq!(method, "state.watch");
+    let Value::Object(watch_res_map) = serde_json::to_value(StateWatchResult {
+        subscribed: true,
+        snapshot: Vec::new(),
+    })?
+    else {
+        return Err("watch result not object".into());
+    };
+    session.send_response_ok(id, watch_res_map)?;
+    Ok((session, hello, reg))
+}
+
+#[test]
+fn hw_broker_advertises_lifecycle_and_handles_prepare_and_quit_ack_before_exit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = short_test_dir("lifeq")?;
+    let owod_sock = root.join("owod.sock");
+    let broker_sock = root.join("broker.sock");
+    let listener = CtlUnixListener::bind(&owod_sock)?;
+
+    let broker = Arc::new(HardwareBroker::with_vial(
+        RecordingTerminalTransport::new(true),
+        MockVialHidTransport::default(),
+        Duration::from_millis(500),
+        None,
+    ));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let server_cfg = BrokerServerConfig::new(broker_sock, None)
+        .with_owod_socket(Some(owod_sock))
+        .with_owod_peer_policy(PeerAuthPolicy::default());
+
+    let broker_bg = Arc::clone(&broker);
+    let shutdown_bg = Arc::clone(&shutdown);
+    let broker_thread =
+        thread::spawn(move || serve_broker_until(&server_cfg, broker_bg, shutdown_bg));
+
+    let (mut session, hello, reg) = accept_broker_bridge_session(&listener)?;
+    assert!(
+        hello.capabilities.iter().any(|c| c == CAPABILITY_LIFECYCLE),
+        "hello must advertise 'lifecycle' capability: {:?}",
+        hello.capabilities
+    );
+    assert!(
+        reg.capabilities.iter().any(|c| c == CAPABILITY_LIFECYCLE),
+        "register must advertise 'lifecycle' capability: {:?}",
+        reg.capabilities
+    );
+
+    let mut prep_params = Map::new();
+    prep_params.insert("target_version".into(), Value::String("0.4.0".into()));
+    let prep_id = session.send_request("update.prepare", prep_params)?;
+    let Envelope::ResOk { id, result } = session.recv_envelope()? else {
+        return Err("expected ResOk for update.prepare".into());
+    };
+    assert_eq!(id, prep_id);
+    let prep_res: UpdatePrepareResult = serde_json::from_value(Value::Object(result))?;
+    assert!(prep_res.ready);
+
+    let mut close_params = Map::new();
+    close_params.insert("all".into(), Value::Bool(true));
+    let close_id = session.send_request("lifecycle.close_windows", close_params)?;
+    let Envelope::ResOk { id, result } = session.recv_envelope()? else {
+        return Err("expected ResOk for lifecycle.close_windows".into());
+    };
+    assert_eq!(id, close_id);
+    let close_res: LifecycleCloseWindowsResult = serde_json::from_value(Value::Object(result))?;
+    assert_eq!(close_res.closed_count, 0);
+
+    let mut quit_params = Map::new();
+    quit_params.insert("reason".into(), Value::String("component.stop".into()));
+    quit_params.insert("deadline_ms".into(), Value::from(2_000));
+    let quit_id = session.send_request("lifecycle.quit", quit_params)?;
+    let Envelope::ResOk { id, result } = session.recv_envelope()? else {
+        return Err("expected ResOk for lifecycle.quit".into());
+    };
+    assert_eq!(id, quit_id);
+    let quit_res: LifecycleQuitResult = serde_json::from_value(Value::Object(result))?;
+    quit_res.validate()?;
+    assert!(quit_res.accepted);
+    assert!(quit_res.exiting);
+
+    let exit_reason = broker_thread
+        .join()
+        .map_err(|_| "broker thread panicked")??;
+    assert_eq!(exit_reason, BrokerExitReason::ShutdownRequested);
+    assert!(shutdown.load(Ordering::Acquire));
+    assert!(!broker.presence_snapshot()?.terminal_connected);
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn hw_broker_update_drain_flushes_ack_before_exit_and_disconnects_transports()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = short_test_dir("lifed")?;
+    let owod_sock = root.join("owod.sock");
+    let broker_sock = root.join("broker.sock");
+    let listener = CtlUnixListener::bind(&owod_sock)?;
+
+    let broker = Arc::new(HardwareBroker::with_vial(
+        RecordingTerminalTransport::new(true),
+        MockVialHidTransport::default(),
+        Duration::from_millis(500),
+        None,
+    ));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let server_cfg = BrokerServerConfig::new(broker_sock, None)
+        .with_owod_socket(Some(owod_sock))
+        .with_owod_peer_policy(PeerAuthPolicy::default());
+
+    let broker_bg = Arc::clone(&broker);
+    let shutdown_bg = Arc::clone(&shutdown);
+    let broker_thread =
+        thread::spawn(move || serve_broker_until(&server_cfg, broker_bg, shutdown_bg));
+
+    let (mut session, _hello, _reg) = accept_broker_bridge_session(&listener)?;
+
+    let mut drain_params = Map::new();
+    drain_params.insert("target_version".into(), Value::String("0.4.0".into()));
+    drain_params.insert("deadline_ms".into(), Value::from(2_000));
+    let drain_id = session.send_request("update.drain", drain_params)?;
+    let Envelope::ResOk { id, result } = session.recv_envelope()? else {
+        return Err("expected ResOk for update.drain".into());
+    };
+    assert_eq!(id, drain_id);
+    let drain_res: UpdateDrainResult = serde_json::from_value(Value::Object(result))?;
+    assert!(drain_res.ready);
+    assert_eq!(drain_res.flushed, Some(true));
+    assert_eq!(drain_res.exiting, Some(true));
+
+    let exit_reason = broker_thread
+        .join()
+        .map_err(|_| "broker thread panicked")??;
+    assert_eq!(exit_reason, BrokerExitReason::ShutdownRequested);
+    assert!(shutdown.load(Ordering::Acquire));
+    assert!(!broker.presence_snapshot()?.terminal_connected);
 
     let _ = fs::remove_dir_all(&root);
     Ok(())

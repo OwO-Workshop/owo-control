@@ -110,6 +110,9 @@ pub trait VialHidTransport: Send {
 
     /// Sends one Raw HID output report and waits up to `timeout` for the matching input report.
     fn transact(&mut self, request: &[u8], timeout: Duration) -> Result<Vec<u8>, BrokerError>;
+
+    /// Releases any open HID handles during graceful shutdown.
+    fn disconnect(&mut self) {}
 }
 
 /// Sends a bounded 32-byte VIA/Vial report and validates response length and command echo.

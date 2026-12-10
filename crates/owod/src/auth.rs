@@ -176,7 +176,15 @@ pub fn is_pty_descendant_blocked(
     let denies = |svc: &str| policy.is_none_or(|p| p.denies_pty_descendants(svc));
     if matches!(
         method,
-        "register" | "theme.set" | "update.apply" | "update.drain" | "update.prepare"
+        "register"
+            | "theme.set"
+            | "update.apply"
+            | "update.drain"
+            | "update.prepare"
+            | "component.start"
+            | "component.stop"
+            | "component.restart"
+            | "ui.close"
     ) {
         return denies("control");
     }

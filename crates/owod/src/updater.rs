@@ -14,7 +14,7 @@ use owo_ctl::{
     CallerOrigin, ErrorCode, ErrorObject, HubDrainingParams, HubDrainingReason, HubHandoffMode,
     ReadinessState, UpdateApplyOutcome, UpdateApplyParams, UpdateApplyResult,
     UpdateApplyServiceResult, UpdateChannel, UpdateCheckMode, UpdateCheckParams, UpdateCheckResult,
-    UpdateServiceDiff, UpdateSource, UpdateStatusResult,
+    UpdateDrainResult, UpdatePrepareResult, UpdateServiceDiff, UpdateSource, UpdateStatusResult,
 };
 
 use crate::approvals::csprng_hex_16;
@@ -387,6 +387,245 @@ impl UpdateOrchestrator {
             },
         }
     }
+
+    /// Executes live peer orchestration for `update.apply`:
+    /// `update.prepare` (refusing busy unless `force`) -> `update.drain` -> atomic artifact swap
+    /// -> relaunch -> post-relaunch `health.get` verification (with automatic rollback on health
+    /// failure).
+    pub fn execute_live_apply<D: UpdatePeerDriver>(
+        &mut self,
+        inventory: &mut UpdateInventory,
+        params: &UpdateApplyParams,
+        caller_origin: &CallerOrigin,
+        has_verified_approval_token: bool,
+        deny_pty_descendants: bool,
+        driver: &mut D,
+    ) -> Result<(UpdateApplyResult, bool), ErrorObject> {
+        let dry_run = params.dry_run.unwrap_or(false);
+        if dry_run {
+            return self.plan_and_evaluate_apply(
+                inventory,
+                params,
+                caller_origin,
+                has_verified_approval_token,
+                deny_pty_descendants,
+            );
+        }
+        let force = params.force.unwrap_or(false);
+        if *caller_origin == CallerOrigin::PtyDescendant && deny_pty_descendants {
+            return Err(ErrorObject::new(
+                ErrorCode::PtyAncestryDenied,
+                "PTY descendants are blocked from update.apply.",
+            ));
+        }
+        if !has_verified_approval_token {
+            return Err(ErrorObject::new(
+                ErrorCode::ApprovalRequired,
+                "update.apply requires a verified single-use Micro-Approval Card token.",
+            ));
+        }
+
+        self.state = UpdateMachineState::Preparing;
+        let requested: Vec<String> = match &params.components {
+            Some(list) if !list.is_empty() => list.clone(),
+            _ => inventory
+                .list(None)
+                .into_iter()
+                .map(|c| c.service_id)
+                .collect(),
+        };
+        let order = sort_update_order(&requested);
+        let plan_id = format!("upd_{}", csprng_hex_16());
+        let mut results = Vec::with_capacity(order.len());
+        let mut self_drain = false;
+
+        for svc in &order {
+            let record = inventory.get(svc);
+            let current_ver = record
+                .map(|r| r.installed_version.clone())
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+            let target_ver = record
+                .and_then(|r| r.available_version.clone())
+                .unwrap_or_else(|| current_ver.clone());
+
+            if svc == "owod" {
+                self_drain = true;
+                results.push(UpdateApplyServiceResult {
+                    service_id: svc.clone(),
+                    from_version: current_ver.clone(),
+                    to_version: target_ver.clone(),
+                    outcome: if current_ver == target_ver {
+                        UpdateApplyOutcome::Skipped
+                    } else {
+                        UpdateApplyOutcome::Updated
+                    },
+                    rolled_back: Some(false),
+                    verified_sha256: None,
+                    reason: None,
+                });
+                continue;
+            }
+
+            // 1. Live `update.prepare` check (refuse busy unless `force`).
+            self.state = UpdateMachineState::Preparing;
+            let prep = match driver.prepare_peer(svc, &target_ver, force) {
+                Ok(p) => p,
+                Err(reason) => {
+                    results.push(UpdateApplyServiceResult {
+                        service_id: svc.clone(),
+                        from_version: current_ver,
+                        to_version: target_ver,
+                        outcome: UpdateApplyOutcome::Failed,
+                        rolled_back: Some(false),
+                        verified_sha256: None,
+                        reason: Some(reason),
+                    });
+                    continue;
+                }
+            };
+            if !prep.ready && !force {
+                results.push(UpdateApplyServiceResult {
+                    service_id: svc.clone(),
+                    from_version: current_ver,
+                    to_version: target_ver,
+                    outcome: UpdateApplyOutcome::RefusedBusy,
+                    rolled_back: Some(false),
+                    verified_sha256: None,
+                    reason: prep.busy_reason.or_else(|| Some("service is busy".into())),
+                });
+                continue;
+            }
+
+            if current_ver == target_ver && driver.staged_swap_paths(svc).is_none() {
+                results.push(UpdateApplyServiceResult {
+                    service_id: svc.clone(),
+                    from_version: current_ver,
+                    to_version: target_ver,
+                    outcome: UpdateApplyOutcome::Skipped,
+                    rolled_back: Some(false),
+                    verified_sha256: None,
+                    reason: None,
+                });
+                continue;
+            }
+
+            // 2. Live `update.drain`
+            self.state = UpdateMachineState::Draining;
+            if let Err(reason) = driver.drain_peer(svc, &target_ver) {
+                results.push(UpdateApplyServiceResult {
+                    service_id: svc.clone(),
+                    from_version: current_ver,
+                    to_version: target_ver,
+                    outcome: UpdateApplyOutcome::Failed,
+                    rolled_back: Some(false),
+                    verified_sha256: None,
+                    reason: Some(reason),
+                });
+                continue;
+            }
+
+            // 3. Atomic artifact swap + 4. Relaunch + 5. Post-relaunch `health.get` verification
+            self.state = UpdateMachineState::Swapping;
+            let swap_result =
+                if let Some((target_path, staged_path)) = driver.staged_swap_paths(svc) {
+                    atomic_swap_with_rollback(&target_path, &staged_path, |_| {
+                        self.state = UpdateMachineState::HealthVerify;
+                        driver.relaunch_peer(svc).is_ok() && driver.verify_health(svc)
+                    })
+                } else {
+                    self.state = UpdateMachineState::HealthVerify;
+                    if driver.relaunch_peer(svc).is_ok() && driver.verify_health(svc) {
+                        Ok(SwapOutcome {
+                            outcome: UpdateApplyOutcome::Updated,
+                            rolled_back: false,
+                            reason: None,
+                        })
+                    } else {
+                        Ok(SwapOutcome {
+                            outcome: UpdateApplyOutcome::RolledBack,
+                            rolled_back: true,
+                            reason: Some(
+                                "post-relaunch health.get verification failed; rolled back".into(),
+                            ),
+                        })
+                    }
+                };
+
+            match swap_result {
+                Ok(swap) => {
+                    if swap.rolled_back {
+                        self.state = UpdateMachineState::RollingBack;
+                        let _ = driver.relaunch_peer(svc);
+                    } else if swap.outcome == UpdateApplyOutcome::Updated {
+                        inventory.upsert_registered(svc, &target_ver);
+                    }
+                    results.push(UpdateApplyServiceResult {
+                        service_id: svc.clone(),
+                        from_version: current_ver,
+                        to_version: target_ver,
+                        outcome: swap.outcome,
+                        rolled_back: Some(swap.rolled_back),
+                        verified_sha256: None,
+                        reason: swap.reason,
+                    });
+                }
+                Err(reason) => {
+                    results.push(UpdateApplyServiceResult {
+                        service_id: svc.clone(),
+                        from_version: current_ver,
+                        to_version: target_ver,
+                        outcome: UpdateApplyOutcome::Failed,
+                        rolled_back: Some(false),
+                        verified_sha256: None,
+                        reason: Some(reason),
+                    });
+                }
+            }
+        }
+
+        self.state = if self_drain {
+            UpdateMachineState::Draining
+        } else {
+            UpdateMachineState::Committed
+        };
+
+        Ok((
+            UpdateApplyResult {
+                plan_id,
+                dry_run: false,
+                order,
+                results,
+            },
+            self_drain,
+        ))
+    }
+}
+
+/// Live peer orchestration seam for `UpdateOrchestrator::execute_live_apply`.
+pub trait UpdatePeerDriver {
+    /// Sends `update.prepare` to `service_id` and returns its readiness reply.
+    fn prepare_peer(
+        &mut self,
+        service_id: &str,
+        target_version: &str,
+        force: bool,
+    ) -> Result<UpdatePrepareResult, String>;
+
+    /// Sends `update.drain` to `service_id` and waits for graceful drain/exit.
+    fn drain_peer(
+        &mut self,
+        service_id: &str,
+        target_version: &str,
+    ) -> Result<UpdateDrainResult, String>;
+
+    /// Optional `(target_path, verified_staged_artifact_path)` for atomic `rename(2)` swap.
+    fn staged_swap_paths(&self, service_id: &str) -> Option<(PathBuf, PathBuf)>;
+
+    /// Relaunches `service_id` (`component.start` / `launchctl kickstart -k` / `open -g -a`).
+    fn relaunch_peer(&mut self, service_id: &str) -> Result<(), String>;
+
+    /// Verifies post-relaunch health (`health.get`) for `service_id`.
+    fn verify_health(&mut self, service_id: &str) -> bool;
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@
 //! - Handles forwarded `command.invoke` requests from `owod`
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -15,12 +16,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    AbilityManifest, BackoffConfig, ClientIdentity, CommandInvokeParams, CommandSpec, CtlClient,
-    CtlError, Envelope, ErrorCode, ErrorObject, HelloParams, LogLevel, MAX_FRAME_BYTES,
-    MAX_SUN_PATH_BYTES, MIN_PROTOCOL_VERSION, OwoLogger, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PeerAuthPolicy, PeerRole, PollInterest, ReconnectMachine, RegisterParams, RiskTier,
-    StateDeltaParams, StateEntry, StatePublishParams, StateWatchParams, StateWatchResult,
-    SummaryState, SurfaceSpec, read_frame, wait_ready, write_frame,
+    AbilityManifest, BackoffConfig, CAPABILITY_LIFECYCLE, ClientIdentity, CommandInvokeParams,
+    CommandSpec, CtlClient, CtlError, Envelope, ErrorCode, ErrorObject, HelloParams,
+    LifecycleCloseWindowsParams, LifecycleCloseWindowsResult, LifecycleQuitParams,
+    LifecycleQuitResult, LogLevel, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES, MIN_PROTOCOL_VERSION,
+    OwoLogger, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, PollInterest,
+    ReconnectMachine, RegisterParams, RiskTier, StateDeltaParams, StateEntry, StatePublishParams,
+    StateWatchParams, StateWatchResult, SummaryState, SurfaceSpec, UpdateDrainParams,
+    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, read_frame, wait_ready,
+    write_frame,
 };
 use serde_json::{Map, Value};
 
@@ -383,6 +387,7 @@ fn run_single_session<T: HardwareTransport, H: VialHidTransport>(
             "command.invoke".into(),
             "state.publish".into(),
             "state.watch".into(),
+            CAPABILITY_LIFECYCLE.into(),
         ],
     };
     client.handshake(&hello)?;
@@ -402,6 +407,7 @@ fn run_single_session<T: HardwareTransport, H: VialHidTransport>(
             "command.invoke".into(),
             "state.publish".into(),
             "state.watch".into(),
+            CAPABILITY_LIFECYCLE.into(),
         ],
         abilities: hardware_ability_manifest(),
     };
@@ -512,8 +518,8 @@ fn run_single_session<T: HardwareTransport, H: VialHidTransport>(
                     break;
                 }
             }
-            Envelope::Req { id, method, params } => {
-                if method == "command.invoke" {
+            Envelope::Req { id, method, params } => match method.as_str() {
+                "command.invoke" => {
                     let reply = handle_forwarded_invoke(broker, id, params);
                     write_frame(&mut stream, &reply, max_frame_bytes)?;
                     if let Ok(current_viewer) = broker.viewer_state_snapshot()
@@ -529,7 +535,36 @@ fn run_single_session<T: HardwareTransport, H: VialHidTransport>(
                         write_frame(&mut stream, &notify, max_frame_bytes)?;
                         last_viewer_state = Some(current_viewer);
                     }
-                } else {
+                }
+                "update.prepare" => {
+                    let reply = handle_update_prepare(id, params);
+                    write_frame(&mut stream, &reply, max_frame_bytes)?;
+                }
+                "update.drain" => {
+                    let (reply, should_exit) = handle_update_drain(id, params);
+                    write_frame(&mut stream, &reply, max_frame_bytes)?;
+                    let _ = stream.flush();
+                    if should_exit {
+                        shutdown.store(true, Ordering::Release);
+                        teardown_broker_transports(broker);
+                        break;
+                    }
+                }
+                "lifecycle.quit" => {
+                    let (reply, should_exit) = handle_lifecycle_quit(id, params);
+                    write_frame(&mut stream, &reply, max_frame_bytes)?;
+                    let _ = stream.flush();
+                    if should_exit {
+                        shutdown.store(true, Ordering::Release);
+                        teardown_broker_transports(broker);
+                        break;
+                    }
+                }
+                "lifecycle.close_windows" => {
+                    let reply = handle_lifecycle_close_windows(id, params);
+                    write_frame(&mut stream, &reply, max_frame_bytes)?;
+                }
+                _ => {
                     let reply = Envelope::ResErr {
                         id,
                         error: ErrorObject::new(
@@ -539,12 +574,172 @@ fn run_single_session<T: HardwareTransport, H: VialHidTransport>(
                     };
                     write_frame(&mut stream, &reply, max_frame_bytes)?;
                 }
-            }
+            },
             _ => {}
         }
     }
 
     Ok(())
+}
+
+fn teardown_broker_transports<T: HardwareTransport, H: VialHidTransport>(
+    broker: &HardwareBroker<T, H>,
+) {
+    if let Ok(mut guard) = broker.transport.lock() {
+        guard.disconnect();
+    }
+    if let Ok(mut guard) = broker.vial.lock() {
+        guard.disconnect();
+    }
+}
+
+fn handle_update_prepare(req_id: u64, params: Map<String, Value>) -> Envelope {
+    let parsed: UpdatePrepareParams = match serde_json::from_value(Value::Object(params)) {
+        Ok(p) => p,
+        Err(err) => {
+            return Envelope::ResErr {
+                id: req_id,
+                error: ErrorObject::new(
+                    ErrorCode::InvalidParams,
+                    format!("invalid update.prepare params: {err}"),
+                ),
+            };
+        }
+    };
+    if let Err(err) = parsed.validate() {
+        return Envelope::ResErr {
+            id: req_id,
+            error: err.to_error_object(),
+        };
+    }
+    let res = UpdatePrepareResult {
+        ready: true,
+        busy_reason: None,
+        retry_after_ms: None,
+    };
+    match serialize_params(&res) {
+        Ok(result) => Envelope::ResOk { id: req_id, result },
+        Err(err) => Envelope::ResErr {
+            id: req_id,
+            error: err.to_error_object(),
+        },
+    }
+}
+
+fn handle_update_drain(req_id: u64, params: Map<String, Value>) -> (Envelope, bool) {
+    let parsed: UpdateDrainParams = match serde_json::from_value(Value::Object(params)) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                Envelope::ResErr {
+                    id: req_id,
+                    error: ErrorObject::new(
+                        ErrorCode::InvalidParams,
+                        format!("invalid update.drain params: {err}"),
+                    ),
+                },
+                false,
+            );
+        }
+    };
+    if let Err(err) = parsed.validate() {
+        return (
+            Envelope::ResErr {
+                id: req_id,
+                error: err.to_error_object(),
+            },
+            false,
+        );
+    }
+    let res = UpdateDrainResult {
+        ready: true,
+        flushed: Some(true),
+        exiting: Some(true),
+        busy_reason: None,
+    };
+    match serialize_params(&res) {
+        Ok(result) => (Envelope::ResOk { id: req_id, result }, true),
+        Err(err) => (
+            Envelope::ResErr {
+                id: req_id,
+                error: err.to_error_object(),
+            },
+            false,
+        ),
+    }
+}
+
+fn handle_lifecycle_quit(req_id: u64, params: Map<String, Value>) -> (Envelope, bool) {
+    let parsed: LifecycleQuitParams = match serde_json::from_value(Value::Object(params)) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                Envelope::ResErr {
+                    id: req_id,
+                    error: ErrorObject::new(
+                        ErrorCode::InvalidParams,
+                        format!("invalid lifecycle.quit params: {err}"),
+                    ),
+                },
+                false,
+            );
+        }
+    };
+    if let Err(err) = parsed.validate() {
+        return (
+            Envelope::ResErr {
+                id: req_id,
+                error: err.to_error_object(),
+            },
+            false,
+        );
+    }
+    let res = LifecycleQuitResult {
+        accepted: true,
+        exiting: true,
+    };
+    match serialize_params(&res) {
+        Ok(result) => (Envelope::ResOk { id: req_id, result }, true),
+        Err(err) => (
+            Envelope::ResErr {
+                id: req_id,
+                error: err.to_error_object(),
+            },
+            false,
+        ),
+    }
+}
+
+fn handle_lifecycle_close_windows(req_id: u64, params: Map<String, Value>) -> Envelope {
+    let parsed: LifecycleCloseWindowsParams = match serde_json::from_value(Value::Object(params)) {
+        Ok(p) => p,
+        Err(err) => {
+            return Envelope::ResErr {
+                id: req_id,
+                error: ErrorObject::new(
+                    ErrorCode::InvalidParams,
+                    format!("invalid lifecycle.close_windows params: {err}"),
+                ),
+            };
+        }
+    };
+    if let Err(err) = parsed.validate() {
+        return Envelope::ResErr {
+            id: req_id,
+            error: err.to_error_object(),
+        };
+    }
+    let res = LifecycleCloseWindowsResult {
+        closed_count: 0,
+        hidden: Some(false),
+    };
+    match serialize_params(&res) {
+        Ok(result) => Envelope::ResOk { id: req_id, result },
+        Err(err) => Envelope::ResErr {
+            id: req_id,
+            error: err.to_error_object(),
+        },
+    }
 }
 
 fn handle_forwarded_invoke<T: HardwareTransport, H: VialHidTransport>(

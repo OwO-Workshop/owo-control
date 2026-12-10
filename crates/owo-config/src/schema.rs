@@ -11,43 +11,51 @@ use crate::model::{MuxApps, validate_mux_app_preset};
 use crate::paths::{ConfigFile, CoreConfigFile, is_reserved_core_name, is_valid_component_id};
 use crate::secrets::{scan_json_for_secrets, scan_raw_text_for_secrets};
 
-/// Core schemas embedded directly in `owo-config`.
-const OWO_SCHEMA_JSON: &str = include_str!("../../../.owo-spec/schemas/v1/owo.schema.json");
-const MCP_POLICY_SCHEMA_JSON: &str =
-    include_str!("../../../.owo-spec/schemas/v1/mcp-policy.schema.json");
-const COMPONENT_MANIFEST_SCHEMA_JSON: &str =
-    include_str!("../../../.owo-spec/schemas/v1/component-manifest.schema.json");
+/// Core schemas embedded directly in `owo-config` (minified at build time by `build.rs`).
+const OWO_SCHEMA_JSON: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/schemas_min/owo.schema.json"));
+const MCP_POLICY_SCHEMA_JSON: &str = include_str!(concat!(
+    env!("OUT_DIR"),
+    "/schemas_min/mcp-policy.schema.json"
+));
+const COMPONENT_MANIFEST_SCHEMA_JSON: &str = include_str!(concat!(
+    env!("OUT_DIR"),
+    "/schemas_min/component-manifest.schema.json"
+));
 
 /// Built-in offline fallback schemas for migration compatibility when a drop-in manifest is not
 /// yet installed on disk. Dynamic schemas registered from validated drop-in manifests always win.
 const BUILTIN_FALLBACK_SCHEMAS: &[(&str, &str)] = &[
     (
         "mux",
-        include_str!("../../../.owo-spec/schemas/v1/mux.schema.json"),
+        include_str!(concat!(env!("OUT_DIR"), "/schemas_min/mux.schema.json")),
     ),
     (
         "speak",
-        include_str!("../../../.owo-spec/schemas/v1/speak.schema.json"),
+        include_str!(concat!(env!("OUT_DIR"), "/schemas_min/speak.schema.json")),
     ),
     (
         "hardware",
-        include_str!("../../../.owo-spec/schemas/v1/hardware.schema.json"),
+        include_str!(concat!(
+            env!("OUT_DIR"),
+            "/schemas_min/hardware.schema.json"
+        )),
     ),
     (
         "macros",
-        include_str!("../../../.owo-spec/schemas/v1/macros.schema.json"),
+        include_str!(concat!(env!("OUT_DIR"), "/schemas_min/macros.schema.json")),
     ),
     (
         "print",
-        include_str!("../../../.owo-spec/schemas/v1/print.schema.json"),
+        include_str!(concat!(env!("OUT_DIR"), "/schemas_min/print.schema.json")),
     ),
     (
         "maker",
-        include_str!("../../../.owo-spec/schemas/v1/maker.schema.json"),
+        include_str!(concat!(env!("OUT_DIR"), "/schemas_min/maker.schema.json")),
     ),
     (
         "harness",
-        include_str!("../../../.owo-spec/schemas/v1/harness.schema.json"),
+        include_str!(concat!(env!("OUT_DIR"), "/schemas_min/harness.schema.json")),
     ),
 ];
 

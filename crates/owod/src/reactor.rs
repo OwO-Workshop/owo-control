@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 use crate::audit::{ApprovalState, AuditLog, enforce_no_secrets};
 use crate::auth::PeerAuthCache;
 use crate::launchd::{ManagedSocket, open_vnode_watch_dir, set_nonblock_cloexec};
+use crate::lifecycle::{PendingComponentOp, PendingUiClose, PendingUpdateApply};
 use crate::limits::{EnqueueOutcome, EventCoalesceKey, OutboundLanes, PeerRateLimiter};
 use crate::router::{HubRouter, PendingForward, PendingForwards, RouteAction};
 use crate::state::{ConnId, now_unix_ms};
@@ -82,7 +83,7 @@ impl ReactorConfig {
 /// Handle allowing tests or callers to trigger a clean `kqueue` shutdown without OS signals.
 #[derive(Clone)]
 pub struct ShutdownHandle {
-    kq: Arc<OwnedFd>,
+    pub(crate) kq: Arc<OwnedFd>,
 }
 
 impl ShutdownHandle {
@@ -201,7 +202,7 @@ impl Drop for WorkerPool {
     }
 }
 
-struct PeerConn {
+pub(crate) struct PeerConn {
     stream: UnixStream,
     peer: VerifiedPeer,
     origin: CallerOrigin,
@@ -217,8 +218,8 @@ struct PeerConn {
     write_armed: bool,
     rate_limiter: PeerRateLimiter,
     next_daemon_req_id: u64,
-    inflight_from_peer: usize,
-    inflight_to_peer: usize,
+    pub(crate) inflight_from_peer: usize,
+    pub(crate) inflight_to_peer: usize,
     connected_at: Instant,
     last_activity: Instant,
     last_ping_sent: Option<Instant>,
@@ -255,7 +256,7 @@ impl PeerConn {
         }
     }
 
-    fn alloc_daemon_req_id(&mut self) -> u64 {
+    pub(crate) fn alloc_daemon_req_id(&mut self) -> u64 {
         let id = self.next_daemon_req_id;
         self.next_daemon_req_id = self.next_daemon_req_id.saturating_add(2);
         id
@@ -266,22 +267,25 @@ impl PeerConn {
 pub struct OwodReactor {
     // Declared BEFORE `kq` so Rust drops (joins) all worker threads before closing `kq`.
     workers: WorkerPool,
-    kq: Arc<OwnedFd>,
+    pub(crate) kq: Arc<OwnedFd>,
     ctl_sock: ManagedSocket,
     ui_sock: Option<ManagedSocket>,
     _vnode_dir_fd: Option<OwnedFd>,
     _manifest_vnode_fds: Vec<OwnedFd>,
     manifest_vnode_fd_set: HashSet<RawFd>,
     config: ReactorConfig,
-    router: HubRouter,
+    pub(crate) router: HubRouter,
     auth_cache: PeerAuthCache,
-    ui_ctx: OwodUiContext,
-    loopback: Option<LazyLoopbackSession>,
+    pub(crate) ui_ctx: OwodUiContext,
+    pub(crate) loopback: Option<LazyLoopbackSession>,
     active_ui_sessions: Arc<AtomicUsize>,
-    peers: HashMap<ConnId, PeerConn>,
+    pub(crate) peers: HashMap<ConnId, PeerConn>,
     fd_to_conn: HashMap<RawFd, ConnId>,
     pid_to_conns: HashMap<i32, Vec<ConnId>>,
     pending_forwards: PendingForwards,
+    pub(crate) pending_component_ops: Vec<PendingComponentOp>,
+    pub(crate) pending_ui_closes: Vec<PendingUiClose>,
+    pub(crate) pending_updates: Vec<PendingUpdateApply>,
     next_conn_id: ConnId,
     idle_timer_armed: bool,
     tick_timer_armed: bool,
@@ -447,6 +451,9 @@ impl OwodReactor {
             fd_to_conn: HashMap::new(),
             pid_to_conns: HashMap::new(),
             pending_forwards: PendingForwards::default(),
+            pending_component_ops: Vec::new(),
+            pending_ui_closes: Vec::new(),
+            pending_updates: Vec::new(),
             next_conn_id: 1,
             idle_timer_armed: false,
             tick_timer_armed: false,
@@ -637,11 +644,13 @@ impl OwodReactor {
     }
 
     fn handle_proc_exit(&mut self, pid: i32) {
+        let now = Instant::now();
         if let Some(conn_ids) = self.pid_to_conns.remove(&pid) {
             for conn_id in conn_ids {
                 self.close_peer(conn_id);
             }
         }
+        self.on_lifecycle_proc_exit(pid, now);
     }
 
     fn handle_readable(&mut self, fd: RawFd, now: Instant) {
@@ -782,7 +791,7 @@ impl OwodReactor {
         }
     }
 
-    fn close_loopback(&mut self) {
+    pub(crate) fn close_loopback(&mut self) {
         if let Some(lb) = self.loopback.take() {
             let _ = delete_kevent(self.kq.as_raw_fd(), lb.raw_fd() as usize, libc::EVFILT_READ);
         }
@@ -983,6 +992,9 @@ impl OwodReactor {
         outcome: Result<Map<String, Value>, ErrorObject>,
         now: Instant,
     ) {
+        if self.on_lifecycle_peer_reply(target_conn_id, daemon_req_id, &outcome, now) {
+            return;
+        }
         let Some(fwd) = self.pending_forwards.take(target_conn_id, daemon_req_id) else {
             return;
         };
@@ -1301,11 +1313,77 @@ impl OwodReactor {
                 } => {
                     self.begin_drain(target_version, reason, deadline_ms, now);
                 }
+                RouteAction::ComponentStart {
+                    conn_id,
+                    req_id,
+                    service_id,
+                    manifest,
+                } => {
+                    self.exec_component_start(conn_id, req_id, service_id, manifest, now);
+                }
+                RouteAction::ComponentStopOrRestart {
+                    conn_id,
+                    req_id,
+                    service_id,
+                    target_conn_id,
+                    target_pid,
+                    has_lifecycle_cap,
+                    manifest,
+                    restart,
+                    timeout_ms,
+                    force,
+                } => {
+                    self.exec_component_stop_or_restart(
+                        conn_id,
+                        req_id,
+                        service_id,
+                        target_conn_id,
+                        target_pid,
+                        has_lifecycle_cap,
+                        manifest,
+                        restart,
+                        timeout_ms,
+                        force,
+                        now,
+                    );
+                }
+                RouteAction::UiClose {
+                    conn_id,
+                    req_id,
+                    surface,
+                    all,
+                    targets,
+                } => {
+                    self.exec_ui_close(conn_id, req_id, surface, all, targets, now);
+                }
+                RouteAction::ExecuteLiveUpdateApply {
+                    conn_id,
+                    req_id,
+                    plan_id,
+                    order,
+                    force,
+                    targets,
+                } => {
+                    self.exec_live_update_apply(
+                        PendingUpdateApply {
+                            caller_conn_id: conn_id,
+                            caller_req_id: req_id,
+                            plan_id,
+                            order,
+                            force,
+                            self_drain: false,
+                            queue: std::collections::VecDeque::from(targets),
+                            current: None,
+                            results: Vec::new(),
+                        },
+                        now,
+                    );
+                }
             }
         }
     }
 
-    fn begin_drain(
+    pub(crate) fn begin_drain(
         &mut self,
         target_version: String,
         reason: HubDrainingReason,
@@ -1354,7 +1432,7 @@ impl OwodReactor {
         }
     }
 
-    fn send_control_envelope(
+    pub(crate) fn send_control_envelope(
         &mut self,
         conn_id: ConnId,
         env: &Envelope,
@@ -1573,6 +1651,9 @@ impl OwodReactor {
         {
             self.close_loopback();
         }
+
+        // 4. Advance lifecycle / ui.close / live update.apply deadlines & health checks.
+        self.tick_lifecycle_ops(now);
     }
 
     fn close_peer(&mut self, conn_id: ConnId) {
@@ -1593,6 +1674,7 @@ impl OwodReactor {
 
         let now = Instant::now();
         self.execute_actions(disconnect_actions, now);
+        self.on_lifecycle_peer_disconnect(conn_id, now);
         for orphaned in self.pending_forwards.drain_for_target(conn_id) {
             if let Some(caller) = self.peers.get_mut(&orphaned.caller_conn_id) {
                 caller.inflight_from_peer = caller.inflight_from_peer.saturating_sub(1);
@@ -1626,7 +1708,7 @@ fn mask_signals_for_kqueue() {
     }
 }
 
-fn apply_kevents(kq: RawFd, changes: &[libc::kevent]) -> Result<(), CtlError> {
+pub(crate) fn apply_kevents(kq: RawFd, changes: &[libc::kevent]) -> Result<(), CtlError> {
     if changes.is_empty() {
         return Ok(());
     }

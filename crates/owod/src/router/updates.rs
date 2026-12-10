@@ -10,6 +10,7 @@ use owo_ctl::{
 use serde_json::{Map, Value, json};
 
 use crate::approvals::ApprovalEngine;
+use crate::lifecycle::{LiveUpdateTarget, resolve_manifest_binary_path};
 use crate::limits::{EventCoalesceKey, PeerRateLimiter};
 use crate::state::ConnId;
 
@@ -312,6 +313,47 @@ impl HubRouter {
             deny_pty,
         ) {
             Ok((reply, should_self_drain)) => {
+                if !dry_run {
+                    let staging_dir = self.runtime_dir.join("staging").join("updates");
+                    let mut live_targets = Vec::with_capacity(reply.order.len());
+                    let mut has_live_work = false;
+                    for svc in &reply.order {
+                        let rec = self.updates.get(svc);
+                        let from_version = rec
+                            .map(|r| r.installed_version.clone())
+                            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+                        let to_version = rec
+                            .and_then(|r| r.available_version.clone())
+                            .unwrap_or_else(|| from_version.clone());
+                        let manifest = self.discovered_manifests.get(svc).cloned();
+                        let staged_candidate = staging_dir.join(svc);
+                        let staged_artifact = staged_candidate.exists().then_some(staged_candidate);
+                        let target_path = manifest.as_ref().map(resolve_manifest_binary_path);
+                        if svc != "owod"
+                            && (self.registry.get(svc).is_some() || staged_artifact.is_some())
+                        {
+                            has_live_work = true;
+                        }
+                        live_targets.push(LiveUpdateTarget {
+                            service_id: svc.clone(),
+                            from_version,
+                            to_version,
+                            staged_artifact,
+                            target_path,
+                            manifest,
+                        });
+                    }
+                    if has_live_work {
+                        return vec![RouteAction::ExecuteLiveUpdateApply {
+                            conn_id,
+                            req_id,
+                            plan_id: reply.plan_id,
+                            order: reply.order,
+                            force: params.force.unwrap_or(false),
+                            targets: live_targets,
+                        }];
+                    }
+                }
                 let result_map = match serde_json::to_value(&reply) {
                     Ok(Value::Object(m)) => m,
                     _ => Map::new(),

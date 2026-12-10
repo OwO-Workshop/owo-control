@@ -33,7 +33,7 @@ use crate::setup::build_setup_status;
 use crate::status::build_status_report;
 use crate::touch_id::touch_id_enabled_from_env;
 use crate::ui_approvals::{ApprovalKind, ApprovalStore, summarize_service_args};
-use crate::ui_assets::{THEMES_JSON, normalize_theme_preset};
+use crate::ui_assets::{normalize_theme_preset, themes_json};
 use crate::ui_guard::{ApiEndpoint, MAX_JSON_DEPTH, check_json_depth};
 
 pub use console::mux_call_is_orchestrate;
@@ -787,7 +787,7 @@ impl UiAppState {
 
     pub(crate) fn handle_theme_get(&self) -> ApiReply {
         let active_preset = self.current_theme_preset();
-        let presets = serde_json::from_str::<Value>(THEMES_JSON)
+        let presets = serde_json::from_str::<Value>(themes_json())
             .ok()
             .and_then(|v| v.get("presets").cloned())
             .unwrap_or_else(|| json!([]));

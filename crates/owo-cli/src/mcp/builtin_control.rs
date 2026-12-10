@@ -7,7 +7,8 @@ use owo_config::{
 };
 use owo_ctl::{
     AbilitiesGetParams, HealthGetParams, PROTOCOL_VERSION_STR, ProtocolCompat, ProtocolTransport,
-    StateEntry, StateGetParams, StateGetResult, is_valid_state_key,
+    StateEntry, StateGetParams, StateGetResult, is_valid_service_id, is_valid_state_key,
+    is_valid_surface_id,
 };
 use owo_ipc::{ToolCallResult, ToolContent};
 use serde_json::{Map, Value, json};
@@ -50,9 +51,21 @@ const EMBEDDED_SPEC_VERSION: &str = include_str!("../../../../.owo-spec/SPEC_VER
 
 include!(concat!(env!("OUT_DIR"), "/embedded_spec_docs.rs"));
 
-fn decompress_spec_doc(compressed: &[u8], expected_len: usize) -> Result<String, String> {
-    let out = crate::ui_assets::decompress_zlib(compressed, expected_len)?;
-    String::from_utf8(out).map_err(|e| format!("embedded spec doc utf-8 error: {e}"))
+fn read_embedded_spec_doc(offset: usize, len: usize) -> Result<String, String> {
+    static SOLID_CACHE: std::sync::OnceLock<Result<Vec<u8>, String>> = std::sync::OnceLock::new();
+    let buf = SOLID_CACHE
+        .get_or_init(|| {
+            crate::ui_assets::decompress_zlib(
+                EMBEDDED_SPEC_DOCS_SOLID.1,
+                EMBEDDED_SPEC_DOCS_SOLID.0,
+            )
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let slice = buf
+        .get(offset..offset + len)
+        .ok_or_else(|| "embedded spec doc slice out of bounds".to_string())?;
+    String::from_utf8(slice.to_vec()).map_err(|e| format!("embedded spec doc utf-8 error: {e}"))
 }
 
 impl McpGateway {
@@ -192,7 +205,7 @@ impl McpGateway {
                 None | Some(Value::Null) => {
                     let docs: Vec<Value> = EMBEDDED_SPEC_DOCS
                         .iter()
-                        .map(|(key, title, bytes, _)| {
+                        .map(|(key, title, _, bytes)| {
                             json!({ "doc": key, "title": title, "bytes": bytes })
                         })
                         .collect();
@@ -202,14 +215,14 @@ impl McpGateway {
                     }))
                 }
                 Some(Value::String(key)) => {
-                    let Some((_, title, bytes, compressed)) =
+                    let Some((_, title, offset, bytes)) =
                         EMBEDDED_SPEC_DOCS.iter().find(|(k, _, _, _)| k == key)
                     else {
                         return Err(format!(
                             "unknown spec doc '{key}'; omit 'doc' to list available spec docs"
                         ));
                     };
-                    let content = decompress_spec_doc(compressed, *bytes)?;
+                    let content = read_embedded_spec_doc(*offset, *bytes)?;
                     ok_val(&json!({
                         "doc": key,
                         "title": title,
@@ -285,6 +298,90 @@ impl McpGateway {
                     "transport": if opened_in_mux { "owo-ui-af-unix" } else { "standalone-cli" },
                     "ui_command": ui_command,
                 }))
+            }
+            "close_windows" => {
+                let surface = opt_str(args, "surface");
+                let all = args.get("all").and_then(Value::as_bool);
+                match (surface, all) {
+                    (Some(s), None | Some(false)) if is_valid_surface_id(s) => {}
+                    (None, Some(true)) => {}
+                    _ => {
+                        return Err(
+                            "close_windows requires either valid 'surface' or 'all: true'".into(),
+                        );
+                    }
+                }
+                if self.should_stage_mutation("control", action, tier, effective, false)? {
+                    let card = approvals.stage(ApprovalKind::ServiceCall {
+                        service: "mux".into(),
+                        tool: action.into(),
+                        arguments: args.clone(),
+                        args_summary: summarize_service_args(args),
+                    })?;
+                    return staged_approval_reply(&card);
+                }
+                let mut map = Map::new();
+                if let Some(s) = surface {
+                    map.insert("surface".into(), Value::String(s.into()));
+                }
+                if let Some(a) = all {
+                    map.insert("all".into(), Value::Bool(a));
+                }
+                self.call_owod_lifecycle(
+                    "ui.close",
+                    map,
+                    json!({ "owod_running": false, "closed_count": 0 }),
+                )
+            }
+            "stop_service" | "restart_service" => {
+                let service_id = req_str(args, "service_id")?;
+                if !is_valid_service_id(service_id) {
+                    return Err(format!("invalid service_id '{service_id}'"));
+                }
+                let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64);
+                if let Some(t) = timeout_ms
+                    && !(500..=60_000).contains(&t)
+                {
+                    return Err(format!("timeout_ms {t} outside 500..=60000"));
+                }
+                let svc_tier = effective
+                    .mcp_policy
+                    .effective_tier(service_id, self.opts.profile.as_deref());
+                if matches!(svc_tier, PolicyTier::Off | PolicyTier::ReadOnly) {
+                    return Err(format!(
+                        "mcp-policy.toml denies {action} for service '{service_id}' (tier: {})",
+                        svc_tier.as_str()
+                    ));
+                }
+                if self.should_stage_mutation("control", action, tier, effective, false)?
+                    || svc_tier == PolicyTier::PromptUser
+                {
+                    let card = approvals.stage(ApprovalKind::ServiceCall {
+                        service: service_id.into(),
+                        tool: action.into(),
+                        arguments: args.clone(),
+                        args_summary: summarize_service_args(args),
+                    })?;
+                    return staged_approval_reply(&card);
+                }
+                let mut map = Map::new();
+                map.insert("service_id".into(), Value::String(service_id.into()));
+                if let Some(t) = timeout_ms {
+                    map.insert("timeout_ms".into(), Value::from(t));
+                }
+                if let Some(f) = args.get("force").and_then(Value::as_bool) {
+                    map.insert("force".into(), Value::Bool(f));
+                }
+                let method = if action == "stop_service" {
+                    "component.stop"
+                } else {
+                    "component.restart"
+                };
+                self.call_owod_lifecycle(
+                    method,
+                    map,
+                    json!({ "owod_running": false, "service_id": service_id, "state": "unknown" }),
+                )
             }
             "install_component" => {
                 let component = req_str(args, "component")?;
@@ -856,6 +953,29 @@ impl McpGateway {
                 "action": action,
                 "message": message,
             }))
+        }
+    }
+
+    fn call_owod_lifecycle(
+        &self,
+        method: &str,
+        params: Map<String, Value>,
+        offline_fallback: Value,
+    ) -> Result<ToolCallResult, String> {
+        match connect_owod_client(
+            &self.opts.runtime_dir,
+            "owo-mcp",
+            "origin:mcp",
+            SOCKET_PROBE_TIMEOUT,
+        )
+        .and_then(|mut c| c.call(method, params))
+        {
+            Ok(mut res) => {
+                res.insert("owod_running".into(), Value::Bool(true));
+                ok_val(&Value::Object(res))
+            }
+            Err(err) if is_fallback_eligible(&err) => ok_val(&offline_fallback),
+            Err(err) => Err(format!("owod {method} failed: {err}")),
         }
     }
 }
