@@ -307,6 +307,52 @@ impl MockOwod {
                                                 .and_then(|v| v.as_object().cloned())
                                                 .unwrap_or_default()
                                         }
+                                        "ui.close" => {
+                                            let mut m = Map::new();
+                                            m.insert("closed_count".into(), Value::from(2u64));
+                                            m
+                                        }
+                                        "component.stop" => {
+                                            let svc = params
+                                                .get("service_id")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("unknown");
+                                            let mut m = Map::new();
+                                            m.insert(
+                                                "service_id".into(),
+                                                Value::String(svc.into()),
+                                            );
+                                            m.insert(
+                                                "state".into(),
+                                                Value::String("stopped".into()),
+                                            );
+                                            m.insert(
+                                                "previous_state".into(),
+                                                Value::String("running".into()),
+                                            );
+                                            m
+                                        }
+                                        "component.restart" => {
+                                            let svc = params
+                                                .get("service_id")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("unknown");
+                                            let mut m = Map::new();
+                                            m.insert(
+                                                "service_id".into(),
+                                                Value::String(svc.into()),
+                                            );
+                                            m.insert(
+                                                "state".into(),
+                                                Value::String("starting".into()),
+                                            );
+                                            m.insert("pid".into(), Value::from(4242u32));
+                                            m.insert(
+                                                "previous_state".into(),
+                                                Value::String("running".into()),
+                                            );
+                                            m
+                                        }
                                         "command.invoke" => {
                                             let cmd = params
                                                 .get("command")
@@ -885,6 +931,152 @@ mode = "prompt-user"
     ] {
         let (err, _) = call_tool(&gw, "owo_control_state_query", json!({ "sql": bad_sql }))?;
         assert!(err, "expected state_query to reject SQL: {bad_sql}");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn fleet_lifecycle_mcp_tools_list_policy_and_route_through_owod() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("life")?;
+    let _mock = MockOwod::start(&env.runtime_dir)?;
+    env.write_policy(
+        r#"
+schema_version = 1
+[services.control]
+mode = "allow"
+[services.print]
+mode = "allow"
+"#,
+    )?;
+    let gw = env.gateway();
+
+    // 1. tools/list exposes all 3 fleet lifecycle tools under allow.
+    let list_replies = mcp_roundtrip(
+        &gw,
+        &[json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} })],
+    )?;
+    let tool_names: Vec<String> = list_replies[0]["result"]["tools"]
+        .as_array()
+        .ok_or("missing tools array")?
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str).map(String::from))
+        .collect();
+    for expected in [
+        "owo_control_close_windows",
+        "owo_control_stop_service",
+        "owo_control_restart_service",
+    ] {
+        assert!(
+            tool_names.iter().any(|n| n == expected),
+            "tools/list missing {expected}"
+        );
+    }
+
+    // 2. owo_control_close_windows rejects empty/conflicting params and routes valid call to ui.close.
+    let (err_empty, _) = call_tool(&gw, "owo_control_close_windows", json!({}))?;
+    assert!(err_empty, "empty close_windows must fail closed");
+    let (err_conflict, _) = call_tool(
+        &gw,
+        "owo_control_close_windows",
+        json!({ "surface": "config", "all": true }),
+    )?;
+    assert!(err_conflict, "conflicting close_windows must fail closed");
+
+    let (err_close, close_val) =
+        call_tool(&gw, "owo_control_close_windows", json!({ "all": true }))?;
+    assert!(!err_close, "close_windows failed: {close_val}");
+    assert_eq!(close_val["owod_running"], Value::Bool(true));
+    assert_eq!(close_val["closed_count"], Value::from(2));
+
+    // 3. owo_control_stop_service & owo_control_restart_service route through owod.sock.
+    let (err_stop, stop_val) = call_tool(
+        &gw,
+        "owo_control_stop_service",
+        json!({ "service_id": "print", "timeout_ms": 2000 }),
+    )?;
+    assert!(!err_stop, "stop_service failed: {stop_val}");
+    assert_eq!(stop_val["owod_running"], Value::Bool(true));
+    assert_eq!(stop_val["service_id"], Value::String("print".into()));
+    assert_eq!(stop_val["state"], Value::String("stopped".into()));
+
+    let (err_restart, restart_val) = call_tool(
+        &gw,
+        "owo_control_restart_service",
+        json!({ "service_id": "print" }),
+    )?;
+    assert!(!err_restart, "restart_service failed: {restart_val}");
+    assert_eq!(restart_val["owod_running"], Value::Bool(true));
+    assert_eq!(restart_val["state"], Value::String("starting".into()));
+
+    // 4. Target service read-only/off policy denies stop/restart even when control=allow.
+    env.write_policy(
+        r#"
+schema_version = 1
+[services.control]
+mode = "allow"
+[services.print]
+mode = "read-only"
+"#,
+    )?;
+    let (err_denied, _) = call_tool(
+        &gw,
+        "owo_control_stop_service",
+        json!({ "service_id": "print" }),
+    )?;
+    assert!(
+        err_denied,
+        "stop_service must honor target service read-only policy"
+    );
+
+    // 5. control=prompt-user stages a Concept C Micro-Approval Card instead of executing.
+    env.write_policy(
+        r#"
+schema_version = 1
+[services.control]
+mode = "prompt-user"
+[services.print]
+mode = "allow"
+"#,
+    )?;
+    let (err_stage, stage_val) = call_tool(
+        &gw,
+        "owo_control_restart_service",
+        json!({ "service_id": "print" }),
+    )?;
+    assert!(!err_stage, "prompt-user staging failed: {stage_val}");
+    assert_eq!(
+        stage_val["status"],
+        Value::String("prompt_user_required".into())
+    );
+
+    // 6. control=read-only omits all 3 write tools from tools/list.
+    env.write_policy(
+        r#"
+schema_version = 1
+[services.control]
+mode = "read-only"
+"#,
+    )?;
+    let ro_list = mcp_roundtrip(
+        &gw,
+        &[json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} })],
+    )?;
+    let ro_names: Vec<String> = ro_list[0]["result"]["tools"]
+        .as_array()
+        .ok_or("missing tools array")?
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str).map(String::from))
+        .collect();
+    for hidden in [
+        "owo_control_close_windows",
+        "owo_control_stop_service",
+        "owo_control_restart_service",
+    ] {
+        assert!(
+            !ro_names.iter().any(|n| n == hidden),
+            "{hidden} must be hidden under read-only"
+        );
     }
 
     Ok(())

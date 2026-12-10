@@ -218,8 +218,8 @@ impl EspflashRunner for MockEspflashRunner {
 /// Thread-safe, zero-network Service RPC v1 hardware broker multiplexing concurrent clients
 /// cleanly over OwO Terminal USB CDC (`VID 0x303A` Port 2) and OwO Pad Vial Raw HID (`0xFF60`/`0x61`).
 pub struct HardwareBroker<T: HardwareTransport, H: VialHidTransport = MacOsVialHidTransport> {
-    transport: Mutex<T>,
-    vial: Mutex<H>,
+    pub(crate) transport: Mutex<T>,
+    pub(crate) vial: Mutex<H>,
     viewer_state: Mutex<ViewerStateV1>,
     consumed_approvals: Mutex<HashMap<String, u64>>,
     vial_timeout: Duration,

@@ -119,9 +119,9 @@ Installed at `$(brew --prefix)/share/owo/components/room.json` (validated agains
 - **Mandatory visible indicator invariant:** `owo_speak_rec_broadcast.require_visible_indicator = true` is a hard `const` invariant. Whenever local `OwO Speak` recording is active during a room session (whether started manually or via opt-in `auto_rec_on_session_start`), `owo-roomd` broadcasts a signed session state event so every connected peer's UI displays an unmistakable **REC** indicator. Silent/hidden recording broadcast suppression is forbidden.
 
 ### Phase 3 Terminal Co-Working
-- **Opt-in & read-only by default:** Controlled by `[coworking]` in `~/.config/owo/room.toml` (`enabled`, `default_mode: off | read-only`, `max_shared_panes`, and hard `const` `allow_unapproved_remote_input = false`).
-- **Read-only pane streaming:** Sharing an [`OwO Mux`](owo-mux.md) terminal pane streams sanitized read-only terminal output over the authenticated Phase 3 PTY WSS channel only after explicit host approval (`owo_room_share_terminal`).
-- **Per-pane approved remote input:** Remote peer keystrokes are disabled by default. Granting remote input requires an explicit per-pane, per-peer host Micro-Approval (`owo_room_grant_terminal_input`), routes through `OwO Mux`'s `LOCAL_PEERPID`-guarded control plane, tags remote input in the session audit log, and can be killed instantaneously at any time via `owo_room_revoke_terminal_share` or `owo_room_kick_peer`.
+- **Opt-in & read-only by default for remote guests:** Controlled by `[coworking]` in `~/.config/owo/room.toml` (`enabled`, `default_mode: off | read-only`, `max_shared_panes`, and hard `const` `allow_unapproved_remote_input = false`).
+- **Read-only pane streaming:** Sharing an [`OwO Mux`](owo-mux.md) terminal pane streams sanitized read-only terminal output over the authenticated Phase 3 PTY WSS channel only after the host shares the pane (`owo_room_share_terminal`).
+- **Per-pane approved remote input (remote guests vs. local agents):** `allow_unapproved_remote_input = false` blocks **uninvited/unapproved remote guests** over the P2P room boundary only — remote peer keystrokes are disabled by default until granted per-pane, per-peer (`owo_room_grant_terminal_input`), tagged in the session audit log, and instantaneously revocable via `owo_room_revoke_terminal_share` or `owo_room_kick_peer`. Local agent MCP calls (`owo_room_*`, `owo_mux_*`) obey `~/.config/owo/mcp-policy.toml` (Start-Free Default: `allow`, with opt-in `prompt-user`, `read-only`, `deny`, or `deny_pty_descendants = true` via `LOCAL_PEERPID`).
 
 ---
 
@@ -175,6 +175,18 @@ Per [`CHARTER.md`](../CHARTER.md) Pillar 2 exception #4 and [`policies/security.
 | **`OwO Speak` Auto-REC Broadcast** | Host recording/transcribing a call without peers knowing | `require_visible_indicator = true` hard `const`. `owo-roomd` watches `owod` `state.watch` (`speak.runtime`) with Pillar 1 `speak/control.sock` fallback and broadcasts visible `REC` state to all peers. |
 | **Phase 3 Terminal Co-Working** | Remote guest typing arbitrary commands into host terminals | Opt-in only (`default_mode: off | read-only`), capped by `max_shared_panes`, `allow_unapproved_remote_input = false` (`const` in `room.schema.json`); remote input requires explicit per-pane host approval and supports instant kill-switch revocation. |
 | **Pillar 5 MCP Governance** | Unwanted room start, peer admission, or shell sharing when guardrails are enabled | `services.room` follows the Start-Free Default (`allow`); users can opt into `read-only`, `prompt-user` (1-click Micro-Approval Card), or `deny` per-service or per-action (`owo_room_start`, `owo_room_admit_peer`, `owo_room_share_terminal`, `owo_room_config_write`) in `mcp-policy.toml`. |
+
+---
+
+## Embedded UI Contract (`[data-owo-embedded="true"]` · Figma Page 12)
+
+Normative visual design: [Figma Page 12 — OwO Room](https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-13) (`3` frames), [`policies/ui-design-governance.md`](../policies/ui-design-governance.md), and [`design/ui-grid-and-chrome.md`](../design/ui-grid-and-chrome.md).
+
+- **Embedded chrome (`html[data-owo-embedded="true"]`):** Hides `.owo-topbar`, collapses `.owo-sidebar` into a single `32px` inline tab strip (`--owo-subnav-height: 32px`), and inherits host theme CSS variables with zero per-app chrome overrides and zero MCP visual overrides.
+- **Locked 3-Tab Layout (`Active Room · People & Settings · Recordings`):**
+  1. **`Active Room`** — Visual meeting room with live camera/avatar tiles, **glowing active-speaker ring**, unmistakable **`● REC`** badge, and inline **Knocking Queue** for host admission.
+  2. **`People & Settings`** — Peer roster, ingress mode (`funnel | serve | lan | custom`), BYO TURN status, and terminal co-working share grants.
+  3. **`Recordings`** — Local encrypted recording and `OwO Speak` transcript archive.
 
 ---
 

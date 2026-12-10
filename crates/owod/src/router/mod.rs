@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 use crate::approvals::ApprovalEngine;
 use crate::audit::{ApprovalState, AuditLog, enforce_no_secrets};
 use crate::auth::is_pty_descendant_blocked;
+use crate::lifecycle::{LiveUpdateTarget, UiCloseTarget};
 use crate::limits::{EventCoalesceKey, PeerRateLimiter};
 use crate::state::{
     AbilityCache, ConfigGeneration, ConnId, EventBus, HealthTable, PeerProtocolMeta, Registry,
@@ -28,6 +29,7 @@ use crate::state::{
 use crate::updater::UpdateOrchestrator;
 
 mod handlers;
+mod lifecycle;
 mod pending;
 mod policy;
 mod state_config;
@@ -96,6 +98,43 @@ pub enum RouteAction {
     },
     /// Register PID for `EVFILT_PROC` `NOTE_EXIT` dead-peer reaping.
     WatchPid { conn_id: ConnId, pid: i32 },
+    /// Cold-start a stopped component via its verified manifest `cold_start` metadata.
+    ComponentStart {
+        conn_id: ConnId,
+        req_id: u64,
+        service_id: String,
+        manifest: DiscoveredManifest,
+    },
+    /// Stop or restart a running component (`lifecycle.quit` -> `SIGTERM` -> `NOTE_EXIT` -> optional relaunch).
+    ComponentStopOrRestart {
+        conn_id: ConnId,
+        req_id: u64,
+        service_id: String,
+        target_conn_id: ConnId,
+        target_pid: i32,
+        has_lifecycle_cap: bool,
+        manifest: Option<DiscoveredManifest>,
+        restart: bool,
+        timeout_ms: u64,
+        force: bool,
+    },
+    /// Close UI surfaces across loopback session + connected peers (`lifecycle.close_windows` / `mux.close_ui_surface`).
+    UiClose {
+        conn_id: ConnId,
+        req_id: u64,
+        surface: Option<String>,
+        all: Option<bool>,
+        targets: Vec<UiCloseTarget>,
+    },
+    /// Execute live peer `update.apply` orchestration (`update.prepare -> update.drain -> swap -> relaunch -> health.get`).
+    ExecuteLiveUpdateApply {
+        conn_id: ConnId,
+        req_id: u64,
+        plan_id: String,
+        order: Vec<String>,
+        force: bool,
+        targets: Vec<LiveUpdateTarget>,
+    },
 }
 
 /// Core hub state owned by the single-threaded `kqueue` reactor.
@@ -549,6 +588,20 @@ impl HubRouter {
                 all_conns,
                 now,
             ),
+            "component.list" => self.handle_component_list(conn_id, req_id, params_val, origin),
+            "component.start" | "component.stop" | "component.restart" => self
+                .handle_component_action(
+                    conn_id,
+                    req_id,
+                    method,
+                    params_val,
+                    peer,
+                    origin,
+                    rate_limiter,
+                    all_conns,
+                    now,
+                ),
+            "ui.close" => self.handle_ui_close(conn_id, req_id, params_val, origin),
             "update.status" => self.handle_update_status(conn_id, req_id, params_val),
             "update.check" => self.handle_update_check(conn_id, req_id, params_val),
             "update.prepare" => self.handle_update_prepare(conn_id, req_id, params_val),

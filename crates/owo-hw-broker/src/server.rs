@@ -105,13 +105,12 @@ pub fn serve_broker_with_listener<
 ) -> Result<BrokerExitReason, BrokerError> {
     listener.set_nonblocking(true)?;
 
-    let bridge_shutdown = Arc::new(AtomicBool::new(false));
     let bridge_handle = config.owod_socket_path.as_ref().map(|owod_sock| {
         let mut bridge_cfg =
             OwodBridgeConfig::new(owod_sock.clone(), Some(listener.path().to_path_buf()));
         bridge_cfg.peer_policy = config.owod_peer_policy.clone();
         let broker_bg = Arc::clone(&broker);
-        let bridge_stop = Arc::clone(&bridge_shutdown);
+        let bridge_stop = Arc::clone(&shutdown);
         thread::spawn(move || run_owod_bridge_until(bridge_cfg, broker_bg, bridge_stop))
     });
 
@@ -160,7 +159,7 @@ pub fn serve_broker_with_listener<
         }
     };
 
-    bridge_shutdown.store(true, Ordering::Release);
+    shutdown.store(true, Ordering::Release);
     if let Some(handle) = bridge_handle {
         let _ = handle.join();
     }

@@ -229,6 +229,21 @@ const STATIC_CONTROL_WRITE_TOOLS: &[(&str, &str, &str)] = &[
         "Remove a declarative [mux.apps.<id>] preset from ~/.config/owo/mux.toml.",
         r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
     ),
+    (
+        "close_windows",
+        "Close a specific OwO UI surface or all open UI windows via owod ui.close.",
+        r#"{"type":"object","properties":{"surface":{"type":["string","null"]},"all":{"type":"boolean"}},"additionalProperties":false}"#,
+    ),
+    (
+        "stop_service",
+        "Stop a running OwO service gracefully via owod component.stop.",
+        r#"{"type":"object","properties":{"service_id":{"type":"string"},"timeout_ms":{"type":"integer","minimum":500,"maximum":60000},"force":{"type":"boolean"}},"required":["service_id"],"additionalProperties":false}"#,
+    ),
+    (
+        "restart_service",
+        "Restart an OwO service via owod component.restart.",
+        r#"{"type":"object","properties":{"service_id":{"type":"string"},"timeout_ms":{"type":"integer","minimum":500,"maximum":60000},"force":{"type":"boolean"}},"required":["service_id"],"additionalProperties":false}"#,
+    ),
 ];
 
 pub(super) fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {

@@ -6,8 +6,9 @@ use owo_config::{
     scan_json_for_secrets,
 };
 use owo_ctl::{
-    AbilitiesGetParams, HealthGetParams, PROTOCOL_VERSION_STR, ProtocolCompat, ProtocolTransport,
-    StateEntry, StateGetParams, StateGetResult, is_valid_state_key,
+    AbilitiesGetParams, ComponentActionParams, HealthGetParams, PROTOCOL_VERSION_STR,
+    ProtocolCompat, ProtocolTransport, StateEntry, StateGetParams, StateGetResult, UiCloseParams,
+    is_valid_state_key,
 };
 use owo_ipc::{ToolCallResult, ToolContent};
 use serde_json::{Map, Value, json};
@@ -285,6 +286,97 @@ impl McpGateway {
                     "transport": if opened_in_mux { "owo-ui-af-unix" } else { "standalone-cli" },
                     "ui_command": ui_command,
                 }))
+            }
+            "close_windows" => {
+                let params: UiCloseParams = serde_json::from_value(args.clone())
+                    .map_err(|e| format!("invalid close_windows arguments: {e}"))?;
+                params.validate().map_err(|e| e.to_string())?;
+                if self.should_stage_mutation("control", action, tier, effective, false)? {
+                    let card = approvals.stage(ApprovalKind::ServiceCall {
+                        service: "mux".into(),
+                        tool: action.into(),
+                        arguments: args.clone(),
+                        args_summary: summarize_service_args(args),
+                    })?;
+                    return staged_approval_reply(&card);
+                }
+                let Value::Object(map) =
+                    serde_json::to_value(&params).map_err(|e| e.to_string())?
+                else {
+                    return Err("failed to serialize ui.close params".into());
+                };
+                match connect_owod_client(
+                    &self.opts.runtime_dir,
+                    "owo-mcp",
+                    "origin:mcp",
+                    SOCKET_PROBE_TIMEOUT,
+                )
+                .and_then(|mut c| c.call("ui.close", map))
+                {
+                    Ok(mut res) => {
+                        res.insert("owod_running".into(), Value::Bool(true));
+                        ok_val(&Value::Object(res))
+                    }
+                    Err(err) if is_fallback_eligible(&err) => {
+                        ok_val(&json!({ "owod_running": false, "closed_count": 0 }))
+                    }
+                    Err(err) => Err(format!("owod ui.close failed: {err}")),
+                }
+            }
+            "stop_service" | "restart_service" => {
+                let params: ComponentActionParams = serde_json::from_value(args.clone())
+                    .map_err(|e| format!("invalid {action} arguments: {e}"))?;
+                params.validate().map_err(|e| e.to_string())?;
+                let svc_tier = effective
+                    .mcp_policy
+                    .effective_tier(&params.service_id, self.opts.profile.as_deref());
+                if matches!(svc_tier, PolicyTier::Off | PolicyTier::ReadOnly) {
+                    return Err(format!(
+                        "mcp-policy.toml denies {action} for service '{}' (tier: {})",
+                        params.service_id,
+                        svc_tier.as_str()
+                    ));
+                }
+                if self.should_stage_mutation("control", action, tier, effective, false)?
+                    || svc_tier == PolicyTier::PromptUser
+                {
+                    let card = approvals.stage(ApprovalKind::ServiceCall {
+                        service: params.service_id,
+                        tool: action.into(),
+                        arguments: args.clone(),
+                        args_summary: summarize_service_args(args),
+                    })?;
+                    return staged_approval_reply(&card);
+                }
+                let method = if action == "stop_service" {
+                    "component.stop"
+                } else {
+                    "component.restart"
+                };
+                let Value::Object(map) =
+                    serde_json::to_value(&params).map_err(|e| e.to_string())?
+                else {
+                    return Err(format!("failed to serialize {method} params"));
+                };
+                match connect_owod_client(
+                    &self.opts.runtime_dir,
+                    "owo-mcp",
+                    "origin:mcp",
+                    SOCKET_PROBE_TIMEOUT,
+                )
+                .and_then(|mut c| c.call(method, map))
+                {
+                    Ok(mut res) => {
+                        res.insert("owod_running".into(), Value::Bool(true));
+                        ok_val(&Value::Object(res))
+                    }
+                    Err(err) if is_fallback_eligible(&err) => ok_val(&json!({
+                        "owod_running": false,
+                        "service_id": params.service_id,
+                        "state": "unknown",
+                    })),
+                    Err(err) => Err(format!("owod {method} failed: {err}")),
+                }
             }
             "install_component" => {
                 let component = req_str(args, "component")?;
