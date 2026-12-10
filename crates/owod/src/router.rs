@@ -727,6 +727,24 @@ impl HubRouter {
         err_obj
     }
 
+    fn reject_unsupported_version(
+        &mut self,
+        conn_id: ConnId,
+        req_id: u64,
+        peer: &VerifiedPeer,
+        service_id: Option<&str>,
+        data: UnsupportedVersionData,
+    ) -> Vec<RouteAction> {
+        let safe_service_id = service_id.filter(|s| is_valid_service_id(s));
+        self.record_protocol_audit(req_id, peer, &peer.origin, true, safe_service_id);
+        vec![RouteAction::ReplyErr {
+            conn_id,
+            req_id,
+            error: self.build_unsupported_version_error(&data),
+            close_after: true,
+        }]
+    }
+
     fn handle_hello(
         &mut self,
         conn_id: ConnId,
@@ -738,6 +756,7 @@ impl HubRouter {
             .get("client")
             .and_then(|c| c.get("service_id"))
             .and_then(Value::as_str)
+            .filter(|s| is_valid_service_id(s))
             .map(str::to_owned);
 
         // Fail closed on legacy integer v1 or malformed SemVer protocol_version strings with
@@ -755,19 +774,13 @@ impl HubRouter {
                         self.server_config.min_protocol_version.to_string(),
                         client_ver,
                     );
-                    self.record_protocol_audit(
-                        req_id,
-                        peer,
-                        &peer.origin,
-                        true,
-                        claimed_service_id.as_deref(),
-                    );
-                    return vec![RouteAction::ReplyErr {
+                    return self.reject_unsupported_version(
                         conn_id,
                         req_id,
-                        error: self.build_unsupported_version_error(&data),
-                        close_after: true,
-                    }];
+                        peer,
+                        claimed_service_id.as_deref(),
+                        data,
+                    );
                 }
                 Value::String(s) if ProtocolVersion::parse(s).is_err() => {
                     let truncated: String = s.chars().take(64).collect();
@@ -776,19 +789,13 @@ impl HubRouter {
                         self.server_config.min_protocol_version.to_string(),
                         truncated,
                     );
-                    self.record_protocol_audit(
-                        req_id,
-                        peer,
-                        &peer.origin,
-                        true,
-                        claimed_service_id.as_deref(),
-                    );
-                    return vec![RouteAction::ReplyErr {
+                    return self.reject_unsupported_version(
                         conn_id,
                         req_id,
-                        error: self.build_unsupported_version_error(&data),
-                        close_after: true,
-                    }];
+                        peer,
+                        claimed_service_id.as_deref(),
+                        data,
+                    );
                 }
                 _ => {}
             }
@@ -802,19 +809,13 @@ impl HubRouter {
                 self.server_config.min_protocol_version.to_string(),
                 truncated,
             );
-            self.record_protocol_audit(
-                req_id,
-                peer,
-                &peer.origin,
-                true,
-                claimed_service_id.as_deref(),
-            );
-            return vec![RouteAction::ReplyErr {
+            return self.reject_unsupported_version(
                 conn_id,
                 req_id,
-                error: self.build_unsupported_version_error(&data),
-                close_after: true,
-            }];
+                peer,
+                claimed_service_id.as_deref(),
+                data,
+            );
         }
 
         let hello: HelloParams = match serde_json::from_value(params_val) {
@@ -841,19 +842,13 @@ impl HubRouter {
             match negotiate_hello(&self.server_config, &hello, session_id, snapshot) {
                 Ok(r) => r,
                 Err(CtlError::UnsupportedVersion(data)) => {
-                    self.record_protocol_audit(
-                        req_id,
-                        peer,
-                        &peer.origin,
-                        true,
-                        hello.client.service_id.as_deref(),
-                    );
-                    return vec![RouteAction::ReplyErr {
+                    return self.reject_unsupported_version(
                         conn_id,
                         req_id,
-                        error: self.build_unsupported_version_error(&data),
-                        close_after: true,
-                    }];
+                        peer,
+                        hello.client.service_id.as_deref(),
+                        data,
+                    );
                 }
                 Err(err) => {
                     return vec![RouteAction::ReplyErr {

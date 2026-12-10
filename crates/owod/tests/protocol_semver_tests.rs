@@ -373,13 +373,27 @@ fn tier4_fuzz_malformed_semver_and_tampered_hello_over_owod_sock_fail_closed() -
 
     let (sock_path, shutdown, handle) = spawn_owod_with_versions(
         cfg_dir,
-        rt_dir,
+        rt_dir.clone(),
         None,
         PROTOCOL_VERSION,
         MIN_PROTOCOL_VERSION,
     )?;
 
     let fuzz_payloads: Vec<Map<String, Value>> = vec![
+        // Untrusted oversized/invalid client.service_id on malformed protocol_version must never leak to audit.jsonl
+        serde_json::from_value(json!({
+            "protocol": "owo-ctl",
+            "protocol_version": "02.0.0",
+            "min_protocol_version": "2.0.0",
+            "role": "product",
+            "client": {
+                "service_id": "UNTRUSTED_LEAK_TOKEN_SHOULD_NEVER_BE_LOGGED_1234567890",
+                "version": "0.2.0",
+                "pid": 1,
+                "instance_id": "fuzz-untrusted-svc"
+            }
+        }))
+        .map_err(|e| e.to_string())?,
         // Legacy integer v1
         serde_json::from_value(json!({
             "protocol": "owo-ctl",
@@ -475,6 +489,14 @@ fn tier4_fuzz_malformed_semver_and_tampered_hello_over_owod_sock_fail_closed() -
             }
         }
     }
+
+    // Confirm invalid/untrusted client.service_id was NOT leaked into audit.jsonl.
+    let audit_raw =
+        fs::read_to_string(rt_dir.join("mcp").join("audit.jsonl")).map_err(|e| e.to_string())?;
+    assert!(
+        !audit_raw.contains("UNTRUSTED_LEAK_TOKEN_SHOULD_NEVER_BE_LOGGED_1234567890"),
+        "unvalidated client.service_id leaked into audit.jsonl"
+    );
 
     // Confirm owod survived all fuzz cases with zero panics and still accepts a valid peer.
     let mut valid_client =

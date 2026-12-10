@@ -744,11 +744,16 @@ impl McpGateway {
     }
 
     fn find_incompatible_service_for_tool(&self, wire_name: &str) -> Option<(String, String)> {
-        let rest = wire_name.strip_prefix("owo_")?;
-        let (svc_prefix, _) = rest.split_once('_')?;
+        if !wire_name.starts_with("owo_") {
+            return None;
+        }
         let abilities = query_owod_abilities(&self.opts.runtime_dir).ok()?;
         for prod in abilities.products {
-            if !prod.online || prod.service_id != svc_prefix {
+            if !prod.online {
+                continue;
+            }
+            let prefix = format!("owo_{}_", prod.service_id);
+            if !wire_name.starts_with(&prefix) {
                 continue;
             }
             let compat = prod.protocol_compat.unwrap_or_else(|| {

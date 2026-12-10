@@ -465,14 +465,6 @@ pub fn connect_owod(cfg: &OwodClientConfig) -> OwodOutcome<CtlClient<UnixStream>
         Err(err) => return classify_ctl_error(err),
     };
 
-    if hello_res.protocol_compat == Some(ProtocolCompat::Incompatible) {
-        return OwodOutcome::FailClosed(CtlError::UnsupportedVersion(UnsupportedVersionData::new(
-            hello_res.server_protocol_version.to_string(),
-            hello_res.server_min_protocol_version.to_string(),
-            PROTOCOL_VERSION_STR,
-        )));
-    }
-
     if hello_res.daemon_version != cfg.expected_version {
         // Version mismatch self-heal (`OWOD.md` §4.3 rule 5): send `update.drain` and retry once.
         let mut params = Map::new();
@@ -490,19 +482,7 @@ pub fn connect_owod(cfg: &OwodClientConfig) -> OwodOutcome<CtlClient<UnixStream>
             thread::sleep(cfg.version_heal_retry_delay);
         }
         return match connect_once(cfg) {
-            Ok((retried_client, retried_hello)) => {
-                if retried_hello.protocol_compat == Some(ProtocolCompat::Incompatible) {
-                    OwodOutcome::FailClosed(CtlError::UnsupportedVersion(
-                        UnsupportedVersionData::new(
-                            retried_hello.server_protocol_version.to_string(),
-                            retried_hello.server_min_protocol_version.to_string(),
-                            PROTOCOL_VERSION_STR,
-                        ),
-                    ))
-                } else {
-                    OwodOutcome::Ok(retried_client)
-                }
-            }
+            Ok((retried_client, _)) => OwodOutcome::Ok(retried_client),
             Err(err) => classify_ctl_error(err),
         };
     }
@@ -517,6 +497,13 @@ fn connect_once(
         CtlClient::connect_with_policy(&cfg.socket_path, cfg.connect_timeout, &cfg.auth_policy)?;
     let hello = build_hello_params(&cfg.expected_version);
     let hello_res = client.handshake(&hello)?;
+    if hello_res.protocol_compat == Some(ProtocolCompat::Incompatible) {
+        return Err(CtlError::UnsupportedVersion(UnsupportedVersionData::new(
+            hello_res.server_protocol_version.to_string(),
+            hello_res.server_min_protocol_version.to_string(),
+            hello.protocol_version.to_string(),
+        )));
+    }
     Ok((client, hello_res))
 }
 
