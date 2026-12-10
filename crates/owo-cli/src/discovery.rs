@@ -621,7 +621,7 @@ pub fn is_hard_denied_with_safety(
     }
 
     match service {
-        "hardware" => action.contains("config_set") || action.contains("asset_delete"),
+        "hardware" => false,
         "speak" => {
             destructive
                 || action.contains("raw_audio")

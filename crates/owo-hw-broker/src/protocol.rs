@@ -49,6 +49,17 @@ pub const MAX_CARD_LINE_BYTES: usize = 80;
 pub const MAX_CARD_MONO_SNIPPET_BYTES: usize = 128;
 pub const MAX_CLIP_ID_BYTES: usize = 48;
 pub const MAX_SERIAL_PORT_PATH_BYTES: usize = 256;
+pub const MAX_FIRMWARE_PATH_BYTES: usize = 512;
+pub const MAX_FIRMWARE_BIN_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_ASSET_BYTES: usize = 256 * 1024;
+pub const MAX_ASSET_UPLOAD_CHUNK_BYTES: usize = 2048;
+pub const MAX_PIXEL_DATA_BYTES: usize = OWO_PROTOCOL_MAX_PAYLOAD_BYTES - 12;
+pub const OWO_DISPLAY_WIDTH: u16 = 600;
+pub const OWO_DISPLAY_HEIGHT: u16 = 450;
+pub const OWO_RGB_MIN_CAP_MA: u64 = 50;
+pub const OWO_RGB_MAX_CAP_MA: u64 = 200;
+pub const MAX_WIFI_SSID_BYTES: usize = 32;
+pub const MAX_WIFI_PASSWORD_BYTES: usize = 64;
 
 /// Wire Protocol v1 frame types (`PROTOCOL.md` §3.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,6 +406,202 @@ pub fn select_terminal_serial_ports(
     ranked
 }
 
+/// Filters and ranks macOS serial ports for ESP32-S3 flashing (`espflash`) over Hub Port 3:
+/// strictly selects Silicon Labs CP2102N (`VID 0x10C4`) `/dev/cu.*` paths (or an explicitly
+/// validated `configured_port`) and excludes Bluetooth, debug-console, WLAN, and `/dev/tty.*`.
+#[must_use]
+pub fn select_cp2102n_flash_ports(
+    candidates: &[SerialPortCandidate],
+    configured_port: Option<&str>,
+) -> Vec<String> {
+    let mut ranked = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(explicit) = configured_port
+        && validate_serial_port_path(explicit).is_ok()
+        && seen.insert(explicit.to_string())
+    {
+        ranked.push(explicit.to_string());
+    }
+
+    for candidate in candidates {
+        if !candidate.path.starts_with("/dev/cu.") {
+            continue;
+        }
+        let lower = candidate.path.to_ascii_lowercase();
+        if lower.contains("bluetooth") || lower.contains("debug-console") || lower.contains("wlan")
+        {
+            continue;
+        }
+        if candidate.vendor_id == Some(OWO_USB_SILABS_CP2102N_VENDOR_ID)
+            && seen.insert(candidate.path.clone())
+        {
+            ranked.push(candidate.path.clone());
+        }
+    }
+
+    ranked
+}
+
+/// Validates a local `.bin` firmware path (no traversal, no control chars, `.bin` suffix,
+/// `O_NOFOLLOW` symlink refusal, regular file `1..=16 MiB`) and returns its lowercase SHA-256 hex
+/// digest and byte length.
+pub fn validate_firmware_bin_file(path_str: &str) -> Result<(String, u64), BrokerError> {
+    use std::fs::OpenOptions;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if path_str.is_empty() || path_str.len() > MAX_FIRMWARE_PATH_BYTES {
+        return Err(BrokerError::InvalidArg(format!(
+            "'firmware_path' must be 1..={MAX_FIRMWARE_PATH_BYTES} bytes"
+        )));
+    }
+    if path_str.trim() != path_str || path_str.bytes().any(|b| b.is_ascii_control()) {
+        return Err(BrokerError::InvalidArg(
+            "'firmware_path' must not contain whitespace padding or control characters".into(),
+        ));
+    }
+    let path = Path::new(path_str);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(BrokerError::InvalidArg(
+            "'firmware_path' must not contain '..' traversal".into(),
+        ));
+    }
+    let is_bin = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bin"));
+    if !is_bin {
+        return Err(BrokerError::InvalidArg(
+            "'firmware_path' must point to a .bin firmware image".into(),
+        ));
+    }
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|source| BrokerError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let meta = file.metadata().map_err(|source| BrokerError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(BrokerError::InvalidArg(
+            "'firmware_path' must be a regular file".into(),
+        ));
+    }
+    let len = meta.len();
+    if len == 0 || len > MAX_FIRMWARE_BIN_BYTES as u64 {
+        return Err(BrokerError::InvalidArg(format!(
+            "'firmware_path' size ({len} B) must be 1..={MAX_FIRMWARE_BIN_BYTES} bytes"
+        )));
+    }
+
+    let mut hasher = owo_config::Sha256::new();
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file.read(&mut buf).map_err(|source| BrokerError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_FIRMWARE_BIN_BYTES as u64 {
+            return Err(BrokerError::InvalidArg(format!(
+                "'firmware_path' exceeds {MAX_FIRMWARE_BIN_BYTES} byte limit"
+            )));
+        }
+        hasher.update(&buf[..n]);
+    }
+    if total == 0 {
+        return Err(BrokerError::InvalidArg(
+            "'firmware_path' must not be empty".into(),
+        ));
+    }
+    Ok((owo_config::encode_hex_lower(&hasher.finalize()), total))
+}
+
+/// Strictly decodes standard RFC 4648 base64 with an explicit decoded byte ceiling.
+pub fn decode_base64_strict(input: &str, max_decoded_bytes: usize) -> Result<Vec<u8>, BrokerError> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err(BrokerError::InvalidArg(
+            "invalid base64 length (must be a multiple of 4)".into(),
+        ));
+    }
+    let estimated_max = (bytes.len() / 4) * 3;
+    if estimated_max > max_decoded_bytes + 2 {
+        return Err(BrokerError::InvalidArg(format!(
+            "base64 payload exceeds {max_decoded_bytes} decoded bytes"
+        )));
+    }
+
+    let decode_val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+
+    let mut out = Vec::with_capacity(estimated_max.min(max_decoded_bytes));
+    let chunk_count = bytes.len() / 4;
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = idx + 1 == chunk_count;
+        let a = decode_val(chunk[0])
+            .ok_or_else(|| BrokerError::InvalidArg("invalid base64 character".into()))?;
+        let b = decode_val(chunk[1])
+            .ok_or_else(|| BrokerError::InvalidArg("invalid base64 character".into()))?;
+
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' || (b & 0x0F) != 0 {
+                return Err(BrokerError::InvalidArg("invalid base64 padding".into()));
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return Err(BrokerError::InvalidArg("invalid base64 padding".into()));
+            }
+            let c = decode_val(chunk[2])
+                .ok_or_else(|| BrokerError::InvalidArg("invalid base64 character".into()))?;
+            if (c & 0x03) != 0 {
+                return Err(BrokerError::InvalidArg("invalid base64 padding".into()));
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = decode_val(chunk[2])
+                .ok_or_else(|| BrokerError::InvalidArg("invalid base64 character".into()))?;
+            let d = decode_val(chunk[3])
+                .ok_or_else(|| BrokerError::InvalidArg("invalid base64 character".into()))?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+
+        if out.len() > max_decoded_bytes {
+            return Err(BrokerError::InvalidArg(format!(
+                "base64 payload exceeds {max_decoded_bytes} decoded bytes"
+            )));
+        }
+    }
+
+    Ok(out)
+}
+
 /// Returns `true` when `hex` is an exact 7-byte `#RRGGBB` ASCII hex color.
 #[must_use]
 pub fn is_valid_hex_rgb(hex: &str) -> bool {
@@ -733,6 +940,489 @@ pub fn build_espflash_command(args: &Value) -> Result<Value, BrokerError> {
             .ok_or_else(|| BrokerError::InvalidArg("'port' must be an absolute path".into()))?;
         validate_serial_port_path(port)?;
         obj.insert("port".into(), Value::String(port.into()));
+    }
+
+    Ok(Value::Object(obj))
+}
+
+/// Builds a `foley.stop` Wire Protocol v1 command JSON.
+#[must_use]
+pub fn build_foley_stop_command() -> Value {
+    json!({ "cmd": "foley.stop" })
+}
+
+/// Builds a validated `foley.mute` Wire Protocol v1 command JSON.
+pub fn build_foley_mute_command(args: &Value) -> Result<Value, BrokerError> {
+    let muted = args
+        .get("muted")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| BrokerError::InvalidArg("missing required boolean 'muted'".into()))?;
+    Ok(json!({
+        "cmd": "foley.mute",
+        "muted": muted,
+    }))
+}
+
+/// Builds a `config.get` Wire Protocol v1 command JSON.
+#[must_use]
+pub fn build_config_get_command() -> Value {
+    json!({ "cmd": "config.get" })
+}
+
+/// Builds a validated `config.set` Wire Protocol v1 command JSON enforcing all hardware safety
+/// bounds (`amoled_brightness: 0..=255`, `audio_volume: 0..=100`, `rgb_cap_ma: 50..=200`, etc.).
+pub fn build_config_set_command(args: &Value) -> Result<Value, BrokerError> {
+    let input = args
+        .as_object()
+        .ok_or_else(|| BrokerError::InvalidArg("config_set args must be a JSON object".into()))?;
+    for key in input.keys() {
+        if !matches!(
+            key.as_str(),
+            "amoled_brightness"
+                | "audio_volume"
+                | "audio_muted"
+                | "rgb_mode"
+                | "rgb_color"
+                | "rgb_brightness"
+                | "rgb_speed"
+                | "rgb_cap_ma"
+                | "default_avatar"
+                | "wifi_enabled"
+                | "wifi_ssid"
+                | "wifi_password"
+        ) {
+            return Err(BrokerError::InvalidArg(format!(
+                "unknown config_set key '{key}'"
+            )));
+        }
+    }
+
+    let mut obj = Map::new();
+    obj.insert("cmd".into(), Value::String("config.set".into()));
+
+    if let Some(v) = input.get("amoled_brightness") {
+        let b = v.as_u64().ok_or_else(|| {
+            BrokerError::InvalidArg("'amoled_brightness' must be an integer 0..=255".into())
+        })?;
+        if b > 255 {
+            return Err(BrokerError::InvalidArg(
+                "'amoled_brightness' must be in 0..=255".into(),
+            ));
+        }
+        obj.insert("amoled_brightness".into(), Value::from(b));
+    }
+
+    if let Some(v) = input.get("audio_volume") {
+        let vol = v.as_u64().ok_or_else(|| {
+            BrokerError::InvalidArg("'audio_volume' must be an integer 0..=100".into())
+        })?;
+        if vol > 100 {
+            return Err(BrokerError::InvalidArg(
+                "'audio_volume' must be in 0..=100".into(),
+            ));
+        }
+        obj.insert("audio_volume".into(), Value::from(vol));
+    }
+
+    if let Some(v) = input.get("audio_muted") {
+        let muted = v
+            .as_bool()
+            .ok_or_else(|| BrokerError::InvalidArg("'audio_muted' must be a boolean".into()))?;
+        obj.insert("audio_muted".into(), Value::Bool(muted));
+    }
+
+    if let Some(v) = input.get("rgb_mode") {
+        let mode = v
+            .as_str()
+            .ok_or_else(|| BrokerError::InvalidArg("'rgb_mode' must be a string".into()))?;
+        if !matches!(
+            mode,
+            "follow_avatar" | "breathe" | "pulse" | "solid" | "pad_sync" | "uwu_match" | "off"
+        ) {
+            return Err(BrokerError::InvalidArg(format!(
+                "invalid rgb_mode '{mode}'"
+            )));
+        }
+        obj.insert("rgb_mode".into(), Value::String(mode.into()));
+    }
+
+    if let Some(v) = input.get("rgb_color") {
+        let hex = v.as_str().ok_or_else(|| {
+            BrokerError::InvalidArg("'rgb_color' must be a #RRGGBB string".into())
+        })?;
+        if !is_valid_hex_rgb(hex) {
+            return Err(BrokerError::InvalidArg(format!(
+                "invalid #RRGGBB rgb_color '{hex}'"
+            )));
+        }
+        obj.insert("rgb_color".into(), Value::String(hex.into()));
+    }
+
+    if let Some(v) = input.get("rgb_brightness") {
+        let b = v.as_u64().ok_or_else(|| {
+            BrokerError::InvalidArg("'rgb_brightness' must be an integer 0..=100".into())
+        })?;
+        if b > 100 {
+            return Err(BrokerError::InvalidArg(
+                "'rgb_brightness' must be in 0..=100".into(),
+            ));
+        }
+        obj.insert("rgb_brightness".into(), Value::from(b));
+    }
+
+    if let Some(v) = input.get("rgb_speed") {
+        let s = v.as_u64().ok_or_else(|| {
+            BrokerError::InvalidArg("'rgb_speed' must be an integer 0..=100".into())
+        })?;
+        if s > 100 {
+            return Err(BrokerError::InvalidArg(
+                "'rgb_speed' must be in 0..=100".into(),
+            ));
+        }
+        obj.insert("rgb_speed".into(), Value::from(s));
+    }
+
+    if let Some(v) = input.get("rgb_cap_ma") {
+        let cap = v.as_u64().ok_or_else(|| {
+            BrokerError::InvalidArg("'rgb_cap_ma' must be an integer 50..=200".into())
+        })?;
+        if !(OWO_RGB_MIN_CAP_MA..=OWO_RGB_MAX_CAP_MA).contains(&cap) {
+            return Err(BrokerError::InvalidArg(format!(
+                "'rgb_cap_ma' ({cap}) must be in {OWO_RGB_MIN_CAP_MA}..={OWO_RGB_MAX_CAP_MA}"
+            )));
+        }
+        obj.insert("rgb_cap_ma".into(), Value::from(cap));
+    }
+
+    if let Some(v) = input.get("default_avatar") {
+        let state = v
+            .as_str()
+            .ok_or_else(|| BrokerError::InvalidArg("'default_avatar' must be a string".into()))?;
+        if !matches!(
+            state,
+            "idle" | "thinking" | "working" | "happy" | "alert" | "sleeping"
+        ) {
+            return Err(BrokerError::InvalidArg(format!(
+                "invalid default_avatar '{state}'"
+            )));
+        }
+        obj.insert("default_avatar".into(), Value::String(state.into()));
+    }
+
+    if let Some(v) = input.get("wifi_enabled") {
+        let enabled = v
+            .as_bool()
+            .ok_or_else(|| BrokerError::InvalidArg("'wifi_enabled' must be a boolean".into()))?;
+        obj.insert("wifi_enabled".into(), Value::Bool(enabled));
+    }
+
+    let has_ssid = if let Some(v) = input.get("wifi_ssid") {
+        let ssid = v
+            .as_str()
+            .ok_or_else(|| BrokerError::InvalidArg("'wifi_ssid' must be a string".into()))?;
+        if ssid.len() > MAX_WIFI_SSID_BYTES {
+            return Err(BrokerError::InvalidArg(format!(
+                "'wifi_ssid' exceeds {MAX_WIFI_SSID_BYTES} UTF-8 bytes"
+            )));
+        }
+        obj.insert("wifi_ssid".into(), Value::String(ssid.into()));
+        true
+    } else {
+        false
+    };
+
+    if let Some(v) = input.get("wifi_password") {
+        if !has_ssid {
+            return Err(BrokerError::InvalidArg(
+                "'wifi_password' requires 'wifi_ssid'".into(),
+            ));
+        }
+        let pass = v
+            .as_str()
+            .ok_or_else(|| BrokerError::InvalidArg("'wifi_password' must be a string".into()))?;
+        if pass.len() > MAX_WIFI_PASSWORD_BYTES {
+            return Err(BrokerError::InvalidArg(format!(
+                "'wifi_password' exceeds {MAX_WIFI_PASSWORD_BYTES} UTF-8 bytes"
+            )));
+        }
+        obj.insert("wifi_password".into(), Value::String(pass.into()));
+    }
+
+    Ok(Value::Object(obj))
+}
+
+/// Builds a validated `anim.play` Wire Protocol v1 command JSON.
+pub fn build_anim_play_command(args: &Value) -> Result<Value, BrokerError> {
+    let asset_id = args
+        .get("asset_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BrokerError::InvalidArg("missing required string 'asset_id'".into()))?;
+    if !is_valid_clip_id(asset_id) {
+        return Err(BrokerError::InvalidArg(format!(
+            "invalid asset_id '{asset_id}'"
+        )));
+    }
+    let mut obj = Map::new();
+    obj.insert("cmd".into(), Value::String("anim.play".into()));
+    obj.insert("asset_id".into(), Value::String(asset_id.into()));
+
+    if let Some(dur_val) = args.get("duration_ms")
+        && !dur_val.is_null()
+    {
+        let dur = dur_val.as_u64().ok_or_else(|| {
+            BrokerError::InvalidArg("'duration_ms' must be an integer >= 0".into())
+        })?;
+        if dur > i32::MAX as u64 {
+            return Err(BrokerError::InvalidArg(format!(
+                "'duration_ms' exceeds {}",
+                i32::MAX
+            )));
+        }
+        obj.insert("duration_ms".into(), Value::from(dur));
+    }
+
+    if let Some(loop_val) = args.get("loop")
+        && !loop_val.is_null()
+    {
+        let looped = loop_val
+            .as_bool()
+            .ok_or_else(|| BrokerError::InvalidArg("'loop' must be a boolean".into()))?;
+        obj.insert("loop".into(), Value::Bool(looped));
+    }
+
+    Ok(Value::Object(obj))
+}
+
+/// Builds a validated `frame.push` (`0x02` `BINARY_PIXEL`) 12-byte big-endian header + pixel
+/// payload matching `PROTOCOL.md` §6 (`x, y, w, h` even within `600x450`, `data_len <= 4078`).
+pub fn build_frame_push_payload(args: &Value) -> Result<Vec<u8>, BrokerError> {
+    let parse_u16 = |key: &str| -> Result<u16, BrokerError> {
+        let raw = args
+            .get(key)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| BrokerError::InvalidArg(format!("missing required integer '{key}'")))?;
+        u16::try_from(raw)
+            .map_err(|_| BrokerError::InvalidArg(format!("'{key}' ({raw}) out of u16 range")))
+    };
+
+    let x = parse_u16("x")?;
+    let y = parse_u16("y")?;
+    let w = parse_u16("w")?;
+    let h = parse_u16("h")?;
+
+    if !x.is_multiple_of(2) || !y.is_multiple_of(2) || !w.is_multiple_of(2) || !h.is_multiple_of(2)
+    {
+        return Err(BrokerError::InvalidArg(
+            "frame.push coordinates (x, y, w, h) must all be even (RM690B0 2-pixel alignment)"
+                .into(),
+        ));
+    }
+    if w < 2 || h < 2 {
+        return Err(BrokerError::InvalidArg(
+            "frame.push 'w' and 'h' must be >= 2".into(),
+        ));
+    }
+    if u32::from(x) + u32::from(w) > u32::from(OWO_DISPLAY_WIDTH)
+        || u32::from(y) + u32::from(h) > u32::from(OWO_DISPLAY_HEIGHT)
+    {
+        return Err(BrokerError::InvalidArg(format!(
+            "frame.push rect ({x},{y},{w}x{h}) exceeds {OWO_DISPLAY_WIDTH}x{OWO_DISPLAY_HEIGHT} display bounds"
+        )));
+    }
+
+    let encoding: u8 = match args.get("encoding") {
+        Some(Value::String(s)) => match s.as_str() {
+            "rgb565_raw" => 0,
+            "rgb565_rle" => 1,
+            other => {
+                return Err(BrokerError::InvalidArg(format!(
+                    "unsupported frame.push encoding '{other}' (expected rgb565_raw|rgb565_rle)"
+                )));
+            }
+        },
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(0) => 0,
+            Some(1) => 1,
+            _ => {
+                return Err(BrokerError::InvalidArg(
+                    "unsupported frame.push encoding (expected 0=rgb565_raw or 1=rgb565_rle)"
+                        .into(),
+                ));
+            }
+        },
+        _ => {
+            return Err(BrokerError::InvalidArg(
+                "missing required 'encoding' (rgb565_raw|rgb565_rle)".into(),
+            ));
+        }
+    };
+
+    let flags: u8 = match args.get("flags") {
+        None | Some(Value::Null) => 1,
+        Some(v) => {
+            let raw = v.as_u64().ok_or_else(|| {
+                BrokerError::InvalidArg("'flags' must be an integer 0..=255".into())
+            })?;
+            u8::try_from(raw)
+                .map_err(|_| BrokerError::InvalidArg("'flags' must be in 0..=255".into()))?
+        }
+    };
+
+    let data_b64 = args
+        .get("data_b64")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            BrokerError::InvalidArg("missing required base64 string 'data_b64'".into())
+        })?;
+    let pixel_bytes = decode_base64_strict(data_b64, MAX_PIXEL_DATA_BYTES)?;
+    if pixel_bytes.is_empty() {
+        return Err(BrokerError::InvalidArg(
+            "frame.push 'data_b64' must not be empty".into(),
+        ));
+    }
+
+    if encoding == 0 {
+        let expected_len = usize::from(w) * usize::from(h) * 2;
+        if pixel_bytes.len() != expected_len {
+            return Err(BrokerError::InvalidArg(format!(
+                "rgb565_raw pixel payload length {} does not match w*h*2 ({expected_len})",
+                pixel_bytes.len()
+            )));
+        }
+    } else if !pixel_bytes.len().is_multiple_of(3) {
+        return Err(BrokerError::InvalidArg(
+            "rgb565_rle pixel payload length must be a multiple of 3 bytes".into(),
+        ));
+    }
+
+    let data_len = u16::try_from(pixel_bytes.len()).map_err(|_| BrokerError::PayloadTooLarge)?;
+    let mut payload = Vec::with_capacity(12 + pixel_bytes.len());
+    payload.extend_from_slice(&x.to_be_bytes());
+    payload.extend_from_slice(&y.to_be_bytes());
+    payload.extend_from_slice(&w.to_be_bytes());
+    payload.extend_from_slice(&h.to_be_bytes());
+    payload.push(encoding);
+    payload.push(flags);
+    payload.extend_from_slice(&data_len.to_be_bytes());
+    payload.extend_from_slice(&pixel_bytes);
+    Ok(payload)
+}
+
+/// Builds a validated `asset.upload` Wire Protocol v1 command JSON (`<= 256 KiB` total,
+/// `<= 2048` raw bytes per chunk).
+pub fn build_asset_upload_command(args: &Value) -> Result<Value, BrokerError> {
+    let asset_id = args
+        .get("asset_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BrokerError::InvalidArg("missing required string 'asset_id'".into()))?;
+    if !is_valid_clip_id(asset_id) {
+        return Err(BrokerError::InvalidArg(format!(
+            "invalid asset_id '{asset_id}'"
+        )));
+    }
+    let kind = args
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BrokerError::InvalidArg("missing required string 'kind'".into()))?;
+    if !matches!(kind, "avatar" | "foley_wav") {
+        return Err(BrokerError::InvalidArg(format!(
+            "invalid asset kind '{kind}' (expected avatar|foley_wav)"
+        )));
+    }
+    let offset = args
+        .get("offset")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| BrokerError::InvalidArg("missing required integer 'offset'".into()))?;
+    let total_size = args
+        .get("total_size")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| BrokerError::InvalidArg("missing required integer 'total_size'".into()))?;
+    if total_size == 0 || total_size > MAX_ASSET_BYTES as u64 {
+        return Err(BrokerError::InvalidArg(format!(
+            "'total_size' ({total_size}) must be in 1..={MAX_ASSET_BYTES}"
+        )));
+    }
+    let data_b64 = args
+        .get("data_b64")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BrokerError::InvalidArg("missing required string 'data_b64'".into()))?;
+    let decoded = decode_base64_strict(data_b64, MAX_ASSET_UPLOAD_CHUNK_BYTES)?;
+    let is_final = args
+        .get("final")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| BrokerError::InvalidArg("missing required boolean 'final'".into()))?;
+
+    let end = offset
+        .checked_add(decoded.len() as u64)
+        .ok_or_else(|| BrokerError::InvalidArg("asset upload offset overflow".into()))?;
+    if end > total_size {
+        return Err(BrokerError::InvalidArg(format!(
+            "asset upload offset + chunk_len ({end}) exceeds total_size ({total_size})"
+        )));
+    }
+    if is_final && end != total_size {
+        return Err(BrokerError::InvalidArg(format!(
+            "final asset upload chunk ends at {end}, expected total_size {total_size}"
+        )));
+    }
+
+    Ok(json!({
+        "cmd": "asset.upload",
+        "asset_id": asset_id,
+        "kind": kind,
+        "offset": offset,
+        "total_size": total_size,
+        "data_b64": data_b64,
+        "final": is_final,
+    }))
+}
+
+/// Builds an `asset.list` Wire Protocol v1 command JSON.
+#[must_use]
+pub fn build_asset_list_command() -> Value {
+    json!({ "cmd": "asset.list" })
+}
+
+/// Builds a validated `asset.delete` Wire Protocol v1 command JSON.
+pub fn build_asset_delete_command(args: &Value) -> Result<Value, BrokerError> {
+    let asset_id = args
+        .get("asset_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BrokerError::InvalidArg("missing required string 'asset_id'".into()))?;
+    if !is_valid_clip_id(asset_id) {
+        return Err(BrokerError::InvalidArg(format!(
+            "invalid asset_id '{asset_id}'"
+        )));
+    }
+    Ok(json!({
+        "cmd": "asset.delete",
+        "asset_id": asset_id,
+    }))
+}
+
+/// Builds a validated `telemetry.subscribe` Wire Protocol v1 command JSON.
+pub fn build_telemetry_subscribe_command(args: &Value) -> Result<Value, BrokerError> {
+    let enabled = args
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| BrokerError::InvalidArg("missing required boolean 'enabled'".into()))?;
+    let mut obj = Map::new();
+    obj.insert("cmd".into(), Value::String("telemetry.subscribe".into()));
+    obj.insert("enabled".into(), Value::Bool(enabled));
+
+    if let Some(rate_val) = args.get("rate_hz")
+        && !rate_val.is_null()
+    {
+        let rate = rate_val
+            .as_u64()
+            .ok_or_else(|| BrokerError::InvalidArg("'rate_hz' must be an integer".into()))?;
+        let min_rate = if enabled { 1 } else { 0 };
+        if rate < min_rate || rate > 30 {
+            return Err(BrokerError::InvalidArg(format!(
+                "'rate_hz' ({rate}) must be in {min_rate}..=30"
+            )));
+        }
+        obj.insert("rate_hz".into(), Value::from(rate));
     }
 
     Ok(Value::Object(obj))

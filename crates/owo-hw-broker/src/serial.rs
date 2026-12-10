@@ -23,6 +23,14 @@ pub trait HardwareTransport: Send {
     /// Sends one Wire Protocol v1 JSON command and returns the matching decoded JSON response.
     fn send_command(&mut self, command: &Value) -> Result<Value, BrokerError>;
 
+    /// Sends one Wire Protocol v1 binary pixel frame (`0x02`, `frame.push`) and returns the
+    /// matching decoded JSON response.
+    fn send_binary_pixel_frame(&mut self, _payload: &[u8]) -> Result<Value, BrokerError> {
+        Err(BrokerError::Transport(
+            "binary pixel frames are not supported by this transport".into(),
+        ))
+    }
+
     /// Returns `true` when currently connected to a handshaken OwO Terminal.
     fn is_connected(&self) -> bool;
 
@@ -558,6 +566,25 @@ impl HardwareTransport for MacOsSerialTransport {
         }
     }
 
+    fn send_binary_pixel_frame(&mut self, payload: &[u8]) -> Result<Value, BrokerError> {
+        let seq = take_next_sequence(&mut self.next_seq);
+        let wire = pack_wire_frame(OwoWireFrameType::BinaryPixel, seq, payload)?;
+        let timeout = self.response_timeout;
+
+        let link = self.ensure_connected()?;
+        if let Err(err) = link.write_all_bounded(&wire, timeout) {
+            self.link = None;
+            return Err(err);
+        }
+        match link.read_response_for_seq(seq, timeout) {
+            Ok(resp) => Ok(resp),
+            Err(err) => {
+                self.link = None;
+                Err(err)
+            }
+        }
+    }
+
     fn is_connected(&self) -> bool {
         self.link.is_some()
     }
@@ -586,6 +613,17 @@ pub struct MockHardwareTransport {
     rgb_mode: String,
     rgb_color: String,
     rgb_brightness: u8,
+    rgb_speed: u8,
+    rgb_cap_ma: u16,
+    amoled_brightness: u8,
+    audio_volume: u8,
+    audio_muted: bool,
+    default_avatar: String,
+    wifi_enabled: bool,
+    wifi_configured: bool,
+    telemetry_enabled: bool,
+    telemetry_rate_hz: u8,
+    assets: std::collections::BTreeMap<String, (String, u64)>,
     foley_plays: u64,
     frames_processed: u64,
     host_decoder: WireFrameStreamDecoder,
@@ -613,6 +651,17 @@ impl MockHardwareTransport {
             rgb_mode: "follow_avatar".into(),
             rgb_color: "#7C5CFF".into(),
             rgb_brightness: 65,
+            rgb_speed: 50,
+            rgb_cap_ma: 180,
+            amoled_brightness: 200,
+            audio_volume: 70,
+            audio_muted: false,
+            default_avatar: "idle".into(),
+            wifi_enabled: false,
+            wifi_configured: false,
+            telemetry_enabled: false,
+            telemetry_rate_hz: 0,
+            assets: std::collections::BTreeMap::new(),
             foley_plays: 0,
             frames_processed: 0,
             host_decoder: WireFrameStreamDecoder::new(),
@@ -753,6 +802,180 @@ impl MockHardwareTransport {
                     "factory_wiped": true
                 })
             }
+            "foley.stop" => json!({
+                "ok": true,
+                "cmd": "foley.stop",
+                "code": 0
+            }),
+            "foley.mute" => {
+                if let Some(m) = req.get("muted").and_then(Value::as_bool) {
+                    self.audio_muted = m;
+                }
+                json!({
+                    "ok": true,
+                    "cmd": "foley.mute",
+                    "code": 0,
+                    "audio_muted": self.audio_muted
+                })
+            }
+            "anim.play" => {
+                let asset_id = req.get("asset_id").and_then(Value::as_str).unwrap_or("");
+                json!({
+                    "ok": true,
+                    "cmd": "anim.play",
+                    "code": 0,
+                    "asset_id": asset_id
+                })
+            }
+            "config.get" => json!({
+                "ok": true,
+                "cmd": "config.get",
+                "code": 0,
+                "amoled_brightness": self.amoled_brightness,
+                "audio_volume": self.audio_volume,
+                "audio_muted": self.audio_muted,
+                "rgb_mode": self.rgb_mode,
+                "rgb_color": self.rgb_color,
+                "rgb_brightness": self.rgb_brightness,
+                "rgb_speed": self.rgb_speed,
+                "rgb_cap_ma": self.rgb_cap_ma,
+                "default_avatar": self.default_avatar,
+                "wifi_enabled": self.wifi_enabled,
+                "wifi_configured": self.wifi_configured
+            }),
+            "config.set" => {
+                if let Some(v) = req.get("amoled_brightness").and_then(Value::as_u64) {
+                    self.amoled_brightness = v as u8;
+                }
+                if let Some(v) = req.get("audio_volume").and_then(Value::as_u64) {
+                    self.audio_volume = v as u8;
+                }
+                if let Some(v) = req.get("audio_muted").and_then(Value::as_bool) {
+                    self.audio_muted = v;
+                }
+                if let Some(v) = req.get("rgb_mode").and_then(Value::as_str) {
+                    self.rgb_mode = v.to_string();
+                }
+                if let Some(v) = req.get("rgb_color").and_then(Value::as_str) {
+                    self.rgb_color = v.to_string();
+                }
+                if let Some(v) = req.get("rgb_brightness").and_then(Value::as_u64) {
+                    self.rgb_brightness = v as u8;
+                }
+                if let Some(v) = req.get("rgb_speed").and_then(Value::as_u64) {
+                    self.rgb_speed = v as u8;
+                }
+                if let Some(v) = req.get("rgb_cap_ma").and_then(Value::as_u64) {
+                    self.rgb_cap_ma = v as u16;
+                }
+                if let Some(v) = req.get("default_avatar").and_then(Value::as_str) {
+                    self.default_avatar = v.to_string();
+                }
+                if let Some(v) = req.get("wifi_enabled").and_then(Value::as_bool) {
+                    self.wifi_enabled = v;
+                }
+                if let Some(ssid) = req.get("wifi_ssid").and_then(Value::as_str) {
+                    self.wifi_configured = !ssid.is_empty();
+                    if ssid.is_empty() {
+                        self.wifi_enabled = false;
+                    }
+                }
+                json!({
+                    "ok": true,
+                    "cmd": "config.set",
+                    "code": 0,
+                    "amoled_brightness": self.amoled_brightness,
+                    "audio_volume": self.audio_volume,
+                    "audio_muted": self.audio_muted,
+                    "rgb_mode": self.rgb_mode,
+                    "rgb_color": self.rgb_color,
+                    "rgb_brightness": self.rgb_brightness,
+                    "rgb_speed": self.rgb_speed,
+                    "rgb_cap_ma": self.rgb_cap_ma,
+                    "default_avatar": self.default_avatar,
+                    "wifi_enabled": self.wifi_enabled,
+                    "wifi_configured": self.wifi_configured
+                })
+            }
+            "asset.upload" => {
+                let asset_id = req.get("asset_id").and_then(Value::as_str).unwrap_or("");
+                let kind = req.get("kind").and_then(Value::as_str).unwrap_or("avatar");
+                let total_size = req.get("total_size").and_then(Value::as_u64).unwrap_or(0);
+                let is_final = req.get("final").and_then(Value::as_bool).unwrap_or(false);
+                let data_b64 = req.get("data_b64").and_then(Value::as_str).unwrap_or("");
+                let bytes_written = crate::protocol::decode_base64_strict(
+                    data_b64,
+                    crate::protocol::MAX_ASSET_UPLOAD_CHUNK_BYTES,
+                )
+                .map_or(0, |b| b.len());
+                if is_final && !asset_id.is_empty() {
+                    self.assets
+                        .insert(asset_id.to_string(), (kind.to_string(), total_size));
+                }
+                json!({
+                    "ok": true,
+                    "cmd": "asset.upload",
+                    "code": 0,
+                    "asset_id": asset_id,
+                    "bytes_written": bytes_written,
+                    "complete": is_final
+                })
+            }
+            "asset.list" => {
+                let items: Vec<Value> = self
+                    .assets
+                    .iter()
+                    .map(|(id, (kind, size))| {
+                        json!({
+                            "asset_id": id,
+                            "kind": kind,
+                            "size": size
+                        })
+                    })
+                    .collect();
+                json!({
+                    "ok": true,
+                    "cmd": "asset.list",
+                    "code": 0,
+                    "assets": items
+                })
+            }
+            "asset.delete" => {
+                let asset_id = req.get("asset_id").and_then(Value::as_str).unwrap_or("");
+                if self.assets.remove(asset_id).is_some() {
+                    json!({
+                        "ok": true,
+                        "cmd": "asset.delete",
+                        "code": 0,
+                        "asset_id": asset_id
+                    })
+                } else {
+                    json!({
+                        "ok": false,
+                        "cmd": "asset.delete",
+                        "code": 11,
+                        "err": "ERR_NOT_FOUND",
+                        "asset_id": asset_id
+                    })
+                }
+            }
+            "telemetry.subscribe" => {
+                let enabled = req.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                let rate = if enabled {
+                    req.get("rate_hz").and_then(Value::as_u64).unwrap_or(25) as u8
+                } else {
+                    0
+                };
+                self.telemetry_enabled = enabled;
+                self.telemetry_rate_hz = rate;
+                json!({
+                    "ok": true,
+                    "cmd": "telemetry.subscribe",
+                    "code": 0,
+                    "enabled": enabled,
+                    "rate_hz": rate
+                })
+            }
             "system.bootloader" => {
                 if req.get("confirm").and_then(Value::as_str) != Some("ESPFLASH") {
                     return json!({
@@ -807,6 +1030,66 @@ impl HardwareTransport for MockHardwareTransport {
         let resp_bytes = serde_json::to_vec(&resp_val).map_err(|_| BrokerError::Framing)?;
         let resp_wire = pack_wire_frame(OwoWireFrameType::Response, seq, &resp_bytes)?;
 
+        let decoded_resp = self
+            .host_decoder
+            .feed(&resp_wire)
+            .into_iter()
+            .next()
+            .ok_or(BrokerError::Framing)??;
+        if decoded_resp.frame_type != OwoWireFrameType::Response || decoded_resp.sequence_id != seq
+        {
+            return Err(BrokerError::Framing);
+        }
+        serde_json::from_slice(&decoded_resp.payload).map_err(|_| BrokerError::Framing)
+    }
+
+    fn send_binary_pixel_frame(&mut self, payload: &[u8]) -> Result<Value, BrokerError> {
+        if !self.connected {
+            return Err(BrokerError::Disconnected("mock device unplugged".into()));
+        }
+        let seq = take_next_sequence(&mut self.next_seq);
+        let req_wire = pack_wire_frame(OwoWireFrameType::BinaryPixel, seq, payload)?;
+
+        let decoded_req = self
+            .device_decoder
+            .feed(&req_wire)
+            .into_iter()
+            .next()
+            .ok_or(BrokerError::Framing)??;
+        if decoded_req.frame_type != OwoWireFrameType::BinaryPixel || decoded_req.sequence_id != seq
+        {
+            return Err(BrokerError::Framing);
+        }
+        self.frames_processed += 1;
+
+        let p = &decoded_req.payload;
+        let resp_val = if p.len() < 12 {
+            json!({
+                "ok": false,
+                "cmd": "frame.push",
+                "code": 2,
+                "err": "ERR_FRAMING"
+            })
+        } else {
+            let x = u16::from_be_bytes([p[0], p[1]]);
+            let y = u16::from_be_bytes([p[2], p[3]]);
+            let w = u16::from_be_bytes([p[4], p[5]]);
+            let h = u16::from_be_bytes([p[6], p[7]]);
+            let flags = p[9];
+            json!({
+                "ok": true,
+                "cmd": "frame.push",
+                "code": 0,
+                "x": x,
+                "y": y,
+                "w": w,
+                "h": h,
+                "flushed": (flags & 0x01) != 0
+            })
+        };
+
+        let resp_bytes = serde_json::to_vec(&resp_val).map_err(|_| BrokerError::Framing)?;
+        let resp_wire = pack_wire_frame(OwoWireFrameType::Response, seq, &resp_bytes)?;
         let decoded_resp = self
             .host_decoder
             .feed(&resp_wire)
