@@ -612,9 +612,14 @@ pub fn is_hard_denied(
     )
 }
 
-/// Non-overridable per-service hard denials matching `mcp-policy.schema.json`, honoring opt-in
-/// `AllowSafety` kill-switches under `PolicyTier::ReadOnly` (still denied under `PolicyTier::Off`
-/// and never bypassing `config`/`harness`/`speak` or per-service hard-denied actions).
+/// Non-overridable per-service hard denials matching Pillar 2 & ADR-0014 invariants, honoring
+/// opt-in `AllowSafety` kill-switches under `PolicyTier::ReadOnly` (still denied under
+/// `PolicyTier::Off`).
+///
+/// Even under default-open `PolicyTier::Allow`, `speak` never exposes raw audio, vault keys, or
+/// destructive actions (Pillar 2 privacy invariant), and `maker` never exposes cloud upload,
+/// remote fabrication, or destructive actions (ADR-0014 local-only invariant). `mux` orchestration
+/// actions honor `mux_allow_orchestrate` (default `true` under `PolicyTier::Allow`).
 #[must_use]
 pub fn is_hard_denied_with_safety(
     service: &str,

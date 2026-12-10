@@ -17,8 +17,9 @@ pub mod sha256;
 pub mod watcher;
 
 pub use edit::{
-    BootstrapReport, DEFAULT_MCP_POLICY_TOML, bootstrap_ui_config_dir, get_effective_key,
-    get_file_key, parse_cli_value, remove_mux_app, set_config_key, upsert_mux_app,
+    BootstrapReport, DEFAULT_MCP_POLICY_TOML, PolicyMigrationReport, bootstrap_ui_config_dir,
+    get_effective_key, get_file_key, is_legacy_v1_mcp_policy, migrate_legacy_mcp_policy,
+    parse_cli_value, remove_mux_app, reset_mcp_policy, set_config_key, upsert_mux_app,
 };
 pub use effective::{
     ConfigDiagnostic, ConfigStore, EffectiveConfig, LkgConfigStore, resolve_profile,

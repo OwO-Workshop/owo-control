@@ -209,7 +209,7 @@ impl HubRouter {
             }];
         }
 
-        let policy = if *origin == CallerOrigin::AgentMcp {
+        let policy = if matches!(origin, CallerOrigin::AgentMcp | CallerOrigin::PtyDescendant) {
             load_mcp_policy(&self.config_dir).ok()
         } else {
             None
@@ -271,7 +271,7 @@ impl HubRouter {
             }];
         }
 
-        let policy = if *origin == CallerOrigin::AgentMcp {
+        let policy = if matches!(origin, CallerOrigin::AgentMcp | CallerOrigin::PtyDescendant) {
             load_mcp_policy(&self.config_dir).ok()
         } else {
             None
@@ -352,7 +352,7 @@ impl HubRouter {
         }
 
         let owning_svc = config_file_owning_service(&params.file);
-        if *origin == CallerOrigin::AgentMcp {
+        if matches!(origin, CallerOrigin::AgentMcp | CallerOrigin::PtyDescendant) {
             let policy = load_mcp_policy(&self.config_dir).ok();
             if !is_service_visible(policy.as_ref(), "config", origin)
                 || !is_service_visible(policy.as_ref(), owning_svc, origin)
@@ -362,10 +362,7 @@ impl HubRouter {
                     req_id,
                     error: ErrorObject::new(
                         ErrorCode::PolicyDenied,
-                        format!(
-                            "Access to '{}' is denied by mcp-policy.toml for AgentMcp.",
-                            params.file
-                        ),
+                        format!("Access to '{}' is denied by mcp-policy.toml.", params.file),
                     ),
                     close_after: false,
                 }];

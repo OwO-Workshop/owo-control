@@ -491,8 +491,9 @@ impl HubRouter {
             }];
         }
 
-        // PTY-ancestry check for hub mutations.
-        if is_pty_descendant_blocked(origin, method, None) {
+        // PTY-ancestry check for hub mutations (honors opt-in `deny_pty_descendants`).
+        let policy = load_mcp_policy(&self.config_dir).ok();
+        if is_pty_descendant_blocked(origin, method, None, policy.as_ref()) {
             return vec![RouteAction::ReplyErr {
                 conn_id,
                 req_id,
@@ -594,7 +595,11 @@ impl HubRouter {
         let is_pty =
             *origin == CallerOrigin::PtyDescendant || is_pid_descendant_of_any(peer.pid, &mux_pids);
         if is_pty {
-            return Vec::new();
+            let deny_pty = load_mcp_policy(&self.config_dir)
+                .map_or(true, |p| p.denies_pty_descendants("control"));
+            if deny_pty {
+                return Vec::new();
+            }
         }
         let params_val = Value::Object(params.clone());
         if enforce_no_secrets(method, &params_val).is_err() {

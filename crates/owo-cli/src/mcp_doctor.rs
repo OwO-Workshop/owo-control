@@ -46,8 +46,8 @@ pub struct DoctorReport {
 pub fn run_doctor(config_dir: &Path, runtime_dir: &Path) -> DoctorReport {
     let mut recommendations = Vec::new();
 
-    let config_dir_ok = if config_dir.exists() {
-        match verify_dir_permissions(config_dir) {
+    let config_dir_ok = match fs::symlink_metadata(config_dir) {
+        Ok(_) => match verify_dir_permissions(config_dir) {
             Ok(()) => true,
             Err(e) => {
                 recommendations.push(format!(
@@ -56,13 +56,15 @@ pub fn run_doctor(config_dir: &Path, runtime_dir: &Path) -> DoctorReport {
                 ));
                 false
             }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            recommendations.push(format!(
+                "Cannot inspect config dir {}: {e}",
+                config_dir.display()
+            ));
+            false
         }
-    } else {
-        recommendations.push(format!(
-            "Create Zone 1 config dir with mode 0700: mkdir -m 700 -p {}",
-            config_dir.display()
-        ));
-        false
     };
 
     let policy_path = ConfigFile::mcp_policy().path_in(config_dir);
@@ -70,10 +72,20 @@ pub fn run_doctor(config_dir: &Path, runtime_dir: &Path) -> DoctorReport {
     let (policy, policy_valid, diag) = store.load_mcp_policy_fail_closed();
     let policy_error = diag.map(|d| d.message);
     if !policy_valid {
-        recommendations.push(format!(
-            "Fix or remove invalid {} (must be 0600 non-symlink); failing closed to 'deny' until valid.",
-            policy_path.display()
-        ));
+        if policy_error
+            .as_deref()
+            .is_some_and(|m| m.contains("legacy v1"))
+        {
+            recommendations.push(format!(
+                "Migrate legacy v1 {} via `owo doctor --fix` or `owo config policy reset`; failing closed to 'deny' until valid.",
+                policy_path.display()
+            ));
+        } else {
+            recommendations.push(format!(
+                "Fix or remove invalid {} (must be 0600 non-symlink); failing closed to 'deny' until valid.",
+                policy_path.display()
+            ));
+        }
     }
 
     let service_tiers: Vec<(String, String)> = allowed_policy_services()

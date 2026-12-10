@@ -314,7 +314,7 @@ pub fn build_setup_status(
             detail: if doctor.mcp.policy_valid {
                 "mcp-policy.toml valid".into()
             } else {
-                "missing or invalid -> failing closed to off".into()
+                "invalid or insecure -> failing closed to deny".into()
             },
         },
         ReadinessCheck {

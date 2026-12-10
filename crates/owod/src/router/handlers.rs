@@ -614,7 +614,7 @@ impl HubRouter {
             }];
         }
 
-        if subscribe && *origin == CallerOrigin::AgentMcp {
+        if subscribe && matches!(origin, CallerOrigin::AgentMcp | CallerOrigin::PtyDescendant) {
             let policy = load_mcp_policy(&self.config_dir).ok();
             for topic in &params.topics {
                 let owning_svc = topic_owning_service(topic);
@@ -624,7 +624,7 @@ impl HubRouter {
                         req_id,
                         error: ErrorObject::new(
                             ErrorCode::PolicyDenied,
-                            format!("Topic '{topic}' is denied by mcp-policy.toml for AgentMcp."),
+                            format!("Topic '{topic}' is denied by mcp-policy.toml."),
                         ),
                         close_after: false,
                     }];
@@ -697,8 +697,9 @@ impl HubRouter {
             }];
         };
 
-        // Step 3: Peer origin & PTY-ancestry gate.
-        if is_pty_descendant_blocked(origin, "command.invoke", Some(service_id)) {
+        // Step 3: Peer origin & PTY-ancestry gate (honors opt-in `deny_pty_descendants`).
+        let policy = load_mcp_policy(&self.config_dir).ok();
+        if is_pty_descendant_blocked(origin, "command.invoke", Some(service_id), policy.as_ref()) {
             self.record_invoke_denial(
                 req_id,
                 service_id,

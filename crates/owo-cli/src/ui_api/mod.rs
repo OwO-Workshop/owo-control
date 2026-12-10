@@ -474,7 +474,7 @@ impl UiAppState {
         }
 
         match tier {
-            PolicyTier::Allow | PolicyTier::ReadOnly => {
+            PolicyTier::Allow | PolicyTier::ReadOnly | PolicyTier::PromptUser => {
                 match self.invoke_checked_tool(
                     service,
                     tool,
@@ -487,7 +487,7 @@ impl UiAppState {
                     Err(reply) => reply,
                 }
             }
-            PolicyTier::PromptUser | PolicyTier::Off => ApiReply::forbidden(format!(
+            PolicyTier::Off => ApiReply::forbidden(format!(
                 "service '{service}' is disabled by mcp-policy.toml"
             )),
         }

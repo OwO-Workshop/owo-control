@@ -623,9 +623,10 @@ mode = "read-only"
         .map_err(|e| e.to_string())?;
     assert!(sub_ok.get("subscribed").is_some());
 
-    // 5. Router-level check: CallerOrigin::PtyDescendant is rejected with PTY_ANCESTRY_DENIED
-    // across all state/config/event methods.
-    let mut router = HubRouter::new(cfg_dir, rt_dir, "0.1.0".into(), true);
+    // 5. Router-level check: CallerOrigin::PtyDescendant is permitted by default
+    // (`deny_pty_descendants = false`) and rejected with PTY_ANCESTRY_DENIED when
+    // `[services.control] deny_pty_descendants = true` is opted into.
+    let mut router = HubRouter::new(cfg_dir.clone(), rt_dir, "0.1.0".into(), true);
     let now = Instant::now();
     let mut lim = PeerRateLimiter::new(now);
     let pty_peer = VerifiedPeer {
@@ -637,6 +638,32 @@ mode = "read-only"
         code_signing: None,
         origin: CallerOrigin::PtyDescendant,
     };
+
+    // 5a. Under default-open (`deny_pty_descendants = false`), PTY descendant can read state.
+    let open_actions = router.route_request(
+        99,
+        1,
+        "state.get",
+        Map::new(),
+        &pty_peer,
+        true,
+        Some(PeerRole::Client),
+        &CallerOrigin::PtyDescendant,
+        Some("pty-1"),
+        &mut lim,
+        &[99],
+        now,
+    );
+    assert!(
+        matches!(open_actions.first(), Some(RouteAction::ReplyOk { .. })),
+        "default-open must allow PtyDescendant state.get, got {open_actions:?}"
+    );
+
+    // 5b. With opt-in `[services.control] deny_pty_descendants = true`, all 6 methods reject.
+    write_policy(
+        &cfg_dir,
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.control]\ndeny_pty_descendants = true\n",
+    )?;
     for method in [
         "state.publish",
         "state.get",
@@ -664,7 +691,7 @@ mode = "read-only"
                 assert_eq!(
                     error.code,
                     ErrorCode::PtyAncestryDenied,
-                    "method {method} must return PTY_ANCESTRY_DENIED"
+                    "method {method} must return PTY_ANCESTRY_DENIED when deny_pty_descendants=true"
                 );
             }
             other => {
@@ -672,6 +699,33 @@ mode = "read-only"
                     "expected PtyAncestryDenied for {method}, got {other:?}"
                 ));
             }
+        }
+    }
+
+    // 5c. Corrupt mcp-policy.toml fails closed to PTY_ANCESTRY_DENIED for PTY descendants.
+    write_policy(&cfg_dir, "not valid toml = [")?;
+    let corrupt_actions = router.route_request(
+        99,
+        2,
+        "state.get",
+        Map::new(),
+        &pty_peer,
+        true,
+        Some(PeerRole::Client),
+        &CallerOrigin::PtyDescendant,
+        Some("pty-1"),
+        &mut lim,
+        &[99],
+        now,
+    );
+    match corrupt_actions.first() {
+        Some(RouteAction::ReplyErr { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::PtyAncestryDenied);
+        }
+        other => {
+            return Err(format!(
+                "expected fail-closed PtyAncestryDenied on corrupt policy, got {other:?}"
+            ));
         }
     }
 

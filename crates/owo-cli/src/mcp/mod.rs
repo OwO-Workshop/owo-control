@@ -426,14 +426,15 @@ impl McpGateway {
 
     /// Dynamically discovers and filters all currently permitted tools.
     ///
-    /// Fail-closed invariants:
-    /// - Missing, malformed, symlinked, or insecure-mode `mcp-policy.toml` => zero tools.
+    /// Default-open & fail-closed invariants:
+    /// - Absent `mcp-policy.toml` resolves to default-open (`allow`); existing malformed,
+    ///   symlinked, or insecure-mode `mcp-policy.toml` fails closed to zero tools.
     /// - `--service` filter only intersects (narrows), never widens beyond policy.
-    /// - `speak` defaults strictly to `off`.
-    /// - `config` and `harness` expose strictly read-only tools (zero writes, zero execution).
-    /// - Non-overridable hard denials strip forbidden speak/mux/maker actions, while privileged
-    ///   hardware actions (`system_factory_wipe`, `espflash`, Vial writes) always stage `prompt-user`
-    ///   high-risk Micro-Approval Cards.
+    /// - Every service defaults to `allow` unless restricted by `mcp-policy.toml` or `--profile`.
+    /// - Opt-in `read-only`, `prompt-user`, `deny`, and per-action overrides are enforced per
+    ///   `mcp-policy.schema.json`.
+    /// - Non-overridable Pillar 2 / ADR-0014 hard denials strip forbidden `speak` (raw audio /
+    ///   vault keys / destructive) and `maker` (cloud upload / remote fab / destructive) actions.
     fn resolve_allowed_tools(&self) -> BTreeMap<String, ResolvedTool> {
         let mut tools = BTreeMap::new();
         let Ok(effective) = self.lkg.current() else {

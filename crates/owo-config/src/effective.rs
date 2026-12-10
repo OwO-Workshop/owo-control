@@ -351,14 +351,27 @@ impl ConfigStore {
                 ),
             },
             Ok(None) => (McpPolicyConfig::default_open_allow_all(), true, None),
-            Err(err) => (
-                McpPolicyConfig::fail_closed_all_off(),
-                false,
-                Some(ConfigDiagnostic {
-                    file: policy_file.filename(),
-                    message: format!("fail-closed to deny: {err}"),
-                }),
-            ),
+            Err(err) => {
+                let policy_path = policy_file.path_in(&self.dir);
+                let legacy_hint = read_secure_string(&policy_path)
+                    .ok()
+                    .is_some_and(|(raw, _)| crate::edit::is_legacy_v1_mcp_policy(&raw));
+                let message = if legacy_hint {
+                    format!(
+                        "legacy v1 mcp-policy.toml detected (run `owo doctor --fix` or `owo config policy reset`); fail-closed to deny: {err}"
+                    )
+                } else {
+                    format!("fail-closed to deny: {err}")
+                };
+                (
+                    McpPolicyConfig::fail_closed_all_off(),
+                    false,
+                    Some(ConfigDiagnostic {
+                        file: policy_file.filename(),
+                        message,
+                    }),
+                )
+            }
         }
     }
 }

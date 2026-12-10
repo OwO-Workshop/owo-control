@@ -2,7 +2,8 @@ use std::path::Path;
 
 use owo_config::{
     ConfigFile, ConfigStore, ExportFormat, build_env_map, discover_config_files_in_dir,
-    format_env_exports, get_effective_key, get_file_key, has_schema_for, set_config_key,
+    format_env_exports, get_effective_key, get_file_key, has_schema_for, reset_mcp_policy,
+    set_config_key,
 };
 use serde_json::json;
 
@@ -21,6 +22,7 @@ pub fn run_config_command(config_dir: &Path, args: &[String]) -> Result<String, 
         "get" => cmd_get(config_dir, rest),
         "set" => cmd_set(config_dir, rest),
         "profile" => cmd_profile(config_dir, rest),
+        "policy" => cmd_policy(config_dir, rest),
         "validate" => cmd_validate(config_dir, rest),
         "export-env" => cmd_export_env(config_dir, rest),
         "-h" | "--help" | "help" => Ok(config_usage().to_string()),
@@ -32,7 +34,51 @@ pub fn run_config_command(config_dir: &Path, args: &[String]) -> Result<String, 
 }
 
 fn config_usage() -> &'static str {
-    "Usage:\n  owo config get <key> [--file <name>] [--profile <name>] [--json]\n  owo config set <key> <value> [--file <name>]\n  owo config profile [list | show [name] | use <name>] [--json]\n  owo config validate [--file <name>] [--json]\n  owo config export-env [--format sh|env] [--profile <name>]\n"
+    "Usage:\n  owo config get <key> [--file <name>] [--profile <name>] [--json]\n  owo config set <key> <value> [--file <name>]\n  owo config profile [list | show [name] | use <name>] [--json]\n  owo config policy reset [--json]\n  owo config validate [--file <name>] [--json]\n  owo config export-env [--format sh|env] [--profile <name>]\n"
+}
+
+fn cmd_policy(config_dir: &Path, args: &[String]) -> Result<String, String> {
+    let mut as_json = false;
+    let mut sub: Option<&str> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            "-h" | "--help" | "help" => {
+                return Ok("Usage:\n  owo config policy reset [--json]\n".to_string());
+            }
+            flag if flag.starts_with('-') => return Err(format!("unknown flag '{flag}'")),
+            pos => {
+                if sub.is_none() {
+                    sub = Some(pos);
+                } else {
+                    return Err(format!("unexpected argument '{pos}'"));
+                }
+            }
+        }
+    }
+
+    match sub {
+        Some("reset") => {
+            let report = reset_mcp_policy(config_dir).map_err(|e| e.to_string())?;
+            if as_json {
+                serde_json::to_string_pretty(&report)
+                    .map(|s| format!("{s}\n"))
+                    .map_err(|e| e.to_string())
+            } else if let Some(backup) = report.backup_path {
+                Ok(format!(
+                    "{} (backup: {})\n",
+                    report.reason,
+                    backup.display()
+                ))
+            } else {
+                Ok(format!("{}\n", report.reason))
+            }
+        }
+        Some(other) => Err(format!(
+            "unknown policy subcommand '{other}' (expected 'reset')"
+        )),
+        None => Err("usage: owo config policy reset [--json]".into()),
+    }
 }
 
 pub(crate) fn split_optional_file_prefix(raw_key: &str) -> (Option<ConfigFile>, &str) {

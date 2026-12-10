@@ -159,38 +159,39 @@ pub fn classify_caller_origin(
 
 /// Returns `true` when `origin` MUST be blocked with `PTY_ANCESTRY_DENIED` (`SPEC.md` §4).
 ///
-/// Any `CallerOrigin::PtyDescendant` (process descending from a registered `OwO Mux` PID) is
-/// fail-closed blocked from Mux orchestration (`mux.*`), privileged hub mutations
-/// (`theme.set`, `update.apply`, `update.drain`, `update.prepare`, `register`), and all
-/// Brokered Logical Store state/config/event methods (`state.*`, `config.get`, `event.subscribe`,
-/// `event.unsubscribe`).
+/// Honors opt-in `McpPolicyConfig::denies_pty_descendants(service)` (default `false` under
+/// default-open policy). When `policy` is `None` (invalid/tampered `mcp-policy.toml`), fails
+/// closed (`true`) for PTY descendants on privileged hub methods and Brokered Logical Store
+/// operations.
 #[must_use]
 pub fn is_pty_descendant_blocked(
     origin: &CallerOrigin,
     method: &str,
     target_service: Option<&str>,
+    policy: Option<&owo_config::McpPolicyConfig>,
 ) -> bool {
     if *origin != CallerOrigin::PtyDescendant {
         return false;
     }
+    let denies = |svc: &str| policy.is_none_or(|p| p.denies_pty_descendants(svc));
     if matches!(
         method,
-        "register"
-            | "theme.set"
-            | "update.apply"
-            | "update.drain"
-            | "update.prepare"
-            | "state.publish"
-            | "state.get"
-            | "state.watch"
-            | "config.get"
-            | "event.subscribe"
-            | "event.unsubscribe"
+        "register" | "theme.set" | "update.apply" | "update.drain" | "update.prepare"
     ) {
-        return true;
+        return denies("control");
+    }
+    if method == "config.get" {
+        return denies("control") || denies("config");
+    }
+    if matches!(
+        method,
+        "state.publish" | "state.get" | "state.watch" | "event.subscribe" | "event.unsubscribe"
+    ) {
+        return denies("control") || target_service.is_some_and(denies);
     }
     if method == "command.invoke" {
-        return target_service == Some("mux") || target_service == Some("control");
+        let svc = target_service.unwrap_or("control");
+        return denies(svc) || ((svc == "mux" || svc == "control") && denies("control"));
     }
     false
 }
@@ -256,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn pty_descendant_cannot_upgrade_origin_and_is_blocked_on_mux_and_mutations() {
+    fn pty_descendant_honors_default_open_and_enforces_opt_in_deny_pty_descendants() {
         let peer = fake_peer(9999, CallerOrigin::PtyDescendant);
         let origin = classify_caller_origin(
             &peer,
@@ -266,26 +267,123 @@ mod tests {
             &[1000],
         );
         assert_eq!(origin, CallerOrigin::PtyDescendant);
+
+        // Default-open policy (deny_pty_descendants = false): PTY descendants are permitted.
+        let open_policy = owo_config::McpPolicyConfig::default_open_allow_all();
+        for (method, svc) in [
+            ("command.invoke", Some("mux")),
+            ("command.invoke", Some("control")),
+            ("theme.set", None),
+            ("update.apply", None),
+            ("update.drain", None),
+            ("register", None),
+            ("state.publish", None),
+            ("state.get", None),
+            ("state.watch", None),
+            ("config.get", None),
+            ("event.subscribe", None),
+            ("event.unsubscribe", None),
+            ("health.get", None),
+        ] {
+            assert!(
+                !is_pty_descendant_blocked(&origin, method, svc, Some(&open_policy)),
+                "default-open should permit PTY descendant for {method}"
+            );
+        }
+
+        // Opt-in deny_pty_descendants = true on control blocks hub mutations + mux/control invoke.
+        let mut locked_control = owo_config::McpPolicyConfig::default_open_allow_all();
+        locked_control.services.control = Some(owo_config::McpControlServicePolicy {
+            deny_pty_descendants: true,
+            ..Default::default()
+        });
         assert!(is_pty_descendant_blocked(
             &origin,
             "command.invoke",
-            Some("mux")
+            Some("mux"),
+            Some(&locked_control)
         ));
-        assert!(is_pty_descendant_blocked(&origin, "theme.set", None));
-        assert!(is_pty_descendant_blocked(&origin, "update.apply", None));
-        assert!(is_pty_descendant_blocked(&origin, "update.drain", None));
-        assert!(is_pty_descendant_blocked(&origin, "register", None));
-        assert!(is_pty_descendant_blocked(&origin, "state.publish", None));
-        assert!(is_pty_descendant_blocked(&origin, "state.get", None));
-        assert!(is_pty_descendant_blocked(&origin, "state.watch", None));
-        assert!(is_pty_descendant_blocked(&origin, "config.get", None));
-        assert!(is_pty_descendant_blocked(&origin, "event.subscribe", None));
+        assert!(is_pty_descendant_blocked(
+            &origin,
+            "theme.set",
+            None,
+            Some(&locked_control)
+        ));
+        assert!(is_pty_descendant_blocked(
+            &origin,
+            "update.apply",
+            None,
+            Some(&locked_control)
+        ));
+        assert!(is_pty_descendant_blocked(
+            &origin,
+            "update.drain",
+            None,
+            Some(&locked_control)
+        ));
+        assert!(is_pty_descendant_blocked(
+            &origin,
+            "register",
+            None,
+            Some(&locked_control)
+        ));
+        assert!(is_pty_descendant_blocked(
+            &origin,
+            "state.publish",
+            None,
+            Some(&locked_control)
+        ));
+        assert!(is_pty_descendant_blocked(
+            &origin,
+            "state.get",
+            None,
+            Some(&locked_control)
+        ));
+        assert!(is_pty_descendant_blocked(
+            &origin,
+            "state.watch",
+            None,
+            Some(&locked_control)
+        ));
+        assert!(is_pty_descendant_blocked(
+            &origin,
+            "config.get",
+            None,
+            Some(&locked_control)
+        ));
+        assert!(is_pty_descendant_blocked(
+            &origin,
+            "event.subscribe",
+            None,
+            Some(&locked_control)
+        ));
         assert!(is_pty_descendant_blocked(
             &origin,
             "event.unsubscribe",
+            None,
+            Some(&locked_control)
+        ));
+        assert!(!is_pty_descendant_blocked(
+            &origin,
+            "health.get",
+            None,
+            Some(&locked_control)
+        ));
+
+        // Fail-closed when policy is None (invalid/corrupt mcp-policy.toml).
+        assert!(is_pty_descendant_blocked(
+            &origin,
+            "command.invoke",
+            Some("mux"),
             None
         ));
-        assert!(!is_pty_descendant_blocked(&origin, "health.get", None));
+        assert!(is_pty_descendant_blocked(&origin, "theme.set", None, None));
+        assert!(!is_pty_descendant_blocked(
+            &origin,
+            "health.get",
+            None,
+            None
+        ));
     }
 
     #[test]
