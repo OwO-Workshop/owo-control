@@ -1722,24 +1722,7 @@ fn product_icon_for(surface: &str, manifest_icon: Option<&str>) -> String {
     {
         return raw.to_string();
     }
-    match surface {
-        "control" => "/icons/owo-control.svg",
-        "mux" => "/icons/owo-mux.svg",
-        "speak" => "/icons/owo-speak.svg",
-        "hardware" | "terminal" => "/icons/owo-terminal.svg",
-        "pad" => "/icons/owo-pad.svg",
-        "studio" => "/icons/owo-studio.svg",
-        "macros" => "/icons/owo-macros.svg",
-        "maker" => "/icons/owo-maker.svg",
-        "harness" => "/icons/owo-harness.svg",
-        "print" => "/icons/owo-print.svg",
-        "monitor" => "/icons/owo-monitor.svg",
-        "room" => "/icons/owo-room.svg",
-        "engine" => "/icons/owo-engine.svg",
-        "pixel" => "/icons/owo-pixel.svg",
-        _ => "/icons/owo-line.svg",
-    }
-    .to_string()
+    crate::ui_assets::canonical_product_icon(surface).to_string()
 }
 
 fn summary_state_name(state: SummaryState) -> &'static str {

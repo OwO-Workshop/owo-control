@@ -340,6 +340,13 @@ fn embedded_ui_assets_contain_zero_external_urls_and_all_spec_files() -> Result<
         std::str::from_utf8(embedded_asset("app.js").ok_or("missing app.js")?.bytes)?;
     assert!(!app_js_check.contains(".innerHTML"));
     assert!(!app_js_check.contains(".style."));
+    // PROG-100 ratchet: all surface transitions must route through navigateToSurface() so
+    // URL, data-owo-surface, document.title, and top-right .owo-product-badge never desync.
+    assert_eq!(
+        app_js_check.matches("state.surface = ").count(),
+        1,
+        "expected exactly 1 state.surface assignment (inside navigateToSurface)"
+    );
 
     let html_approve = render_index_html("approve", "nord");
     assert!(html_approve.contains("data-owo-surface=\"approve\""));

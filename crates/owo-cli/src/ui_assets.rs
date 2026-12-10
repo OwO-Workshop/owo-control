@@ -360,18 +360,10 @@ pub fn render_index_html(surface: &str, initial_theme: &str) -> String {
     render_index_html_with_title(surface, surface_label(surface), initial_theme)
 }
 
-/// Renders the strict-CSP Single Master UI Shell HTML focused on `surface` with an explicit title.
+/// Maps a canonical surface or product slug to its embedded `/icons/owo-*.svg` path.
 #[must_use]
-pub fn render_index_html_with_title(surface: &str, title: &str, initial_theme: &str) -> String {
-    let safe_theme = normalize_theme_preset(initial_theme).unwrap_or("owo_brass");
-    let scheme = theme_color_scheme(safe_theme);
-    let safe_surface = if is_valid_surface_name(surface) {
-        surface
-    } else {
-        DEFAULT_SURFACE
-    };
-    let safe_title = escape_html(title);
-    let badge_icon = match safe_surface {
+pub(crate) fn canonical_product_icon(surface: &str) -> &'static str {
+    match surface {
         "config" | "approve" | "control" => "/icons/owo-control.svg",
         "mux" => "/icons/owo-mux.svg",
         "speak" => "/icons/owo-speak.svg",
@@ -387,7 +379,21 @@ pub fn render_index_html_with_title(surface: &str, title: &str, initial_theme: &
         "engine" => "/icons/owo-engine.svg",
         "pixel" => "/icons/owo-pixel.svg",
         _ => "/icons/owo-line.svg",
+    }
+}
+
+/// Renders the strict-CSP Single Master UI Shell HTML focused on `surface` with an explicit title.
+#[must_use]
+pub fn render_index_html_with_title(surface: &str, title: &str, initial_theme: &str) -> String {
+    let safe_theme = normalize_theme_preset(initial_theme).unwrap_or("owo_brass");
+    let scheme = theme_color_scheme(safe_theme);
+    let safe_surface = if is_valid_surface_name(surface) {
+        surface
+    } else {
+        DEFAULT_SURFACE
     };
+    let safe_title = escape_html(title);
+    let badge_icon = canonical_product_icon(safe_surface);
 
     format!(
         r#"<!doctype html>

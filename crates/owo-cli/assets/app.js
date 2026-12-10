@@ -280,11 +280,15 @@
       return pending > 0 ? 'working' : 'idle';
     }
     const prod = productsList().find((p) => p.surface === surfaceId || p.service_id === surfaceId);
+    const summary = prod && typeof prod.summary_state === 'string' ? prod.summary_state.toLowerCase() : '';
+    if (['idle', 'thinking', 'working', 'happy', 'alert', 'sleeping'].includes(summary)) {
+      return summary;
+    }
     const raw = prod && prod.status_badge ? String(prod.status_badge).toLowerCase() : 'idle';
     if (raw === 'running' || raw === 'healthy' || raw === 'live' || raw === 'ready' || raw === 'happy') {
       return 'happy';
     }
-    if (raw === 'busy' || raw === 'working' || raw === 'pending') {
+    if (raw === 'busy' || raw === 'working' || raw === 'pending' || raw === 'degraded') {
       return 'working';
     }
     if (raw === 'thinking') {
@@ -293,7 +297,7 @@
     if (raw === 'error' || raw === 'alert' || raw === 'offline') {
       return 'alert';
     }
-    if (raw === 'sleeping') {
+    if (raw === 'sleeping' || raw === 'stopped') {
       return 'sleeping';
     }
     return 'idle';
@@ -312,17 +316,6 @@
       for (const existing of actions.querySelectorAll('.owo-product-badge')) {
         existing.remove();
       }
-    } else if (Array.isArray(actions.children)) {
-      for (let i = actions.children.length - 1; i >= 0; i -= 1) {
-        const child = actions.children[i];
-        if (child && typeof child.className === 'string' && child.className.split(/\s+/).includes('owo-product-badge')) {
-          if (typeof child.remove === 'function') {
-            child.remove();
-          } else {
-            actions.children.splice(i, 1);
-          }
-        }
-      }
     }
     const slug = badgeSlugFromIcon(meta.icon);
     try {
@@ -334,10 +327,10 @@
         container: actions,
       });
     } catch (_err) {
-      // Fallback to canonical OwO Line badge if a manifest provides an unknown slug.
+      // Fallback to canonical OwO Control badge if a manifest provides an unknown slug or bare "OwO" name.
       window.OwOUI.mountProductBadge({
         slug: 'owo-line',
-        name: meta.label || 'OwO Control',
+        name: 'OwO Control',
         state: 'idle',
         iconBase: '/icons',
         container: actions,
@@ -353,7 +346,6 @@
     } catch (_err) {
       // Ignore restricted history contexts.
     }
-    syncActiveSurfaceChrome();
     renderNav();
     renderMain();
   }
@@ -456,7 +448,10 @@
         renderNav();
         syncActiveSurfaceChrome();
         if (activeNavSurface && navEl && typeof navEl.querySelector === 'function') {
-          const restored = navEl.querySelector(`[data-owo-nav-surface="${activeNavSurface}"]`);
+          const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+            ? CSS.escape(activeNavSurface)
+            : activeNavSurface;
+          const restored = navEl.querySelector(`[data-owo-nav-surface="${escaped}"]`);
           if (restored && typeof restored.focus === 'function') {
             restored.focus();
           }
@@ -604,7 +599,7 @@
     const fields = [
       { key: 'theme.accent_hex', label: 'Accent Hex', value: theme.accent_hex || '#C8A86B', type: 'text' },
       { key: 'theme.font_family_mono', label: 'Monospace Font', value: theme.font_family_mono || 'JetBrains Mono', type: 'text' },
-      { key: 'theme.font_size_pt', label: 'Font Size (pt)', value: String(theme.font_size_pt || 13), type: 'number', min: '9', max: '28', step: '1' },
+      { key: 'theme.font_size_pt', label: 'Font Size (pt)', value: String(theme.font_size_pt || 13), type: 'number', min: '9', max: '28', step: '0.5' },
       { key: 'active_profile', label: 'Active Profile', value: eff.active_profile || 'default', type: 'text' },
     ];
 
