@@ -11,6 +11,44 @@ use crate::model::{MuxApps, validate_mux_app_preset};
 use crate::paths::{ConfigFile, CoreConfigFile, is_reserved_core_name, is_valid_component_id};
 use crate::secrets::{scan_json_for_secrets, scan_raw_text_for_secrets};
 
+/// All 24 canonical color slot keys matching `schemas/v1/owo.schema.json` and `themes/themes.json`.
+pub const CANONICAL_COLOR_SLOTS: [&str; 24] = [
+    "canvas_bg",
+    "bg_window",
+    "bg_panel",
+    "bg_surface",
+    "bg_surface_active",
+    "bg_surface_hover",
+    "border_subtle",
+    "border_accent",
+    "text_primary",
+    "text_secondary",
+    "text_muted",
+    "status_running",
+    "status_attention",
+    "status_stopped",
+    "status_error",
+    "context_warn",
+    "accent_primary",
+    "accent_primary_hover",
+    "accent_text",
+    "helper_accent",
+    "helper_text",
+    "terminal_bg",
+    "terminal_fg",
+    "terminal_cursor",
+];
+
+/// All 6 canonical 56px Vector Ambient Top Bar preset IDs matching `themes/themes.json`.
+pub const CANONICAL_AMBIENT_PRESETS: [&str; 6] = [
+    "harmonic_ribbons",
+    "topographic_isolines",
+    "constellation_telemetry",
+    "voice_oscilloscope",
+    "architectural_horizon",
+    "watchmaker_orbital_arcs",
+];
+
 /// Core schemas embedded directly in `owo-config` (minified at build time by `build.rs`).
 const OWO_SCHEMA_JSON: &str =
     include_str!(concat!(env!("OUT_DIR"), "/schemas_min/owo.schema.json"));

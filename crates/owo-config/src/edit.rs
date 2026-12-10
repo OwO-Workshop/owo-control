@@ -82,6 +82,48 @@ pub fn set_config_key(
     validate_and_write_locked(file, &target, &rendered)
 }
 
+/// Comment-preserving atomic removal of a dotted key or subtable in `<dir>/<file>`.
+///
+/// Acquires advisory `flock` before reading, prunes empty intermediate tables, validates against
+/// `schemas/v1/<file>.schema.json`, and commits via `0600` temp file + `rename(2)`.
+pub fn unset_config_key(
+    dir: &Path,
+    file: &ConfigFile,
+    key_path: &str,
+) -> Result<FileFingerprint, ConfigError> {
+    let segments = split_key_path(key_path)?;
+    let _lock = DirFlock::acquire(dir)?;
+    let target = file.path_in(dir);
+
+    let mut doc = load_or_init_doc(&target, file)?;
+    unset_in_table(doc.as_table_mut(), &segments);
+
+    let rendered = doc.to_string();
+    validate_and_write_locked(file, &target, &rendered)
+}
+
+fn unset_in_table(table: &mut Table, segments: &[&str]) -> bool {
+    let Some((first, rest)) = segments.split_first() else {
+        return false;
+    };
+    if rest.is_empty() {
+        return table.remove(first).is_some();
+    }
+    let removed = table
+        .get_mut(first)
+        .and_then(Item::as_table_mut)
+        .is_some_and(|child| unset_in_table(child, rest));
+    if removed
+        && table
+            .get(first)
+            .and_then(Item::as_table)
+            .is_some_and(Table::is_empty)
+    {
+        table.remove(first);
+    }
+    removed
+}
+
 fn set_in_table(
     mut table: &mut Table,
     segments: &[&str],

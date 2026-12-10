@@ -167,7 +167,7 @@ fn guard_rejects_non_loopback_wrong_origin_dns_rebind_missing_token_and_oversize
     for s in CORE_SURFACES.iter().chain(BUNDLED_PRODUCT_SURFACES.iter()) {
         assert!(is_allowed_surface(s, &[]), "expected surface {s}");
     }
-    assert_eq!(CORE_SURFACES.len(), 5);
+    assert_eq!(CORE_SURFACES.len(), 6);
     assert_eq!(BUNDLED_PRODUCT_SURFACES.len(), 7);
     for bad in [
         "", "evil", "../etc", "settings", "CONFIG", "studio", "helper", "control", "mcp",
@@ -3745,5 +3745,178 @@ async function flush() {
         String::from_utf8_lossy(&out.stdout).contains("MASTER_SHELL_JS_OK"),
         "missing MASTER_SHELL_JS_OK marker"
     );
+    Ok(())
+}
+
+#[test]
+fn ui_overhaul_6_tabs_embedded_contract_color_slots_and_defaults() -> Result<(), Box<dyn Error>> {
+    let env = ShortEnv::new("ui132")?;
+    let state = UiAppState::new(env.config_dir.clone(), env.runtime_dir.clone(), Vec::new());
+
+    // 1. AF_UNIX server emits data-owo-embedded="true" for all 6 core tabs by default.
+    let sock_path = env.runtime_dir.join("ui132.sock");
+    let unix_server = UiUnixServer::bind(&sock_path, state.clone(), Duration::from_secs(5))?;
+    let unix_handle = thread::spawn(move || unix_server.serve());
+
+    for surface in CORE_SURFACES {
+        let resp = send_unix_request(
+            &sock_path,
+            &format!("GET /{surface} HTTP/1.1\r\nHost: owo-ui\r\n\r\n"),
+        )?;
+        assert_eq!(resp.status, 200, "AF_UNIX GET /{surface} failed");
+        let html = String::from_utf8(resp.body)?;
+        assert!(
+            html.contains("data-owo-embedded=\"true\""),
+            "AF_UNIX GET /{surface} must emit data-owo-embedded=\"true\""
+        );
+        assert!(
+            html.contains(&format!("data-owo-surface=\"{surface}\"")),
+            "AF_UNIX GET /{surface} missing surface attribute"
+        );
+    }
+
+    // Explicit ?embedded=0 opts out cleanly on AF_UNIX.
+    let opt_out = send_unix_request(
+        &sock_path,
+        "GET /config?embedded=0 HTTP/1.1\r\nHost: owo-ui\r\n\r\n",
+    )?;
+    assert_eq!(opt_out.status, 200);
+    assert!(!String::from_utf8(opt_out.body)?.contains("data-owo-embedded=\"true\""));
+
+    let bye_unix = send_unix_request(
+        &sock_path,
+        "POST /api/bye HTTP/1.1\r\nHost: owo-ui\r\nContent-Length: 2\r\n\r\n{}",
+    )?;
+    assert_eq!(bye_unix.status, 200);
+    unix_handle
+        .join()
+        .map_err(|_| "unix ui server panicked")??;
+
+    // 2. Loopback server omits data-owo-embedded by default, emits it for ?embedded=1 and X-OwO-Embedded: true.
+    let server = UiLoopbackServer::bind_ephemeral(state, Duration::from_secs(5))?;
+    let port = server.port();
+    let token = server.token().to_string();
+    let handle = thread::spawn(move || server.serve());
+
+    let standalone = send_tcp_request(
+        port,
+        &format!("GET /console HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    )?;
+    assert_eq!(standalone.status, 200);
+    let standalone_html = String::from_utf8(standalone.body)?;
+    assert!(!standalone_html.contains("data-owo-embedded=\"true\""));
+    assert!(standalone_html.contains("data-owo-surface=\"console\""));
+
+    let embedded_q = send_tcp_request(
+        port,
+        &format!("GET /config?embedded=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    )?;
+    assert_eq!(embedded_q.status, 200);
+    assert!(String::from_utf8(embedded_q.body)?.contains("data-owo-embedded=\"true\""));
+
+    let embedded_hdr = send_tcp_request(
+        port,
+        &format!(
+            "GET /overview HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Embedded: true\r\n\r\n"
+        ),
+    )?;
+    assert_eq!(embedded_hdr.status, 200);
+    assert!(String::from_utf8(embedded_hdr.body)?.contains("data-owo-embedded=\"true\""));
+
+    // 3. /api/shell/nav exposes all 6 core tabs including console.
+    let nav_resp = send_tcp_request(
+        port,
+        &format!(
+            "GET /api/shell/nav HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\n\r\n"
+        ),
+    )?;
+    assert_eq!(nav_resp.status, 200);
+    let nav_json: Value = serde_json::from_slice(&nav_resp.body)?;
+    let core_ids: Vec<&str> = nav_json["core_views"]
+        .as_array()
+        .ok_or("missing core_views")?
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert_eq!(
+        core_ids,
+        vec![
+            "overview", "config", "approve", "install", "setup", "console"
+        ]
+    );
+
+    // 4. Persist color_overrides, ambient_preset, and defaults via POST /api/config/set, then unset.
+    for (key, val) in [
+        ("theme.color_overrides.canvas_bg", json!("#111215")),
+        ("theme.ambient_preset", json!("watchmaker_orbital_arcs")),
+        (
+            "defaults.default_coding_agent",
+            json!("claude --model opus"),
+        ),
+        ("defaults.default_model", json!("claude-opus-4-6")),
+    ] {
+        let payload = serde_json::to_string(&json!({ "file": "owo", "key": key, "value": val }))?;
+        let resp = send_tcp_request(
+            port,
+            &format!(
+                "POST /api/config/set HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ),
+        )?;
+        assert_eq!(resp.status, 200, "set {key} failed");
+    }
+
+    let theme_resp = send_tcp_request(
+        port,
+        &format!(
+            "GET /api/theme HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\n\r\n"
+        ),
+    )?;
+    assert_eq!(theme_resp.status, 200);
+    let theme_json: Value = serde_json::from_slice(&theme_resp.body)?;
+    assert_eq!(theme_json["color_overrides"]["canvas_bg"], "#111215");
+    assert_eq!(theme_json["ambient_preset"], "watchmaker_orbital_arcs");
+    assert_eq!(theme_json["color_slots"].as_array().map(Vec::len), Some(24));
+    assert_eq!(
+        theme_json["ambient_presets"].as_array().map(Vec::len),
+        Some(6)
+    );
+
+    // Unset color_overrides via value: null
+    let unset_payload = serde_json::to_string(
+        &json!({ "file": "owo", "key": "theme.color_overrides", "value": null }),
+    )?;
+    let unset_resp = send_tcp_request(
+        port,
+        &format!(
+            "POST /api/config/set HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\nContent-Length: {}\r\n\r\n{unset_payload}",
+            unset_payload.len()
+        ),
+    )?;
+    assert_eq!(unset_resp.status, 200);
+
+    let theme_after = send_tcp_request(
+        port,
+        &format!(
+            "GET /api/theme HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\n\r\n"
+        ),
+    )?;
+    assert_eq!(theme_after.status, 200);
+    let theme_after_json: Value = serde_json::from_slice(&theme_after.body)?;
+    assert_eq!(
+        theme_after_json["color_overrides"]
+            .as_object()
+            .map(|m| m.len()),
+        Some(0)
+    );
+
+    let bye = send_tcp_request(
+        port,
+        &format!(
+            "POST /api/bye HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OwO-Token: {token}\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+    )?;
+    assert_eq!(bye.status, 200);
+    handle.join().map_err(|_| "loopback server panicked")??;
     Ok(())
 }

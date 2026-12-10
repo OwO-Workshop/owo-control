@@ -3,10 +3,28 @@
 
   const CORE_SURFACES = [
     { id: 'overview', label: 'Overview', icon: '/icons/owo-line.svg', subtitle: 'Unified OwO Line ecosystem status, quick cards & mounted product surfaces' },
-    { id: 'config', label: 'Config', icon: '/icons/owo-control.svg', subtitle: 'Shared hub configuration (~/.config/owo/owo.toml)' },
-    { id: 'approve', label: 'Approvals', icon: '/icons/owo-control.svg', subtitle: 'Concept C Micro-Approval Cards for trust-boundary actions' },
-    { id: 'install', label: 'Install & Updates', icon: '/icons/owo-line.svg', subtitle: 'Modular 3-Zone component installation & updates (Micro-Approval gated)' },
-    { id: 'setup', label: 'Setup Wizard', icon: '/icons/owo-line.svg', subtitle: 'Guided Apple Silicon onboarding, Persona Suites & lifecycle toggles' },
+    { id: 'config', label: 'Config', icon: '/icons/owo-control.svg', subtitle: 'Shared hub configuration (~/.config/owo/owo.toml), 9 themes, 24 color slots & agent defaults' },
+    { id: 'approve', label: 'Approvals', icon: '/icons/owo-control.svg', subtitle: 'Centralized Pillar 5 Concept C Micro-Approval Cards & MCP policy' },
+    { id: 'install', label: 'Install', icon: '/icons/owo-line.svg', subtitle: 'Modular 3-Zone component installation & updates (Micro-Approval gated)' },
+    { id: 'setup', label: 'Setup', icon: '/icons/owo-line.svg', subtitle: 'Guided Apple Silicon onboarding, Persona Suites & lifecycle toggles' },
+    { id: 'console', label: 'Console', icon: '/icons/owo-control.svg', subtitle: 'Live redacted daemon console, MCP stream & interactive command runner' },
+  ];
+
+  const CANONICAL_COLOR_SLOTS = [
+    'canvas_bg', 'bg_window', 'bg_panel', 'bg_surface', 'bg_surface_active', 'bg_surface_hover',
+    'border_subtle', 'border_accent', 'text_primary', 'text_secondary', 'text_muted',
+    'status_running', 'status_attention', 'status_stopped', 'status_error', 'context_warn',
+    'accent_primary', 'accent_primary_hover', 'accent_text', 'helper_accent', 'helper_text',
+    'terminal_bg', 'terminal_fg', 'terminal_cursor',
+  ];
+
+  const CANONICAL_AMBIENT_PRESETS = [
+    { id: 'harmonic_ribbons', label: 'Harmonic Ribbons' },
+    { id: 'topographic_isolines', label: 'Topographic Isolines' },
+    { id: 'constellation_telemetry', label: 'Constellation Telemetry' },
+    { id: 'voice_oscilloscope', label: 'Voice Oscilloscope' },
+    { id: 'architectural_horizon', label: 'Architectural Horizon' },
+    { id: 'watchmaker_orbital_arcs', label: 'Watchmaker Orbital Arcs' },
   ];
 
   const FALLBACK_PRODUCTS = [
@@ -38,6 +56,9 @@
     consoleOpen: false,
     themes: [],
     activePreset: document.documentElement.dataset.owoTheme || 'owo_brass',
+    colorOverrides: {},
+    ambientPreset: 'harmonic_ribbons',
+    colorSlotsOpen: false,
     status: null,
     config: null,
     muxApps: {},
@@ -63,6 +84,18 @@
   const THEME_CHANNEL_NAME = 'owo-theme';
   const THEME_STORAGE_KEY = 'owo_theme_preset';
   let themeChannel = null;
+
+  let colorOverridesSeq = 0;
+
+  function applyColorOverrides() {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') {
+      return;
+    }
+    const link = document.getElementById('owo-color-overrides-css');
+    if (link && typeof link.setAttribute === 'function') {
+      link.setAttribute('href', `/theme-overrides.css?v=${++colorOverridesSeq}`);
+    }
+  }
 
   function applySyncedTheme(preset) {
     if (typeof preset !== 'string' || !preset) {
@@ -361,7 +394,7 @@
   function rerenderConsole() {
     if (state.consoleOpen) {
       renderConsoleDrawer();
-    } else if (state.surface === 'config') {
+    } else if (state.surface === 'console' || state.surface === 'config') {
       renderMain();
     }
   }
@@ -385,6 +418,55 @@
     drawer.appendChild(surfacesPanel.renderControlConsoleCard());
   }
 
+  function subnavStatusPill() {
+    const nav = state.shellNav || {};
+    const pendingCount = typeof nav.pending_approvals === 'number'
+      ? nav.pending_approvals
+      : state.approvals.filter((a) => a.status === 'pending').length;
+    switch (state.surface) {
+      case 'overview':
+        return {
+          text: nav.owod_connected ? 'owod live' : 'standalone',
+          kind: nav.owod_connected ? 'running' : 'idle',
+        };
+      case 'config': {
+        const customCount = Object.keys(state.colorOverrides || {}).length;
+        return {
+          text: customCount > 0 ? `themes.json · ${customCount} Custom` : 'themes.json · 100% Custom',
+          kind: 'working',
+        };
+      }
+      case 'approve':
+        return {
+          text: `${pendingCount} Pending`,
+          kind: pendingCount > 0 ? 'pending' : 'ready',
+        };
+      case 'install': {
+        const comps = (state.setupStatus && Array.isArray(state.setupStatus.components))
+          ? state.setupStatus.components
+          : [];
+        const installed = comps.filter((c) => c.installed).length;
+        const total = comps.length || COMPONENTS.length;
+        return {
+          text: `${installed} / ${total} Installed`,
+          kind: installed > 0 ? 'running' : 'idle',
+        };
+      }
+      case 'setup':
+        return {
+          text: state.setupStatus && state.setupStatus.ready ? 'Verified' : 'Setup Check',
+          kind: state.setupStatus && state.setupStatus.ready ? 'healthy' : 'pending',
+        };
+      case 'console':
+        return {
+          text: state.consoleOwodConnected ? 'STREAMING' : 'LOCAL',
+          kind: state.consoleOwodConnected ? 'running' : 'idle',
+        };
+      default:
+        return { text: state.surface, kind: 'idle' };
+    }
+  }
+
   function renderNav() {
     const nav = document.getElementById('owo-nav');
     if (!nav) {
@@ -400,13 +482,15 @@
       const btn = el('button', 'owo-nav-item');
       btn.type = 'button';
       btn.dataset.owoNavSurface = item.id;
+      btn.dataset.owoNavKind = 'core';
       if (state.surface === item.id) {
         btn.classList.add('is-active');
         btn.setAttribute('aria-current', 'page');
       }
       const lead = el('span', 'owo-nav-item-label');
       lead.appendChild(makeIcon(item.icon || '/icons/owo-line.svg', 'owo-nav-icon', 18));
-      lead.appendChild(el('span', '', item.label));
+      const shortLabel = item.id === 'install' ? 'Install' : item.id === 'setup' ? 'Setup' : item.label;
+      lead.appendChild(el('span', '', shortLabel));
       btn.appendChild(lead);
       if (item.id === 'approve' && pendingCount > 0) {
         btn.appendChild(el('span', 'owo-pill owo-pill--working', String(pendingCount)));
@@ -415,12 +499,17 @@
       nav.appendChild(btn);
     }
 
+    const statusMeta = subnavStatusPill();
+    const statusBadge = el('span', `owo-subnav-status ${pillClass(statusMeta.kind)}`, statusMeta.text);
+    nav.appendChild(statusBadge);
+
     const prodHeading = el('div', 'owo-nav-heading owo-nav-section-sep', 'Products');
     nav.appendChild(prodHeading);
     for (const prod of productsList()) {
       const btn = el('button', 'owo-nav-item');
       btn.type = 'button';
       btn.dataset.owoNavSurface = prod.surface;
+      btn.dataset.owoNavKind = 'product';
       if (state.surface === prod.surface) {
         btn.classList.add('is-active');
         btn.setAttribute('aria-current', 'page');
@@ -508,6 +597,13 @@
     if (themeRes && typeof themeRes.active_preset === 'string') {
       state.activePreset = window.OwOUI.applyTheme(themeRes.active_preset);
     }
+    state.colorOverrides = themeRes && themeRes.color_overrides && typeof themeRes.color_overrides === 'object'
+      ? themeRes.color_overrides
+      : {};
+    state.ambientPreset = themeRes && typeof themeRes.ambient_preset === 'string'
+      ? themeRes.ambient_preset
+      : 'harmonic_ribbons';
+    applyColorOverrides(state.colorOverrides);
     state.status = statusRes;
     state.config = configRes;
     state.muxApps = muxAppsRes && muxAppsRes.apps && typeof muxAppsRes.apps === 'object' ? muxAppsRes.apps : {};
@@ -625,8 +721,11 @@
 
   const panelCtx = {
     COMPONENTS,
+    CANONICAL_COLOR_SLOTS,
+    CANONICAL_AMBIENT_PRESETS,
     state,
     broadcastTheme,
+    applyColorOverrides,
     el,
     clear,
     pillClass,
@@ -716,6 +815,9 @@
       case 'approve':
         surfacesPanel.renderApproveSurface(main);
         break;
+      case 'console':
+        surfacesPanel.renderConsoleSurface(main);
+        break;
       case 'print':
         printPanel.renderPrintSurface(main);
         break;
@@ -790,6 +892,9 @@
 
   document.addEventListener('DOMContentLoaded', () => {
     hydrateFragmentToken();
+    if (window.OwOUI && typeof window.OwOUI.syncEmbeddedMode === 'function') {
+      window.OwOUI.syncEmbeddedMode();
+    }
     window.OwOUI.applyTheme(state.activePreset);
     wireThemeSync();
     wireTopbarActions();

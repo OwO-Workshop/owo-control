@@ -101,6 +101,15 @@ impl McpGateway {
                         None => (ConfigFile::owo(), raw_key),
                     }
                 };
+                if file.is_owo()
+                    && (key_path == "theme.color_overrides"
+                        || key_path.starts_with("theme.color_overrides.")
+                        || matches!(key_path, "theme.accent_hex" | "theme.ambient_preset"))
+                {
+                    return Err(format!(
+                        "MCP servers cannot override visual color slots or embedded chrome layout ('{key_path}' is human-only in OwO Control -> Config)"
+                    ));
+                }
                 let value_to_set = if file.is_owo() && key_path == "theme.preset" {
                     normalize_theme_preset(&raw_val)
                         .unwrap_or(raw_val.as_str())

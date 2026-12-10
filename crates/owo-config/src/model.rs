@@ -70,6 +70,8 @@ pub struct OwoConfig {
     #[serde(default)]
     pub theme: ThemeConfig,
     #[serde(default)]
+    pub defaults: DefaultsConfig,
+    #[serde(default)]
     pub agents: BTreeMap<String, AgentProfile>,
     #[serde(default)]
     pub hotkeys: HotkeysConfig,
@@ -89,6 +91,7 @@ impl Default for OwoConfig {
             schema_version: 1,
             active_profile: default_profile_name(),
             theme: ThemeConfig::default(),
+            defaults: DefaultsConfig::default(),
             agents: BTreeMap::new(),
             hotkeys: HotkeysConfig::default(),
             security: SecurityConfig::default(),
@@ -172,6 +175,10 @@ pub struct ThemeConfig {
     pub follow_system: bool,
     #[serde(default = "default_accent_hex")]
     pub accent_hex: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub color_overrides: BTreeMap<String, String>,
+    #[serde(default = "default_ambient_preset")]
+    pub ambient_preset: String,
     #[serde(default = "default_font_family")]
     pub font_family_mono: String,
     #[serde(default = "default_font_size")]
@@ -184,6 +191,8 @@ impl Default for ThemeConfig {
             preset: default_theme_preset(),
             follow_system: false,
             accent_hex: default_accent_hex(),
+            color_overrides: BTreeMap::new(),
+            ambient_preset: default_ambient_preset(),
             font_family_mono: default_font_family(),
             font_size_pt: default_font_size(),
         }
@@ -195,6 +204,9 @@ fn default_theme_preset() -> String {
 }
 fn default_accent_hex() -> String {
     "#C8A86B".to_string()
+}
+fn default_ambient_preset() -> String {
+    "harmonic_ribbons".to_string()
 }
 fn default_font_family() -> String {
     "JetBrains Mono".to_string()
@@ -209,8 +221,20 @@ pub struct ThemeOverlay {
     pub preset: Option<String>,
     pub follow_system: Option<bool>,
     pub accent_hex: Option<String>,
+    pub color_overrides: Option<BTreeMap<String, String>>,
+    pub ambient_preset: Option<String>,
     pub font_family_mono: Option<String>,
     pub font_size_pt: Option<f64>,
+}
+
+/// Canonical ecosystem-wide agent and model defaults (`[defaults]` in `owo.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultsConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_coding_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -308,6 +332,7 @@ pub struct ProfileOverlay {
     pub extends: Option<String>,
     pub description: Option<String>,
     pub theme: Option<ThemeOverlay>,
+    pub defaults: Option<DefaultsConfig>,
     pub hotkeys: Option<HotkeysOverlay>,
     pub mcp_profile: Option<String>,
 }

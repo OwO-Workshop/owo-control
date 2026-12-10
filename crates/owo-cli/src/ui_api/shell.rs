@@ -49,15 +49,23 @@ impl UiAppState {
             .unwrap_or(0);
 
         let lkg = LkgConfigStore::new(&self.config_dir, None);
-        let (active_profile, active_theme) = match lkg.current() {
-            Ok(eff) => (
-                eff.active_profile.clone(),
-                normalize_theme_preset(&eff.theme.preset)
-                    .unwrap_or("owo_brass")
-                    .to_string(),
-            ),
-            Err(_) => ("default".to_string(), "owo_brass".to_string()),
-        };
+        let (active_profile, active_theme, active_ambient_preset, color_override_count) =
+            match lkg.current() {
+                Ok(eff) => (
+                    eff.active_profile.clone(),
+                    normalize_theme_preset(&eff.theme.preset)
+                        .unwrap_or("owo_brass")
+                        .to_string(),
+                    eff.theme.ambient_preset.clone(),
+                    eff.theme.color_overrides.len(),
+                ),
+                Err(_) => (
+                    "default".to_string(),
+                    "owo_brass".to_string(),
+                    "harmonic_ribbons".to_string(),
+                    0,
+                ),
+            };
 
         let mut owod_connected = false;
         let mut state_by_svc: BTreeMap<String, Vec<StateEntry>> = BTreeMap::new();
@@ -226,6 +234,12 @@ impl UiAppState {
                 "label": "Setup Wizard",
                 "icon": "/icons/owo-line.svg",
                 "subtitle": "Guided Apple Silicon onboarding, Persona Suites & lifecycle toggles"
+            },
+            {
+                "id": "console",
+                "label": "Console",
+                "icon": "/icons/owo-control.svg",
+                "subtitle": "Live redacted daemon console, MCP stream & interactive command runner"
             }
         ]);
 
@@ -236,6 +250,8 @@ impl UiAppState {
             "default_surface": DEFAULT_SURFACE,
             "active_profile": active_profile,
             "active_theme": active_theme,
+            "active_ambient_preset": active_ambient_preset,
+            "color_override_count": color_override_count,
             "pending_approvals": pending_approvals,
             "core_views": core_views,
             "products": products,

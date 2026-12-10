@@ -13,8 +13,9 @@ use crate::helper::{
     read_helper_actions, read_helper_hotkeys,
 };
 use crate::model::{
-    HardwareConfig, HarnessConfig, HotkeysConfig, LoggingConfig, MacrosConfig, MakerConfig,
-    McpPolicyConfig, MuxConfig, OwoConfig, PrintConfig, ProfileOverlay, SpeakConfig, ThemeConfig,
+    DefaultsConfig, HardwareConfig, HarnessConfig, HotkeysConfig, LoggingConfig, MacrosConfig,
+    MakerConfig, McpPolicyConfig, MuxConfig, OwoConfig, PrintConfig, ProfileOverlay, SpeakConfig,
+    ThemeConfig,
 };
 use crate::paths::{ConfigFile, discover_config_files_in_dir};
 use crate::schema::parse_and_validate_toml;
@@ -37,6 +38,8 @@ pub struct EffectiveConfig {
     pub resolved_mcp_profile: Option<String>,
     pub owo: OwoConfig,
     pub theme: ThemeConfig,
+    #[serde(default)]
+    pub defaults: DefaultsConfig,
     pub hotkeys: HotkeysConfig,
     pub logging: LoggingConfig,
     #[serde(flatten, default)]
@@ -57,6 +60,7 @@ impl Default for EffectiveConfig {
             active_profile: owo.active_profile.clone(),
             resolved_mcp_profile: None,
             theme: owo.theme.clone(),
+            defaults: owo.defaults.clone(),
             hotkeys: owo.hotkeys.clone(),
             logging: owo.logging.clone(),
             owo,
@@ -126,13 +130,37 @@ pub fn resolve_profile(
     owo: &OwoConfig,
     profile_override: Option<&str>,
 ) -> Result<(String, ThemeConfig, HotkeysConfig, Option<String>), ConfigError> {
+    let (name, theme, _defaults, hotkeys, mcp_profile) =
+        resolve_profile_full(owo, profile_override)?;
+    Ok((name, theme, hotkeys, mcp_profile))
+}
+
+fn resolve_profile_full(
+    owo: &OwoConfig,
+    profile_override: Option<&str>,
+) -> Result<
+    (
+        String,
+        ThemeConfig,
+        DefaultsConfig,
+        HotkeysConfig,
+        Option<String>,
+    ),
+    ConfigError,
+> {
     let target_name = profile_override.unwrap_or(&owo.active_profile).to_string();
 
     if !owo.profiles.contains_key(&target_name) {
         if profile_override.is_some() {
             return Err(ConfigError::ProfileNotFound(target_name));
         }
-        return Ok((target_name, owo.theme.clone(), owo.hotkeys.clone(), None));
+        return Ok((
+            target_name,
+            owo.theme.clone(),
+            owo.defaults.clone(),
+            owo.hotkeys.clone(),
+            None,
+        ));
     }
 
     // Build inheritance chain from root ancestor -> target.
@@ -156,6 +184,7 @@ pub fn resolve_profile(
     chain.reverse();
 
     let mut theme = owo.theme.clone();
+    let mut defaults = owo.defaults.clone();
     let mut hotkeys = owo.hotkeys.clone();
     let mut mcp_profile: Option<String> = None;
 
@@ -170,11 +199,27 @@ pub fn resolve_profile(
             if let Some(ref accent) = t.accent_hex {
                 theme.accent_hex = accent.clone();
             }
+            if let Some(ref overrides) = t.color_overrides {
+                for (slot, hex) in overrides {
+                    theme.color_overrides.insert(slot.clone(), hex.clone());
+                }
+            }
+            if let Some(ref ambient) = t.ambient_preset {
+                theme.ambient_preset = ambient.clone();
+            }
             if let Some(ref font) = t.font_family_mono {
                 theme.font_family_mono = font.clone();
             }
             if let Some(size) = t.font_size_pt {
                 theme.font_size_pt = size;
+            }
+        }
+        if let Some(ref d) = overlay.defaults {
+            if let Some(ref agent) = d.default_coding_agent {
+                defaults.default_coding_agent = Some(agent.clone());
+            }
+            if let Some(ref model) = d.default_model {
+                defaults.default_model = Some(model.clone());
             }
         }
         if let Some(ref h) = overlay.hotkeys {
@@ -196,7 +241,7 @@ pub fn resolve_profile(
         }
     }
 
-    Ok((target_name, theme, hotkeys, mcp_profile))
+    Ok((target_name, theme, defaults, hotkeys, mcp_profile))
 }
 
 /// Stateless loader/validator bound to a Zone 1 config directory (`~/.config/owo`).
@@ -268,8 +313,8 @@ impl ConfigStore {
             None => OwoConfig::default(),
         };
 
-        let (active_profile, theme, hotkeys, resolved_mcp_profile) =
-            resolve_profile(&owo, profile_override)?;
+        let (active_profile, theme, defaults, hotkeys, resolved_mcp_profile) =
+            resolve_profile_full(&owo, profile_override)?;
 
         // Open-world component overlay discovery: load every `<id>.toml` in `self.dir`.
         for file in discover_config_files_in_dir(&self.dir) {
@@ -321,6 +366,7 @@ impl ConfigStore {
                 logging: owo.logging.clone(),
                 owo,
                 theme,
+                defaults,
                 hotkeys,
                 components,
                 helper_hotkeys,
@@ -548,10 +594,11 @@ impl LkgConfigStore {
                 new_fps.insert(owo_file.clone(), fp);
                 loaded_files.push(owo_file.filename());
                 match serde_json::from_value::<OwoConfig>(val) {
-                    Ok(owo) => match resolve_profile(&owo, profile_override.as_deref()) {
-                        Ok((active_profile, theme, hotkeys, resolved_mcp_profile)) => {
+                    Ok(owo) => match resolve_profile_full(&owo, profile_override.as_deref()) {
+                        Ok((active_profile, theme, defaults, hotkeys, resolved_mcp_profile)) => {
                             next.active_profile = active_profile;
                             next.theme = theme;
+                            next.defaults = defaults;
                             next.hotkeys = hotkeys;
                             next.logging = owo.logging.clone();
                             next.resolved_mcp_profile = resolved_mcp_profile;
@@ -572,6 +619,7 @@ impl LkgConfigStore {
                 let default_owo = OwoConfig::default();
                 next.active_profile = default_owo.active_profile.clone();
                 next.theme = default_owo.theme.clone();
+                next.defaults = default_owo.defaults.clone();
                 next.hotkeys = default_owo.hotkeys.clone();
                 next.logging = default_owo.logging.clone();
                 next.resolved_mcp_profile = None;

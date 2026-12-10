@@ -19,7 +19,8 @@ pub mod watcher;
 pub use edit::{
     BootstrapReport, DEFAULT_MCP_POLICY_TOML, PolicyMigrationReport, bootstrap_ui_config_dir,
     get_effective_key, get_file_key, is_legacy_v1_mcp_policy, migrate_legacy_mcp_policy,
-    parse_cli_value, remove_mux_app, reset_mcp_policy, set_config_key, upsert_mux_app,
+    parse_cli_value, remove_mux_app, reset_mcp_policy, set_config_key, unset_config_key,
+    upsert_mux_app,
 };
 pub use effective::{
     ConfigDiagnostic, ConfigStore, EffectiveConfig, LkgConfigStore, resolve_profile,
@@ -46,16 +47,17 @@ pub use manifest::{
     verify_codesign_strict, verify_manifest_dir_safe,
 };
 pub use model::{
-    ActionDecision, AgentProfile, HardwareConfig, HarnessConfig, HarnessWorkspaceConfig,
-    HotkeysConfig, LoggingConfig, MacroAction, MacrosConfig, MacrosSettings, MakerBlenderConfig,
-    MakerConfig, MakerDfmConfig, MakerEcadConfig, MakerMcadConfig, McpAuditPolicy,
-    McpControlServicePolicy, McpGenericServicePolicy, McpHardwareServicePolicy,
-    McpHarnessServicePolicy, McpMacrosServicePolicy, McpMakerServicePolicy, McpMuxServicePolicy,
-    McpPolicyConfig, McpPrintServicePolicy, McpProfilePolicy, McpReadOnlyServicePolicy,
-    McpServicesPolicy, McpSpeakServicePolicy, MuxAppPreset, MuxApps, MuxConfig, OwoConfig,
-    PolicyTier, PrintConfig, PrintDaemonConfig, PrintMuxBridgeConfig, PrintPrinterProfile,
-    PrintSafetyConfig, PrintSlicerConfig, ProfileOverlay, SecurityConfig, SpeakConfig, ThemeConfig,
-    UpdatesConfig, validate_mux_app_id, validate_mux_app_preset,
+    ActionDecision, AgentProfile, DefaultsConfig, HardwareConfig, HarnessConfig,
+    HarnessWorkspaceConfig, HotkeysConfig, LoggingConfig, MacroAction, MacrosConfig,
+    MacrosSettings, MakerBlenderConfig, MakerConfig, MakerDfmConfig, MakerEcadConfig,
+    MakerMcadConfig, McpAuditPolicy, McpControlServicePolicy, McpGenericServicePolicy,
+    McpHardwareServicePolicy, McpHarnessServicePolicy, McpMacrosServicePolicy,
+    McpMakerServicePolicy, McpMuxServicePolicy, McpPolicyConfig, McpPrintServicePolicy,
+    McpProfilePolicy, McpReadOnlyServicePolicy, McpServicesPolicy, McpSpeakServicePolicy,
+    MuxAppPreset, MuxApps, MuxConfig, OwoConfig, PolicyTier, PrintConfig, PrintDaemonConfig,
+    PrintMuxBridgeConfig, PrintPrinterProfile, PrintSafetyConfig, PrintSlicerConfig,
+    ProfileOverlay, SecurityConfig, SpeakConfig, ThemeConfig, UpdatesConfig, validate_mux_app_id,
+    validate_mux_app_preset,
 };
 pub use paths::{
     ConfigFile, CoreConfigFile, default_app_support_dir, default_config_dir, default_log_dir,
@@ -63,9 +65,9 @@ pub use paths::{
     resolve_owo_home_env, validate_no_traversal,
 };
 pub use schema::{
-    has_schema_for, parse_and_validate_toml, raw_schema_json, register_component_schema_json,
-    register_manifest_schemas, sync_manifest_schemas, toml_doc_to_json,
-    validate_component_manifest_value,
+    CANONICAL_AMBIENT_PRESETS, CANONICAL_COLOR_SLOTS, has_schema_for, parse_and_validate_toml,
+    raw_schema_json, register_component_schema_json, register_manifest_schemas,
+    sync_manifest_schemas, toml_doc_to_json, validate_component_manifest_value,
 };
 pub use secrets::{detect_secret_in_str, scan_json_for_secrets, scan_raw_text_for_secrets};
 pub use sha256::{Sha256, constant_time_eq, encode_hex_lower, sha256_hex};

@@ -4,7 +4,10 @@
 //! Large CSS/JS assets are zlib-compressed at build time (`build.rs`) and lazily decompressed
 //! once via macOS system `libz` (`OnceLock`) to stay comfortably under the 2 MiB binary budget.
 
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
+
+use owo_config::CANONICAL_COLOR_SLOTS;
 
 use crate::ui_guard::{DEFAULT_SURFACE, is_valid_surface_name, surface_label};
 
@@ -294,7 +297,7 @@ pub fn render_index_html(surface: &str, initial_theme: &str) -> String {
 #[must_use]
 pub(crate) fn canonical_product_icon(surface: &str) -> &'static str {
     match surface {
-        "config" | "approve" | "control" => "/icons/owo-control.svg",
+        "config" | "approve" | "control" | "console" => "/icons/owo-control.svg",
         "mux" => "/icons/owo-mux.svg",
         "speak" => "/icons/owo-speak.svg",
         "hardware" | "terminal" => "/icons/owo-terminal.svg",
@@ -315,6 +318,91 @@ pub(crate) fn canonical_product_icon(surface: &str) -> &'static str {
 /// Renders the strict-CSP Single Master UI Shell HTML focused on `surface` with an explicit title.
 #[must_use]
 pub fn render_index_html_with_title(surface: &str, title: &str, initial_theme: &str) -> String {
+    render_index_html_with_options(surface, title, initial_theme, false)
+}
+
+/// Renders strict-CSP `:root` CSS custom properties for validated `#RRGGBB` `theme.color_overrides`.
+#[must_use]
+pub fn render_color_overrides_css(overrides: &BTreeMap<String, String>) -> String {
+    if overrides.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(":root, html[data-owo-theme] {\n");
+    for slot in CANONICAL_COLOR_SLOTS {
+        let Some(hex) = overrides.get(slot) else {
+            continue;
+        };
+        if !is_valid_hex_color(hex) {
+            continue;
+        }
+        for css_var in slot_css_vars(slot) {
+            out.push_str(&format!("  {css_var}: {hex};\n"));
+        }
+        if slot == "accent_primary"
+            && let Some((r, g, b)) = parse_hex_rgb(hex)
+        {
+            out.push_str(&format!("  --owo-accent-primary-rgb: {r} {g} {b};\n"));
+            out.push_str(&format!("  --owo-accent-text-rgb: {r} {g} {b};\n"));
+        }
+    }
+    out.push_str("}\n");
+    out
+}
+
+fn is_valid_hex_color(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.len() == 7 && b[0] == b'#' && b[1..].iter().all(u8::is_ascii_hexdigit)
+}
+
+fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let r = u8::from_str_radix(hex.get(1..3)?, 16).ok()?;
+    let g = u8::from_str_radix(hex.get(3..5)?, 16).ok()?;
+    let b = u8::from_str_radix(hex.get(5..7)?, 16).ok()?;
+    Some((r, g, b))
+}
+
+fn slot_css_vars(slot: &str) -> &'static [&'static str] {
+    match slot {
+        "canvas_bg" => &["--owo-canvas-bg", "--canvas-bg"],
+        "bg_window" => &["--owo-bg-window", "--bg-window"],
+        "bg_panel" => &["--owo-bg-panel", "--bg-panel"],
+        "bg_surface" => &["--owo-bg-surface", "--bg-surface"],
+        "bg_surface_active" => &["--owo-bg-surface-active", "--bg-surface-active"],
+        "bg_surface_hover" => &["--owo-bg-surface-hover", "--bg-surface-hover"],
+        "border_subtle" => &["--owo-border-subtle", "--border-subtle"],
+        "border_accent" => &["--owo-border-accent", "--border-accent"],
+        "text_primary" => &["--owo-text-primary", "--text-primary"],
+        "text_secondary" => &["--owo-text-secondary", "--text-secondary"],
+        "text_muted" => &["--owo-text-muted", "--text-muted"],
+        "status_running" => &["--owo-status-running", "--status-running"],
+        "status_attention" => &["--owo-status-attention", "--status-attention"],
+        "status_stopped" => &["--owo-status-stopped", "--status-stopped"],
+        "status_error" => &["--owo-status-error", "--status-error"],
+        "context_warn" => &["--owo-context-warn", "--context-warn"],
+        "accent_primary" => &["--owo-accent-primary", "--accent"],
+        "accent_primary_hover" => &["--owo-accent-primary-hover", "--accent-hover"],
+        "accent_text" => &["--owo-accent-text"],
+        "helper_accent" => &["--owo-helper-accent", "--owo-purple", "--purple"],
+        "helper_text" => &["--owo-helper-text", "--owo-purple-text", "--purple-text"],
+        "terminal_bg" => &["--owo-terminal-bg", "--terminal-bg"],
+        "terminal_fg" => &["--owo-terminal-fg", "--terminal-fg"],
+        "terminal_cursor" => &["--owo-terminal-cursor", "--terminal-cursor"],
+        _ => &[],
+    }
+}
+
+/// Renders the strict-CSP Single Master UI Shell HTML with explicit embedded-mode attribute.
+///
+/// When `embedded` is `true` (OwO Mux `WKWebView` over `owo-ui://` or `?embedded=1`), emits
+/// `data-owo-embedded="true"` on `<html>` so `owo-ui.css` hides `.owo-topbar` and collapses
+/// `.owo-sidebar` into the canonical `32px` inline sub-nav strip.
+#[must_use]
+pub fn render_index_html_with_options(
+    surface: &str,
+    title: &str,
+    initial_theme: &str,
+    embedded: bool,
+) -> String {
     let safe_theme = normalize_theme_preset(initial_theme).unwrap_or("owo_brass");
     let scheme = theme_color_scheme(safe_theme);
     let safe_surface = if is_valid_surface_name(surface) {
@@ -324,10 +412,15 @@ pub fn render_index_html_with_title(surface: &str, title: &str, initial_theme: &
     };
     let safe_title = escape_html(title);
     let badge_icon = canonical_product_icon(safe_surface);
+    let embedded_attr = if embedded {
+        r#" data-owo-embedded="true""#
+    } else {
+        ""
+    };
 
     format!(
         r#"<!doctype html>
-<html lang="en" data-owo-theme="{safe_theme}" data-owo-surface="{safe_surface}">
+<html lang="en" data-owo-theme="{safe_theme}" data-owo-surface="{safe_surface}"{embedded_attr}>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -336,6 +429,7 @@ pub fn render_index_html_with_title(surface: &str, title: &str, initial_theme: &
   <link rel="icon" type="image/svg+xml" href="/icons/owo-control.svg">
   <link rel="stylesheet" href="/tokens/tokens.css">
   <link rel="stylesheet" href="/themes/themes.css">
+  <link id="owo-color-overrides-css" rel="stylesheet" href="/theme-overrides.css">
   <link rel="stylesheet" href="/ui-kit/owo-ui.css">
   <link rel="stylesheet" href="/app.css">
   <script src="/ui-kit/owo-ui.js" defer></script>

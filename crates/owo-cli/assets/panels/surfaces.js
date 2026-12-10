@@ -4,8 +4,11 @@
   panels.surfaces = function createCoreSurfaces(ctx) {
     const {
       COMPONENTS,
+      CANONICAL_COLOR_SLOTS,
+      CANONICAL_AMBIENT_PRESETS,
       state,
       broadcastTheme,
+      applyColorOverrides,
       el,
       clear,
       pillClass,
@@ -22,22 +25,77 @@
       renderMain,
     } = ctx;
 
+  function activeThemeColors() {
+    const found = state.themes.find((p) => p.id === state.activePreset);
+    return (found && found.colors && typeof found.colors === 'object') ? found.colors : {};
+  }
+
   function renderThemeCard() {
-    const { card, body } = makeCard('Shared Theme Preset', state.activePreset, 'read-only');
-    body.appendChild(
-      el('p', '', 'Applies instantly across OwO Control WebViews, OwO Mux, and OwO Speak via ~/.config/owo/owo.toml.')
+    const overrideKeys = Object.keys(state.colorOverrides || {});
+    const card = el('section', 'owo-card');
+    const hdr = el('div', 'owo-card-header');
+    hdr.appendChild(el('h2', '', 'Canonical 9 Themes · 100% Customizable Color Slots'));
+    const hdrActions = el('div', 'owo-row');
+    if (overrideKeys.length > 0) {
+      hdrActions.appendChild(
+        makeButton(`Reset ${overrideKeys.length} Slots`, 'owo-btn owo-btn-sm', async () => {
+          try {
+            await window.OwOUI.call('/api/config/set', {
+              file: 'owo',
+              key: 'theme.color_overrides',
+              value: null,
+            });
+            state.colorOverrides = {};
+            applyColorOverrides({});
+            window.OwOUI.toast('Reset all 24 color slots to theme defaults', 'ok');
+            await refreshAll();
+          } catch (err) {
+            window.OwOUI.toast(err.message, 'error');
+          }
+        })
+      );
+    }
+    const editSlotsBtn = makeButton(
+      state.colorSlotsOpen ? 'Hide Slots' : 'Edit Slots',
+      state.colorSlotsOpen ? 'owo-btn owo-btn-sm owo-btn-primary' : 'owo-btn owo-btn-sm',
+      () => {
+        state.colorSlotsOpen = !state.colorSlotsOpen;
+        renderMain();
+      }
     );
-    const grid = el('div', 'owo-swatch-grid');
+    editSlotsBtn.dataset.owoAction = 'toggle-color-slots';
+    hdrActions.appendChild(editSlotsBtn);
+    hdr.appendChild(hdrActions);
+    const body = el('div', 'owo-card-body');
+    card.appendChild(hdr);
+    card.appendChild(body);
+
+    const grid = el('div', 'owo-theme-grid');
     for (const preset of state.themes) {
-      const btn = el('button', 'owo-swatch-btn');
+      const btn = el('button', 'owo-theme-card');
       btn.type = 'button';
+      btn.dataset.owoThemePreset = preset.id;
       const isActive = preset.id === state.activePreset;
       btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
       if (isActive) {
         btn.classList.add('is-active');
       }
-      btn.appendChild(el('span', '', preset.label || preset.id));
-      btn.appendChild(el('span', 'owo-mono owo-muted', preset.appearance || 'dark'));
+      const bar = el('div', 'owo-theme-bar');
+      bar.dataset.owoTheme = preset.id;
+      for (const segKind of ['window', 'panel', 'accent', 'running', 'text']) {
+        bar.appendChild(el('span', `owo-theme-bar-seg owo-theme-bar-seg--${segKind}`));
+      }
+      btn.appendChild(bar);
+
+      const foot = el('div', 'owo-theme-card-foot');
+      foot.appendChild(el('span', '', preset.label || preset.id));
+      if (isActive) {
+        foot.appendChild(el('span', 'owo-theme-active-tag', 'ACTIVE'));
+      } else {
+        foot.appendChild(el('span', 'owo-mono owo-muted', preset.appearance || 'dark'));
+      }
+      btn.appendChild(foot);
+
       btn.addEventListener('click', async () => {
         try {
           const res = await window.OwOUI.call('/api/theme', { preset: preset.id });
@@ -45,7 +103,7 @@
             state.activePreset = window.OwOUI.applyTheme(res.active_preset);
             broadcastTheme(state.activePreset);
             window.OwOUI.toast(`Theme set to ${state.activePreset}`, 'ok');
-            renderMain();
+            await refreshAll();
           }
         } catch (err) {
           window.OwOUI.toast(err.message, 'error');
@@ -54,6 +112,98 @@
       grid.appendChild(btn);
     }
     body.appendChild(grid);
+
+    if (state.colorSlotsOpen) {
+      const panel = el('div', 'owo-color-slots-panel');
+      panel.dataset.owoPanel = 'color-slots-editor';
+      panel.appendChild(
+        el(
+          'p',
+          'owo-muted',
+          'Override any of the 24 canonical color tokens (persisted under [theme.color_overrides] in ~/.config/owo/owo.toml).'
+        )
+      );
+      const baseColors = activeThemeColors();
+      const slotsGrid = el('div', 'owo-color-slots-grid');
+      for (const slot of CANONICAL_COLOR_SLOTS) {
+        const hasOverride = Object.prototype.hasOwnProperty.call(state.colorOverrides || {}, slot);
+        const currentHex = (hasOverride ? state.colorOverrides[slot] : baseColors[slot]) || '#101113';
+        const row = el('div', hasOverride ? 'owo-color-slot-row is-overridden' : 'owo-color-slot-row');
+        row.dataset.owoColorSlot = slot;
+        row.appendChild(el('span', 'owo-color-slot-label', slot));
+
+        const controls = el('div', 'owo-color-slot-controls');
+        const picker = el('input', 'owo-color-swatch-input');
+        picker.type = 'color';
+        picker.value = /^#[0-9a-f]{6}$/i.test(currentHex) ? currentHex : '#101113';
+        picker.setAttribute('aria-label', `${slot} color`);
+
+        const hexInput = el('input', 'owo-input owo-mono owo-color-hex-input');
+        hexInput.type = 'text';
+        hexInput.value = currentHex.toUpperCase();
+        hexInput.maxLength = 7;
+
+        const saveSlot = async (rawHex) => {
+          const val = rawHex.trim().toUpperCase();
+          if (!/^#[0-9A-F]{6}$/.test(val)) {
+            window.OwOUI.toast(`Invalid hex for ${slot}: expected #RRGGBB`, 'error');
+            return;
+          }
+          try {
+            await window.OwOUI.call('/api/config/set', {
+              file: 'owo',
+              key: `theme.color_overrides.${slot}`,
+              value: val,
+            });
+            state.colorOverrides = Object.assign({}, state.colorOverrides, { [slot]: val });
+            applyColorOverrides(state.colorOverrides);
+            window.OwOUI.toast(`Updated ${slot} -> ${val}`, 'ok');
+            renderMain();
+          } catch (err) {
+            window.OwOUI.toast(err.message, 'error');
+          }
+        };
+
+        picker.addEventListener('change', () => {
+          hexInput.value = picker.value.toUpperCase();
+          saveSlot(picker.value);
+        });
+        hexInput.addEventListener('change', () => {
+          if (/^#[0-9a-f]{6}$/i.test(hexInput.value.trim())) {
+            picker.value = hexInput.value.trim();
+            saveSlot(hexInput.value);
+          }
+        });
+
+        controls.appendChild(picker);
+        controls.appendChild(hexInput);
+        if (hasOverride) {
+          controls.appendChild(
+            makeButton('×', 'owo-btn owo-btn-sm owo-btn-ghost', async () => {
+              try {
+                await window.OwOUI.call('/api/config/set', {
+                  file: 'owo',
+                  key: `theme.color_overrides.${slot}`,
+                  value: null,
+                });
+                const next = Object.assign({}, state.colorOverrides);
+                delete next[slot];
+                state.colorOverrides = next;
+                applyColorOverrides(state.colorOverrides);
+                window.OwOUI.toast(`Reset ${slot} to theme default`, 'ok');
+                renderMain();
+              } catch (err) {
+                window.OwOUI.toast(err.message, 'error');
+              }
+            })
+          );
+        }
+        row.appendChild(controls);
+        slotsGrid.appendChild(row);
+      }
+      panel.appendChild(slotsGrid);
+      body.appendChild(panel);
+    }
     return card;
   }
 
@@ -62,13 +212,29 @@
 
     const eff = state.config && state.config.effective ? state.config.effective : {};
     const theme = eff.theme || {};
-    const { card, body } = makeCard('Hub Configuration (owo.toml)', eff.active_profile || 'default', 'read-only');
+    const defaults = eff.defaults || (eff.owo && eff.owo.defaults) || {};
+    const { card, body } = makeCard('Default Agent & Shared UI Settings', eff.active_profile || 'default', 'read-only');
 
     const form = el('form', 'owo-stack');
     const grid = el('div', 'owo-form-grid');
 
     const fields = [
-      { key: 'theme.accent_hex', label: 'Accent Hex', value: theme.accent_hex || '#C8A86B', type: 'text' },
+      {
+        key: 'defaults.default_coding_agent',
+        label: 'Default Coding Agent / Cmd',
+        value: defaults.default_coding_agent || '',
+        placeholder: 'claude --model opus',
+        type: 'text',
+        optional: true,
+      },
+      {
+        key: 'defaults.default_model',
+        label: 'Default Model',
+        value: defaults.default_model || '',
+        placeholder: 'claude-opus-4-6',
+        type: 'text',
+        optional: true,
+      },
       { key: 'theme.font_family_mono', label: 'Monospace Font', value: theme.font_family_mono || 'JetBrains Mono', type: 'text' },
       { key: 'theme.font_size_pt', label: 'Font Size (pt)', value: String(theme.font_size_pt || 13), type: 'number', min: '9', max: '28', step: '0.5' },
       { key: 'active_profile', label: 'Active Profile', value: eff.active_profile || 'default', type: 'text' },
@@ -78,8 +244,11 @@
     for (const f of fields) {
       const wrap = el('label', 'owo-field');
       wrap.appendChild(el('span', 'owo-label', f.label));
-      const input = el('input', 'owo-input');
+      const input = el('input', 'owo-input owo-mono');
       input.type = f.type || 'text';
+      if (f.placeholder) {
+        input.placeholder = f.placeholder;
+      }
       if (f.min !== undefined) {
         input.min = f.min;
       }
@@ -91,10 +260,31 @@
       }
       input.value = f.value;
       input.dataset.key = f.key;
+      if (f.optional) {
+        input.dataset.optional = 'true';
+      }
       wrap.appendChild(input);
       grid.appendChild(wrap);
       inputs.push(input);
     }
+
+    const ambWrap = el('label', 'owo-field');
+    ambWrap.appendChild(el('span', 'owo-label', 'Ambient Top Bar Preset'));
+    const ambSel = el('select', 'owo-select');
+    ambSel.dataset.key = 'theme.ambient_preset';
+    const currentAmbient = theme.ambient_preset || state.ambientPreset || 'harmonic_ribbons';
+    for (const ap of CANONICAL_AMBIENT_PRESETS) {
+      const opt = document.createElement('option');
+      opt.value = ap.id;
+      opt.textContent = ap.label;
+      if (ap.id === currentAmbient) {
+        opt.selected = true;
+      }
+      ambSel.appendChild(opt);
+    }
+    ambWrap.appendChild(ambSel);
+    grid.appendChild(ambWrap);
+    inputs.push(ambSel);
 
     form.appendChild(grid);
     const actions = el('div', 'owo-row');
@@ -107,11 +297,20 @@
       ev.preventDefault();
       try {
         for (const inp of inputs) {
-          await window.OwOUI.call('/api/config/set', {
-            file: 'owo',
-            key: inp.dataset.key,
-            value: inp.value.trim(),
-          });
+          const val = inp.value.trim();
+          if (inp.dataset.optional === 'true' && val === '') {
+            await window.OwOUI.call('/api/config/set', {
+              file: 'owo',
+              key: inp.dataset.key,
+              value: null,
+            });
+          } else {
+            await window.OwOUI.call('/api/config/set', {
+              file: 'owo',
+              key: inp.dataset.key,
+              value: val,
+            });
+          }
         }
         window.OwOUI.toast('Saved ~/.config/owo/owo.toml (0600 atomic write)', 'ok');
         await refreshAll();
@@ -147,26 +346,6 @@
       container.appendChild(diagCard);
     }
     container.appendChild(renderAutoUpdatesCard());
-    container.appendChild(renderPolicyCard());
-    if (state.consoleOpen) {
-      const note = makeCard('Control Console / Mini-Terminal', 'drawer open', 'live');
-      note.body.appendChild(
-        el('p', 'owo-muted', 'Control Console is currently open in the docked bottom drawer.')
-      );
-      const row = el('div', 'owo-row');
-      const closeDrawerBtn = el('button', 'owo-btn owo-btn-sm', 'Dock Inline');
-      closeDrawerBtn.type = 'button';
-      closeDrawerBtn.addEventListener('click', () => {
-        state.consoleOpen = false;
-        renderConsoleDrawer();
-        renderMain();
-      });
-      row.appendChild(closeDrawerBtn);
-      note.body.appendChild(row);
-      container.appendChild(note.card);
-    } else {
-      container.appendChild(renderControlConsoleCard());
-    }
   }
 
   async function refreshConsoleStream() {
@@ -249,13 +428,13 @@
           'Redacted 256-entry control-plane stream (RULE-036 scrubbed, <= 512 B preview, zero shell execution).'
         )
       );
-      const list = el('div', 'owo-status-list');
+      const list = el('div', 'owo-console-stream-box');
       if (state.consoleEntries.length === 0) {
-        list.appendChild(el('p', 'owo-muted', 'No control-plane events recorded yet.'));
+        list.appendChild(el('span', 'owo-muted', 'No control-plane events recorded yet.'));
       } else {
         const recent = state.consoleEntries.slice(-50).reverse();
         for (const entry of recent) {
-          const row = el('div', 'owo-status-row');
+          const row = el('div', 'owo-console-line');
           const label = [
             entry.ts_ms ? `${entry.ts_ms}ms` : '',
             entry.req_id != null ? `#${entry.req_id}` : '',
@@ -264,7 +443,7 @@
           ]
             .filter(Boolean)
             .join(' ');
-          row.appendChild(el('span', 'owo-mono', label));
+          row.appendChild(el('span', '', label));
           const meta = [
             entry.caller_origin || 'unknown',
             entry.duration_ms != null ? `${entry.duration_ms}ms` : '',
@@ -557,38 +736,68 @@
   }
 
 
+  function renderConsoleSurface(container) {
+    container.appendChild(renderControlConsoleCard());
+  }
+
   function renderInstallSurface(container) {
-    const { card, body } = makeCard('Modular 3-Zone Installer', 'Zone B1 -> B2 -> B3', 'working');
-    body.appendChild(
-      el('p', '', 'Installing or updating any OwO component stages a 1-click Concept C Micro-Approval Card (zero silent network fetches).')
+    const setupComps = (state.setupStatus && Array.isArray(state.setupStatus.components))
+      ? state.setupStatus.components
+      : [];
+    const byId = {};
+    for (const sc of setupComps) {
+      byId[sc.id] = sc;
+    }
+    const installedCount = COMPONENTS.filter((c) => byId[c.id] && byId[c.id].installed).length;
+    const { card, body } = makeCard(
+      'The OwO Line Binaries',
+      `${installedCount} / ${COMPONENTS.length} Installed`,
+      installedCount > 0 ? 'running' : 'working'
     );
-    const list = el('div', 'owo-status-list');
+    body.appendChild(
+      el('p', '', 'Installing or updating any OwO component stages a 1-click Concept C Micro-Approval Card (Zone B1 -> B2 -> B3, zero silent network fetches).')
+    );
+    const list = el('div', 'owo-install-grid');
     for (const comp of COMPONENTS) {
+      const live = byId[comp.id];
       const row = el('div', 'owo-status-row');
       const lead = el('div', 'owo-component-lead');
-      lead.appendChild(makeIcon(comp.icon, 'owo-component-icon', 24));
+      lead.appendChild(makeIcon(comp.icon, 'owo-component-icon', 22));
       const info = el('div', 'owo-stack');
       info.appendChild(el('strong', '', comp.title));
-      info.appendChild(el('span', 'owo-muted', comp.desc));
+      info.appendChild(
+        el(
+          'span',
+          'owo-muted owo-mono',
+          live && live.installed
+            ? (live.version ? `v${live.version}` : 'installed')
+            : comp.id
+        )
+      );
       lead.appendChild(info);
       row.appendChild(lead);
 
-      const btn = el('button', 'owo-btn owo-btn-primary', 'Stage Install');
+      const right = el('div', 'owo-row');
+      if (live && live.installed) {
+        right.appendChild(el('span', pillClass('healthy'), live.version ? `v${live.version}` : 'installed'));
+      }
+      const btn = el('button', 'owo-btn owo-btn-sm owo-btn-primary', live && live.installed ? 'Update' : 'Stage Install');
       btn.type = 'button';
       btn.addEventListener('click', async () => {
         try {
           await window.OwOUI.call('/api/approve/stage', {
-            kind: 'install_component',
+            kind: live && live.installed ? 'apply_update' : 'install_component',
             component: comp.id,
           });
-          window.OwOUI.toast(`Staged install card for ${comp.id}`, 'ok');
+          window.OwOUI.toast(`Staged ${live && live.installed ? 'update' : 'install'} card for ${comp.id}`, 'ok');
           navigateToSurface('approve');
           await refreshAll();
         } catch (err) {
           window.OwOUI.toast(err.message, 'error');
         }
       });
-      row.appendChild(btn);
+      right.appendChild(btn);
+      row.appendChild(right);
       list.appendChild(row);
     }
     body.appendChild(list);
@@ -775,14 +984,19 @@
     const pending = state.approvals.filter((a) => a.status === 'pending');
     const resolved = state.approvals.filter((a) => a.status !== 'pending');
 
+    const gateCard = makeCard(
+      'Awaiting Human Approval',
+      pending.length > 0 ? 'WRITE GATE' : 'CLEAR',
+      pending.length > 0 ? 'working' : 'healthy'
+    );
     if (pending.length === 0) {
-      container.appendChild(
+      gateCard.body.appendChild(
         el('div', 'owo-empty', 'No pending trust-boundary approvals. Privileged MCP actions (install_component, update_mcp_policy, set_mux_app, remove_mux_app) will appear here as Concept C Micro-Approval Cards.')
       );
     } else {
       // Mount one interactive Micro-Approval Card at a time so Escape never bulk-denies queued cards.
       const host = el('div', 'owo-stack');
-      container.appendChild(host);
+      gateCard.body.appendChild(host);
       const item = pending[0];
       if (pending.length > 1) {
         host.appendChild(
@@ -817,6 +1031,10 @@
         }
       });
     }
+    container.appendChild(gateCard.card);
+
+    // Centralized MCP Policy Rules (All Products) matching Figma Page 07.3
+    container.appendChild(renderPolicyCard());
 
     if (resolved.length > 0) {
       const { card, body } = makeCard('Recent Approval Decisions', String(resolved.length), 'read-only');
@@ -839,14 +1057,65 @@
 
 
   function renderOverviewSurface(container) {
-    const quickGrid = el('div', 'owo-overview-quick-grid');
     const nav = state.shellNav || {};
     const pendingCount = typeof nav.pending_approvals === 'number'
       ? nav.pending_approvals
       : state.approvals.filter((a) => a.status === 'pending').length;
     const products = productsList();
     const runningCount = products.filter((p) => p.status_badge === 'running' || p.status_badge === 'busy').length;
+    const activeThemeObj = state.themes.find((p) => p.id === state.activePreset);
+    const activeThemeLabel = activeThemeObj ? activeThemeObj.label : state.activePreset;
 
+    const metricStrip = el('div', 'owo-metric-strip');
+    const m1 = el('div', 'owo-metric-tile');
+    m1.appendChild(el('span', 'owo-metric-label', 'Active Services'));
+    m1.appendChild(el('span', 'owo-metric-value', `${runningCount} / ${products.length} online`));
+    metricStrip.appendChild(m1);
+
+    const m2 = el('div', 'owo-metric-tile');
+    m2.appendChild(el('span', 'owo-metric-label', 'Active Theme'));
+    m2.appendChild(el('span', 'owo-metric-value', activeThemeLabel));
+    metricStrip.appendChild(m2);
+
+    const m3 = el('div', 'owo-metric-tile');
+    m3.appendChild(el('span', 'owo-metric-label', 'Pending Approvals'));
+    m3.appendChild(el('span', 'owo-metric-value', pendingCount > 0 ? `${pendingCount} waiting` : '0 pending'));
+    metricStrip.appendChild(m3);
+    container.appendChild(metricStrip);
+
+    const servicesCard = makeCard(
+      'Connected OwO Services',
+      `${runningCount} / ${products.length} live`,
+      runningCount > 0 ? 'running' : 'idle'
+    );
+    const svcList = el('div', 'owo-status-list');
+    for (const prod of products) {
+      const badge = prod.status_badge || 'stopped';
+      const row = el('div', 'owo-status-row');
+      const lead = el('div', 'owo-component-lead');
+      lead.appendChild(makeIcon(prod.icon || '/icons/owo-line.svg', 'owo-component-icon', 20));
+      const info = el('div', 'owo-stack');
+      info.appendChild(el('strong', '', prod.label));
+      info.appendChild(
+        el(
+          'span',
+          'owo-muted',
+          `${prod.version ? `v${prod.version} · ` : ''}${prod.health_summary || prod.description || badge}`
+        )
+      );
+      lead.appendChild(info);
+      row.appendChild(lead);
+
+      const right = el('div', 'owo-row');
+      right.appendChild(el('span', pillClass(badge), badge.toUpperCase()));
+      right.appendChild(makeButton('Open', 'owo-btn owo-btn-sm', () => navigateToSurface(prod.surface)));
+      row.appendChild(right);
+      svcList.appendChild(row);
+    }
+    servicesCard.body.appendChild(svcList);
+    container.appendChild(servicesCard.card);
+
+    const quickGrid = el('div', 'owo-overview-quick-grid');
     const themeCard = makeCard('Profile & Theme', state.activePreset, 'read-only');
     themeCard.body.appendChild(
       el('p', '', 'Profile: ' + (nav.active_profile || 'default') + ' · Mode: ' + (nav.owod_connected ? 'owod hub' : 'standalone'))
@@ -866,32 +1135,9 @@
 
     const consoleCard = makeCard('Control Console', nav.owod_connected ? 'owod live' : 'standalone', nav.owod_connected ? 'running' : 'idle');
     consoleCard.body.appendChild(el('p', '', 'Redacted 256-entry control stream & interactive command send.'));
-    consoleCard.body.appendChild(
-      makeButton(state.consoleOpen ? 'Hide Console' : 'Open Console', 'owo-btn owo-btn-sm', () => {
-        state.consoleOpen = !state.consoleOpen;
-        renderConsoleDrawer();
-        renderMain();
-      })
-    );
+    consoleCard.body.appendChild(makeButton('Open Console', 'owo-btn owo-btn-sm', () => navigateToSurface('console')));
     quickGrid.appendChild(consoleCard.card);
-
     container.appendChild(quickGrid);
-
-    const gridSection = makeCard('Ecosystem Status', runningCount + ' / ' + products.length + ' live', runningCount > 0 ? 'running' : 'idle');
-    const grid = el('div', 'owo-overview-grid');
-    for (const prod of products) {
-      const badge = prod.status_badge || 'stopped';
-      const pCard = makeCard(prod.label, badge, badge);
-      const metaRow = el('div', 'owo-product-meta-row');
-      metaRow.appendChild(el('span', '', prod.version ? 'v' + prod.version : prod.source || 'bundled'));
-      metaRow.appendChild(el('span', '', prod.health_summary || badge));
-      pCard.body.appendChild(metaRow);
-      pCard.body.appendChild(el('p', '', prod.description || 'Mounted product surface'));
-      pCard.body.appendChild(makeButton('Open ' + prod.label, 'owo-btn owo-btn-sm', () => navigateToSurface(prod.surface)));
-      grid.appendChild(pCard.card);
-    }
-    gridSection.body.appendChild(grid);
-    container.appendChild(gridSection.card);
   }
 
   function renderDynamicManifestProductSurface(container, prod) {
@@ -951,6 +1197,7 @@
     return {
       renderConfigSurface,
       renderControlConsoleCard,
+      renderConsoleSurface,
       renderInstallSurface,
       renderSetupSurface,
       renderApproveSurface,
