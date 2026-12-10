@@ -35,6 +35,7 @@
   const state = {
     surface: document.documentElement.dataset.owoSurface || 'overview',
     shellNav: null,
+    lastShellNavJson: null,
     consoleOpen: false,
     themes: [],
     activePreset: document.documentElement.dataset.owoTheme || 'owo_brass',
@@ -256,6 +257,94 @@
     return FALLBACK_PRODUCTS;
   }
 
+  function badgeSlugFromIcon(iconPath) {
+    if (typeof iconPath === 'string') {
+      const m = /\/icons\/(owo-[a-z0-9-]+)\.svg$/i.exec(iconPath.trim());
+      if (m) {
+        return m[1].toLowerCase();
+      }
+    }
+    return 'owo-line';
+  }
+
+  function badgeStateForSurface(surfaceId) {
+    if (surfaceId === 'overview') {
+      const products = productsList();
+      const running = products.some((p) => p.status_badge === 'running' || p.status_badge === 'busy');
+      return running ? 'happy' : 'idle';
+    }
+    if (surfaceId === 'approve') {
+      const pending = state.shellNav && typeof state.shellNav.pending_approvals === 'number'
+        ? state.shellNav.pending_approvals
+        : state.approvals.filter((a) => a.status === 'pending').length;
+      return pending > 0 ? 'working' : 'idle';
+    }
+    const prod = productsList().find((p) => p.surface === surfaceId || p.service_id === surfaceId);
+    const raw = prod && prod.status_badge ? String(prod.status_badge).toLowerCase() : 'idle';
+    if (raw === 'running' || raw === 'healthy' || raw === 'live' || raw === 'ready' || raw === 'happy') {
+      return 'happy';
+    }
+    if (raw === 'busy' || raw === 'working' || raw === 'pending') {
+      return 'working';
+    }
+    if (raw === 'thinking') {
+      return 'thinking';
+    }
+    if (raw === 'error' || raw === 'alert' || raw === 'offline') {
+      return 'alert';
+    }
+    if (raw === 'sleeping') {
+      return 'sleeping';
+    }
+    return 'idle';
+  }
+
+  function syncActiveSurfaceChrome() {
+    const meta = findSurfaceMeta(state.surface);
+    document.title = `OwO Control — ${meta.label}`;
+    const actions =
+      (typeof document.getElementById === 'function' && document.getElementById('owo-topbar-actions')) ||
+      (typeof document.querySelector === 'function' ? document.querySelector('.owo-topbar-actions') : null);
+    if (!actions || !window.OwOUI || typeof window.OwOUI.mountProductBadge !== 'function') {
+      return;
+    }
+    if (typeof actions.querySelectorAll === 'function') {
+      for (const existing of actions.querySelectorAll('.owo-product-badge')) {
+        existing.remove();
+      }
+    } else if (Array.isArray(actions.children)) {
+      for (let i = actions.children.length - 1; i >= 0; i -= 1) {
+        const child = actions.children[i];
+        if (child && typeof child.className === 'string' && child.className.split(/\s+/).includes('owo-product-badge')) {
+          if (typeof child.remove === 'function') {
+            child.remove();
+          } else {
+            actions.children.splice(i, 1);
+          }
+        }
+      }
+    }
+    const slug = badgeSlugFromIcon(meta.icon);
+    try {
+      window.OwOUI.mountProductBadge({
+        slug,
+        name: meta.label,
+        state: badgeStateForSurface(state.surface),
+        iconBase: '/icons',
+        container: actions,
+      });
+    } catch (_err) {
+      // Fallback to canonical OwO Line badge if a manifest provides an unknown slug.
+      window.OwOUI.mountProductBadge({
+        slug: 'owo-line',
+        name: meta.label || 'OwO Control',
+        state: 'idle',
+        iconBase: '/icons',
+        container: actions,
+      });
+    }
+  }
+
   function navigateToSurface(surfaceId) {
     state.surface = surfaceId;
     document.documentElement.dataset.owoSurface = surfaceId;
@@ -264,8 +353,17 @@
     } catch (_err) {
       // Ignore restricted history contexts.
     }
+    syncActiveSurfaceChrome();
     renderNav();
     renderMain();
+  }
+
+  function rerenderConsole() {
+    if (state.consoleOpen) {
+      renderConsoleDrawer();
+    } else if (state.surface === 'config') {
+      renderMain();
+    }
   }
 
   function renderConsoleDrawer() {
@@ -343,8 +441,26 @@
     try {
       const navRes = await window.OwOUI.call('/api/shell/nav');
       if (navRes && Array.isArray(navRes.products)) {
+        const serialized = JSON.stringify(navRes);
+        if (serialized === state.lastShellNavJson) {
+          return;
+        }
+        const navEl = document.getElementById('owo-nav');
+        const active = document.activeElement;
+        const activeNavSurface =
+          navEl && active && typeof navEl.contains === 'function' && navEl.contains(active) && active.dataset && active.dataset.owoNavSurface
+            ? active.dataset.owoNavSurface
+            : null;
         state.shellNav = navRes;
+        state.lastShellNavJson = serialized;
         renderNav();
+        syncActiveSurfaceChrome();
+        if (activeNavSurface && navEl && typeof navEl.querySelector === 'function') {
+          const restored = navEl.querySelector(`[data-owo-nav-surface="${activeNavSurface}"]`);
+          if (restored && typeof restored.focus === 'function') {
+            restored.focus();
+          }
+        }
         if (state.surface === 'overview') {
           renderMain();
         }
@@ -392,6 +508,7 @@
 
     if (shellNavRes && Array.isArray(shellNavRes.products)) {
       state.shellNav = shellNavRes;
+      state.lastShellNavJson = JSON.stringify(shellNavRes);
     }
 
     if (themeRes && Array.isArray(themeRes.presets)) {
@@ -448,7 +565,9 @@
     for (const preset of state.themes) {
       const btn = el('button', 'owo-swatch-btn');
       btn.type = 'button';
-      if (preset.id === state.activePreset) {
+      const isActive = preset.id === state.activePreset;
+      btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+      if (isActive) {
         btn.classList.add('is-active');
       }
       btn.appendChild(el('span', '', preset.label || preset.id));
@@ -460,7 +579,7 @@
             state.activePreset = window.OwOUI.applyTheme(res.active_preset);
             broadcastTheme(state.activePreset);
             window.OwOUI.toast(`Theme set to ${state.activePreset}`, 'ok');
-            await refreshAll();
+            renderMain();
           }
         } catch (err) {
           window.OwOUI.toast(err.message, 'error');
@@ -483,10 +602,10 @@
     const grid = el('div', 'owo-form-grid');
 
     const fields = [
-      { key: 'theme.accent_hex', label: 'Accent Hex', value: theme.accent_hex || '#C8A86B' },
-      { key: 'theme.font_family_mono', label: 'Monospace Font', value: theme.font_family_mono || 'JetBrains Mono' },
-      { key: 'theme.font_size_pt', label: 'Font Size (pt)', value: String(theme.font_size_pt || 13) },
-      { key: 'active_profile', label: 'Active Profile', value: eff.active_profile || 'default' },
+      { key: 'theme.accent_hex', label: 'Accent Hex', value: theme.accent_hex || '#C8A86B', type: 'text' },
+      { key: 'theme.font_family_mono', label: 'Monospace Font', value: theme.font_family_mono || 'JetBrains Mono', type: 'text' },
+      { key: 'theme.font_size_pt', label: 'Font Size (pt)', value: String(theme.font_size_pt || 13), type: 'number', min: '9', max: '28', step: '1' },
+      { key: 'active_profile', label: 'Active Profile', value: eff.active_profile || 'default', type: 'text' },
     ];
 
     const inputs = [];
@@ -494,7 +613,16 @@
       const wrap = el('label', 'owo-field');
       wrap.appendChild(el('span', 'owo-label', f.label));
       const input = el('input', 'owo-input');
-      input.type = 'text';
+      input.type = f.type || 'text';
+      if (f.min !== undefined) {
+        input.min = f.min;
+      }
+      if (f.max !== undefined) {
+        input.max = f.max;
+      }
+      if (f.step !== undefined) {
+        input.step = f.step;
+      }
       input.value = f.value;
       input.dataset.key = f.key;
       wrap.appendChild(input);
@@ -554,7 +682,25 @@
     }
     container.appendChild(renderAutoUpdatesCard());
     container.appendChild(renderPolicyCard());
-    container.appendChild(renderControlConsoleCard());
+    if (state.consoleOpen) {
+      const note = makeCard('Control Console / Mini-Terminal', 'drawer open', 'live');
+      note.body.appendChild(
+        el('p', 'owo-muted', 'Control Console is currently open in the docked bottom drawer.')
+      );
+      const row = el('div', 'owo-row');
+      const closeDrawerBtn = el('button', 'owo-btn owo-btn-sm', 'Dock Inline');
+      closeDrawerBtn.type = 'button';
+      closeDrawerBtn.addEventListener('click', () => {
+        state.consoleOpen = false;
+        renderConsoleDrawer();
+        renderMain();
+      });
+      row.appendChild(closeDrawerBtn);
+      note.body.appendChild(row);
+      container.appendChild(note.card);
+    } else {
+      container.appendChild(renderControlConsoleCard());
+    }
   }
 
   async function refreshConsoleStream() {
@@ -564,15 +710,11 @@
       state.consoleEntries = Array.isArray(res && res.entries) ? res.entries : [];
       state.consoleAbilities = Array.isArray(res && res.abilities) ? res.abilities : [];
       state.consoleLoaded = true;
-      if (state.surface === 'config') {
-        renderMain();
-      }
+      rerenderConsole();
     } catch (err) {
       state.consoleError = err && err.message ? err.message : 'Failed to load console stream';
       state.consoleLoaded = true;
-      if (state.surface === 'config') {
-        renderMain();
-      }
+      rerenderConsole();
     }
   }
 
@@ -608,7 +750,7 @@
     streamBtn.type = 'button';
     streamBtn.addEventListener('click', () => {
       state.consoleMode = 'stream';
-      renderMain();
+      rerenderConsole();
     });
 
     const sendBtn = el(
@@ -619,7 +761,7 @@
     sendBtn.type = 'button';
     sendBtn.addEventListener('click', () => {
       state.consoleMode = 'send';
-      renderMain();
+      rerenderConsole();
     });
 
     const refreshBtn = el('button', 'owo-btn', 'Refresh');
@@ -693,22 +835,26 @@
     cmdInput.setAttribute('list', 'owo-console-abilities');
     cmdInput.placeholder = 'e.g. speak.health, mux.open_session, print.status';
     cmdInput.value = state.consoleCommand;
+    const specHint = el('p', 'owo-muted', '');
+    specHint.id = 'owo-console-spec-hint';
+    function updateConsoleSpecHint(rawCmd) {
+      const matchedSpec = state.consoleAbilities.find((a) => a.command === rawCmd.trim());
+      if (matchedSpec) {
+        specHint.textContent = `${matchedSpec.description || matchedSpec.command} (risk: ${matchedSpec.risk_tier || 'read_only'})`;
+        specHint.hidden = false;
+      } else {
+        specHint.textContent = '';
+        specHint.hidden = true;
+      }
+    }
     cmdInput.addEventListener('input', () => {
       state.consoleCommand = cmdInput.value;
+      updateConsoleSpecHint(cmdInput.value);
     });
     cmdWrap.appendChild(cmdInput);
     form.appendChild(cmdWrap);
-
-    const matchedSpec = state.consoleAbilities.find((a) => a.command === state.consoleCommand.trim());
-    if (matchedSpec) {
-      form.appendChild(
-        el(
-          'p',
-          'owo-muted',
-          `${matchedSpec.description || matchedSpec.command} (risk: ${matchedSpec.risk_tier || 'read_only'})`
-        )
-      );
-    }
+    updateConsoleSpecHint(state.consoleCommand);
+    form.appendChild(specHint);
 
     const argsWrap = el('label', 'owo-field');
     argsWrap.appendChild(el('span', 'owo-label', 'Arguments (JSON object)'));
@@ -749,19 +895,19 @@
         parsedArgs = JSON.parse(state.consoleArgsText.trim() || '{}');
       } catch (err) {
         state.consoleError = `Invalid JSON arguments: ${err.message}`;
-        renderMain();
+        rerenderConsole();
         return;
       }
       if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) {
         state.consoleError = 'Arguments must be a JSON object.';
-        renderMain();
+        rerenderConsole();
         return;
       }
       const spec = state.consoleAbilities.find((a) => a.command === command);
       const schemaErr = validateConsoleArgsAgainstSchema(parsedArgs, spec);
       if (schemaErr) {
         state.consoleError = schemaErr;
-        renderMain();
+        rerenderConsole();
         return;
       }
       const payload = { command, arguments: parsedArgs };
@@ -774,7 +920,7 @@
         refreshConsoleStream();
       } catch (err) {
         state.consoleError = err && err.message ? err.message : 'Console invoke failed';
-        renderMain();
+        rerenderConsole();
       }
     });
 
@@ -796,8 +942,7 @@
         const openApprove = el('button', 'owo-btn owo-btn-primary', 'Open Approval Card (owo ui approve)');
         openApprove.type = 'button';
         openApprove.addEventListener('click', () => {
-          state.surface = 'approve';
-          document.documentElement.dataset.owoSurface = 'approve';
+          navigateToSurface('approve');
           refreshAll();
         });
         box.appendChild(openApprove);
@@ -818,9 +963,7 @@
         mode,
       });
       window.OwOUI.toast(`Staged policy update: ${service} -> ${mode}`, 'ok');
-      state.surface = 'approve';
-      document.documentElement.dataset.owoSurface = 'approve';
-      renderNav();
+      navigateToSurface('approve');
       await refreshAll();
     } catch (err) {
       window.OwOUI.toast(err.message, 'error');
@@ -872,7 +1015,7 @@
             value: String(nextVal),
           });
           window.OwOUI.toast(`Staged ${item.key} = ${nextVal}`, 'ok');
-          state.surface = 'approve';
+          navigateToSurface('approve');
           await refreshAll();
         } catch (err) {
           window.OwOUI.toast(err.message, 'error');
@@ -945,7 +1088,7 @@
             mode: sel.value,
           });
           window.OwOUI.toast(`Staged policy update for ${svc} -> ${sel.value}`, 'ok');
-          state.surface = 'approve';
+          navigateToSurface('approve');
           await refreshAll();
         } catch (err) {
           window.OwOUI.toast(err.message, 'error');
@@ -1445,11 +1588,20 @@
       }
     })));
     buddy.body.appendChild(grid);
-    buddy.body.appendChild(muxButton(`Reset per-Session Buddy overrides (${s.session_override_count || 0})`, 'owo-btn', () => {
-      if (window.confirm('Apply the workspace Buddy to every Session and clear per-Session overrides?')) {
+    const buddyActions = el('div', 'owo-row');
+    buddyActions.appendChild(muxButton(`Reset per-Session Buddy overrides (${s.session_override_count || 0})`, 'owo-btn', async () => {
+      const ok = await window.OwOUI.confirmApproval({
+        title: 'Reset per-Session Buddy overrides',
+        summary: 'Apply the workspace Buddy to every Session and clear per-Session overrides?',
+        approveLabel: 'Reset Overrides',
+        denyLabel: 'Cancel',
+        modal: true,
+      });
+      if (ok) {
         muxSet({ 'apply_to_all': true }, 'Buddy for all Sessions');
       }
     }));
+    buddy.body.appendChild(buddyActions);
     container.appendChild(buddy.card);
 
     const theme = makeCard('Theme', s.theme_preset, 'read-only');
@@ -2248,9 +2400,7 @@
         approveBtn.type = 'button';
         approveBtn.addEventListener('click', () => {
           stopSpeakPolling();
-          state.surface = 'approve';
-          document.documentElement.dataset.owoSurface = 'approve';
-          renderNav();
+          navigateToSurface('approve');
           refreshAll();
         });
         noticeActions.appendChild(approveBtn);
@@ -2440,9 +2590,7 @@
 
   function openApproveSurface() {
     stopSpeakPolling();
-    state.surface = 'approve';
-    document.documentElement.dataset.owoSurface = 'approve';
-    renderNav();
+    navigateToSurface('approve');
     refreshAll();
   }
 
@@ -2907,7 +3055,7 @@
             component: comp.id,
           });
           window.OwOUI.toast(`Staged install card for ${comp.id}`, 'ok');
-          state.surface = 'approve';
+          navigateToSurface('approve');
           await refreshAll();
         } catch (err) {
           window.OwOUI.toast(err.message, 'error');
@@ -3011,7 +3159,7 @@
         try {
           await window.OwOUI.call('/api/approve/stage', { kind: 'install_component', component: comp.id });
           window.OwOUI.toast(`Staged install card for ${comp.id}`, 'ok');
-          state.surface = 'approve';
+          navigateToSurface('approve');
           await refreshAll();
         } catch (err) {
           window.OwOUI.toast(err.message, 'error');
@@ -3023,7 +3171,7 @@
         try {
           await window.OwOUI.call('/api/approve/stage', { kind: 'apply_update', component: comp.id });
           window.OwOUI.toast(`Staged update card for ${comp.id}`, 'ok');
-          state.surface = 'approve';
+          navigateToSurface('approve');
           await refreshAll();
         } catch (err) {
           window.OwOUI.toast(err.message, 'error');
@@ -3039,7 +3187,7 @@
             purge_data: false,
           });
           window.OwOUI.toast(`Staged Tier-1 uninstall card for ${comp.id}`, 'ok');
-          state.surface = 'approve';
+          navigateToSurface('approve');
           await refreshAll();
         } catch (err) {
           window.OwOUI.toast(err.message, 'error');
@@ -4292,9 +4440,7 @@
         const approveBtn = el('button', 'owo-btn owo-btn-sm', 'Review Approval');
         approveBtn.type = 'button';
         approveBtn.addEventListener('click', () => {
-          state.surface = 'approve';
-          document.documentElement.dataset.owoSurface = 'approve';
-          renderNav();
+          navigateToSurface('approve');
           refreshAll();
         });
         actions.appendChild(approveBtn);
@@ -4398,26 +4544,26 @@
     const badge = prod.status_badge || 'stopped';
     const statusCard = makeCard(prod.label + ' Live State', badge, badge);
     const kv = el('div', 'owo-kv');
-    kv.appendChild(el('span', 'owo-muted', 'Service ID'));
-    kv.appendChild(el('span', 'owo-mono', prod.service_id));
-    kv.appendChild(el('span', 'owo-muted', 'Source'));
-    kv.appendChild(el('span', '', prod.source || 'manifest'));
-    kv.appendChild(el('span', 'owo-muted', 'Panel Kind'));
-    kv.appendChild(el('span', 'owo-mono', prod.panel_kind || 'schema_rpc'));
+    kv.appendChild(el('span', 'owo-kv-key', 'Service ID'));
+    kv.appendChild(el('span', 'owo-kv-val owo-mono', prod.service_id));
+    kv.appendChild(el('span', 'owo-kv-key', 'Source'));
+    kv.appendChild(el('span', 'owo-kv-val', prod.source || 'manifest'));
+    kv.appendChild(el('span', 'owo-kv-key', 'Panel Kind'));
+    kv.appendChild(el('span', 'owo-kv-val owo-mono', prod.panel_kind || 'schema_rpc'));
     if (prod.version) {
-      kv.appendChild(el('span', 'owo-muted', 'Version'));
-      kv.appendChild(el('span', 'owo-mono', prod.version));
+      kv.appendChild(el('span', 'owo-kv-key', 'Version'));
+      kv.appendChild(el('span', 'owo-kv-val owo-mono', prod.version));
     }
     if (prod.config_file) {
-      kv.appendChild(el('span', 'owo-muted', 'Config File'));
-      kv.appendChild(el('span', 'owo-mono', prod.config_file));
+      kv.appendChild(el('span', 'owo-kv-key', 'Config File'));
+      kv.appendChild(el('span', 'owo-kv-val owo-mono', prod.config_file));
     }
     if (prod.bundle_dir) {
-      kv.appendChild(el('span', 'owo-muted', 'Bundle Dir'));
-      kv.appendChild(el('span', 'owo-mono', prod.bundle_dir));
+      kv.appendChild(el('span', 'owo-kv-key', 'Bundle Dir'));
+      kv.appendChild(el('span', 'owo-kv-val owo-mono', prod.bundle_dir));
     }
-    kv.appendChild(el('span', 'owo-muted', 'Health'));
-    kv.appendChild(el('span', '', prod.health_summary || badge));
+    kv.appendChild(el('span', 'owo-kv-key', 'Health'));
+    kv.appendChild(el('span', 'owo-kv-val', prod.health_summary || badge));
     statusCard.body.appendChild(kv);
 
     if (Array.isArray(prod.state_entries) && prod.state_entries.length > 0) {
@@ -4476,8 +4622,9 @@
       return;
     }
     clear(main);
+    syncActiveSurfaceChrome();
     const meta = findSurfaceMeta(state.surface);
-    const header = el('div', 'owo-stack');
+    const header = el('div', 'owo-surface-header');
     const heading = el('div', 'owo-surface-heading');
     heading.appendChild(makeIcon(meta.icon, 'owo-surface-icon', 28));
     heading.appendChild(el('h1', '', meta.label));
@@ -4534,6 +4681,9 @@
       consoleBtn.addEventListener('click', () => {
         state.consoleOpen = !state.consoleOpen;
         renderConsoleDrawer();
+        if (state.surface === 'config' || state.surface === 'overview') {
+          renderMain();
+        }
       });
     }
     const refreshBtn = document.getElementById('owo-refresh-btn');

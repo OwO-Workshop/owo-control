@@ -103,6 +103,10 @@ const ICON_OWO_MONITOR: &[u8] =
     include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-monitor.svg");
 const ICON_OWO_ROOM: &[u8] =
     include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-room.svg");
+const ICON_OWO_ENGINE: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-engine.svg");
+const ICON_OWO_PIXEL: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-pixel.svg");
 
 /// Canonical 9 shared theme preset identifiers matching `.owo-spec/themes/themes.json`.
 pub const CANONICAL_THEME_PRESETS: [&str; 9] = [
@@ -293,6 +297,14 @@ pub fn embedded_asset(relative_path: &str) -> Option<EmbeddedAsset> {
             content_type: "image/svg+xml; charset=utf-8",
             bytes: ICON_OWO_ROOM,
         }),
+        "icons/owo-engine.svg" => Some(EmbeddedAsset {
+            content_type: "image/svg+xml; charset=utf-8",
+            bytes: ICON_OWO_ENGINE,
+        }),
+        "icons/owo-pixel.svg" => Some(EmbeddedAsset {
+            content_type: "image/svg+xml; charset=utf-8",
+            bytes: ICON_OWO_PIXEL,
+        }),
         "app.css" => inflate_once(&APP_CSS_CACHE, APP_CSS_Z).map(|bytes| EmbeddedAsset {
             content_type: "text/css; charset=utf-8",
             bytes,
@@ -359,6 +371,23 @@ pub fn render_index_html_with_title(surface: &str, title: &str, initial_theme: &
         DEFAULT_SURFACE
     };
     let safe_title = escape_html(title);
+    let badge_icon = match safe_surface {
+        "config" | "approve" | "control" => "/icons/owo-control.svg",
+        "mux" => "/icons/owo-mux.svg",
+        "speak" => "/icons/owo-speak.svg",
+        "hardware" | "terminal" => "/icons/owo-terminal.svg",
+        "pad" => "/icons/owo-pad.svg",
+        "studio" => "/icons/owo-studio.svg",
+        "macros" => "/icons/owo-macros.svg",
+        "maker" => "/icons/owo-maker.svg",
+        "harness" => "/icons/owo-harness.svg",
+        "print" => "/icons/owo-print.svg",
+        "monitor" => "/icons/owo-monitor.svg",
+        "room" => "/icons/owo-room.svg",
+        "engine" => "/icons/owo-engine.svg",
+        "pixel" => "/icons/owo-pixel.svg",
+        _ => "/icons/owo-line.svg",
+    };
 
     format!(
         r#"<!doctype html>
@@ -384,10 +413,15 @@ pub fn render_index_html_with_title(surface: &str, title: &str, initial_theme: &
         <span class="owo-display">OwO Control</span>
         <span id="owo-transport-pill" class="owo-pill owo-pill--idle">local</span>
       </div>
-      <div class="owo-topbar-actions">
+      <div id="owo-topbar-actions" class="owo-topbar-actions">
         <button id="owo-console-toggle-btn" type="button" class="owo-btn owo-btn-ghost">Console</button>
         <button id="owo-refresh-btn" type="button" class="owo-btn">Refresh</button>
         <button id="owo-close-btn" type="button" class="owo-btn owo-btn-ghost">Close UI</button>
+        <div class="owo-product-badge" data-owo-state="idle">
+          <img class="owo-product-badge-icon" src="{badge_icon}" alt="" decoding="async" width="24" height="24">
+          <span class="owo-product-badge-title">{safe_title}</span>
+          <span class="owo-product-badge-dot" aria-hidden="true"></span>
+        </div>
       </div>
     </header>
     <nav id="owo-nav" class="owo-sidebar" aria-label="OwO Control Surfaces"></nav>
