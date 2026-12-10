@@ -271,7 +271,14 @@ pub fn discover_validated_manifests(
     let share_dirs = default_component_share_dirs();
     let manifests =
         discover_component_manifests_in_dirs(&share_dirs, app_search_dirs, require_signed);
-    let _ = register_manifest_schemas(&manifests);
+    let declared = manifests
+        .iter()
+        .filter(|m| m.resolved_schema_path.is_some())
+        .count();
+    let registered = register_manifest_schemas(&manifests);
+    if registered < declared {
+        eprintln!("owo: registered {registered}/{declared} component manifest config schemas");
+    }
     manifests
 }
 
@@ -280,7 +287,14 @@ pub fn discover_validated_manifests(
 pub fn ensure_manifest_schemas_registered(config_dir: &Path) {
     let require_signed = crate::ui_api::require_signed_components_in(config_dir);
     let manifests = discover_component_manifests(require_signed);
-    let _ = register_manifest_schemas(&manifests);
+    let declared = manifests
+        .iter()
+        .filter(|m| m.resolved_schema_path.is_some())
+        .count();
+    let registered = register_manifest_schemas(&manifests);
+    if registered < declared {
+        eprintln!("owo: registered {registered}/{declared} component manifest config schemas");
+    }
 }
 
 /// Overlays validated drop-in manifest `direct_socket` declarations onto a socket map

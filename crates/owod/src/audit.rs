@@ -157,7 +157,9 @@ impl AuditLog {
             let _ = self.ring.pop_front();
         }
         self.ring.push_back(entry.clone());
-        let _ = append_audit_jsonl(&self.audit_path, &entry);
+        if let Err(err) = append_audit_jsonl(&self.audit_path, &entry) {
+            eprintln!("owod: audit log append failed: {err}");
+        }
     }
 
     /// Returns a snapshot of the bounded Control Console ring buffer (oldest to newest).
@@ -237,7 +239,8 @@ fn append_audit_jsonl(path: &Path, entry: &AuditEntry) -> Result<(), CtlError> {
         .map_err(|e| CtlError::io(format!("open {}", path.display()), e))?;
     file.write_all(line.as_bytes())
         .map_err(|e| CtlError::io(format!("write {}", path.display()), e))?;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| CtlError::io(format!("chmod {}", path.display()), e))?;
     Ok(())
 }
 
