@@ -86,16 +86,16 @@
     if (themeChannel) {
       try {
         themeChannel.postMessage({ preset });
-      } catch (_err) {
-        // Ignore closed or unsupported broadcast channels.
+      } catch (err) {
+        console.debug('[owo-ui] theme broadcast failed:', err);
       }
     }
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.setItem(THEME_STORAGE_KEY, preset);
       }
-    } catch (_err) {
-      // Ignore restricted storage contexts.
+    } catch (err) {
+      console.debug('[owo-ui] theme localStorage write failed:', err);
     }
   }
 
@@ -137,13 +137,13 @@
         token = candidate;
         try {
           window.sessionStorage.setItem(STORAGE_KEY, candidate);
-        } catch (_err) {
-          // Ignore restricted storage contexts.
+        } catch (err) {
+          console.debug('[owo-ui] sessionStorage token write failed:', err);
         }
         try {
           window.history.replaceState(null, '', window.location.pathname + (parts[2] ? `#${parts[2]}` : ''));
-        } catch (_err) {
-          // Ignore restricted history APIs.
+        } catch (err) {
+          console.debug('[owo-ui] history replaceState after token handoff failed:', err);
         }
       }
     }
@@ -153,15 +153,15 @@
         if (stored && /^[0-9a-f]{32,128}$/i.test(stored)) {
           token = stored;
         }
-      } catch (_err) {
-        // Ignore restricted storage contexts.
+      } catch (err) {
+        console.debug('[owo-ui] sessionStorage token read failed:', err);
       }
     }
     if (token) {
       try {
         window.OwOUI.setToken(token);
-      } catch (_err) {
-        // Fail closed; API calls will surface error cleanly.
+      } catch (err) {
+        console.debug('[owo-ui] setToken failed:', err);
       }
     }
   }
@@ -343,8 +343,8 @@
     document.documentElement.dataset.owoSurface = surfaceId;
     try {
       window.history.replaceState(null, '', '/' + surfaceId + (window.location.hash || ''));
-    } catch (_err) {
-      // Ignore restricted history contexts.
+    } catch (err) {
+      console.debug('[owo-ui] history replaceState during navigation failed:', err);
     }
     renderNav();
     renderMain();
@@ -460,8 +460,8 @@
           renderMain();
         }
       }
-    } catch (_err) {
-      // Transient poll failure; retain last known navigation state.
+    } catch (err) {
+      console.debug('[owo-ui] shell nav poll failed:', err);
     }
   }
 
