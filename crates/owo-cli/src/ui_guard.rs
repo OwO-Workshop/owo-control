@@ -264,6 +264,10 @@ pub enum ApiEndpoint {
     ShellNav,
     ConsoleStream,
     ConsoleInvoke,
+    LogsQuery {
+        query: Option<String>,
+    },
+    LogsIngest,
     Bye,
     /// One allowlisted OwO Mux control tool from [`MUX_SETTINGS_TOOLS`].
     MuxTool(&'static str),
@@ -380,7 +384,7 @@ pub fn route_with_surfaces(
 ) -> Result<Route, Denial> {
     check_host_and_origin(req.host_header, req.origin_header, mode)?;
 
-    let (path, _query) = split_target(req.target);
+    let (path, query) = split_target(req.target);
 
     if path.starts_with("/api/") {
         check_api_token(req.token_header, mode)?;
@@ -409,6 +413,13 @@ pub fn route_with_surfaces(
             (Method::Get, "/api/shell/nav") => (ApiEndpoint::ShellNav, false),
             (Method::Get, "/api/console/stream") => (ApiEndpoint::ConsoleStream, false),
             (Method::Post, "/api/console/invoke") => (ApiEndpoint::ConsoleInvoke, true),
+            (Method::Get, "/api/logs") => (
+                ApiEndpoint::LogsQuery {
+                    query: (!query.is_empty()).then(|| query.to_owned()),
+                },
+                false,
+            ),
+            (Method::Post, "/api/logs/ingest") => (ApiEndpoint::LogsIngest, true),
             (Method::Post, "/api/bye") => (ApiEndpoint::Bye, true),
             (Method::Post, _) if path.starts_with(MUX_TOOL_PREFIX) => (mux_tool(path)?, true),
             (Method::Post, _) if path.starts_with(SVC_TOOL_PREFIX) => (svc_tool(path)?, true),

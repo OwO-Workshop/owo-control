@@ -30,7 +30,7 @@ pub use launchd::{
     uninstall_launch_agent,
 };
 pub use owod_bridge::{
-    BuddyMirrorState, OwodBridgeConfig, build_presence_publish_params,
+    BuddyMirrorState, OwodBridgeConfig, apply_logging_state_payload, build_presence_publish_params,
     build_viewer_state_publish_params, hardware_ability_manifest, run_owod_bridge_until,
     summary_state_as_avatar,
 };
@@ -45,7 +45,8 @@ pub use protocol::{
 };
 pub use registry::default_broker_socket_path;
 pub use serial::{
-    HardwareTransport, MacOsSerialTransport, MockHardwareTransport, enumerate_serial_ports,
+    ESP32_FIRMWARE_LOG_TARGET, HardwareTransport, MacOsSerialTransport, MockHardwareTransport,
+    emit_esp32_diagnostic, enumerate_serial_ports, log_esp32_diagnostic,
 };
 pub use server::{
     BrokerExitReason, BrokerServerConfig, serve_broker_until, serve_broker_with_listener,

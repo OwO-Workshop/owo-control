@@ -7,6 +7,7 @@ use owo_cli::daemon::run_daemon_command;
 use owo_cli::discovery::default_app_search_dirs;
 use owo_cli::doctor::run_doctor_command;
 use owo_cli::install::{InstallPaths, RealSystemOps, run_install_command, run_uninstall_command};
+use owo_cli::logs::run_logs_command;
 use owo_cli::mcp::{McpGateway, McpOptions};
 use owo_cli::mcp_doctor::{render_doctor_text, run_doctor};
 use owo_cli::mcp_print::render_mcp_print;
@@ -21,7 +22,9 @@ use owo_cli::setup::{
 use owo_cli::state_cmd::run_state_command;
 use owo_cli::status::{build_status_report, render_status_text};
 use owo_cli::ui_http::run_ui_command;
-use owo_config::{default_app_support_dir, default_config_dir};
+use owo_config::{LkgConfigStore, default_app_support_dir, default_config_dir, default_log_dir};
+use owo_ctl::{LogLevel, LoggerConfig, OwoLogger};
+use serde_json::{Map, Value};
 
 fn main() -> ExitCode {
     match run() {
@@ -44,6 +47,7 @@ Usage:\n\
   owo daemon <install|uninstall|status|restart|drain> [options...]\n\
   owo monitor [args...]\n\
   owo state <get|list|watch|query> [args...]\n\
+  owo logs [--service <id>...] [--level <lvl>] [--since <dur>] [--limit <n>] [--follow] [--json]\n\
   owo status [--json]\n\
   owo config <get|set|profile|validate|export-env> [args...]\n\
   owo ui [<surface>[/<path>]] [--detach] [--json] [--browser] [--no-open] [--idle-timeout-secs <n>]\n\
@@ -66,6 +70,8 @@ fn run() -> Result<(), String> {
         return Ok(());
     };
     let rest = &args[1..];
+
+    init_cli_logger(cmd);
 
     match cmd {
         "-h" | "--help" | "help" => {
@@ -200,6 +206,11 @@ fn run() -> Result<(), String> {
             print!("{out}");
             Ok(())
         }
+        "logs" => {
+            let log_dir = default_log_dir().map_err(|e| e.to_string())?;
+            let mut stdout = io::stdout().lock();
+            run_logs_command(&log_dir, rest, &mut stdout)
+        }
         other => {
             let ctx = default_one_cli_context()?;
             let out = run_dynamic_service_command(&ctx, other, rest)?;
@@ -213,6 +224,29 @@ fn default_one_cli_context() -> Result<OneCliContext, String> {
     let config_dir = default_config_dir().map_err(|e| e.to_string())?;
     let runtime_dir = default_app_support_dir().map_err(|e| e.to_string())?;
     OneCliContext::from_defaults(config_dir, runtime_dir, default_app_search_dirs())
+}
+
+fn init_cli_logger(cmd: &str) {
+    let logging = default_config_dir()
+        .ok()
+        .and_then(|dir| LkgConfigStore::new(&dir, None).current().ok())
+        .map(|eff| eff.logging.clone())
+        .unwrap_or_default();
+    let mut cfg = LoggerConfig::for_service("control")
+        .with_max_file_mb(logging.max_file_mb)
+        .with_max_rotated_files(logging.max_rotated_files);
+    cfg.level = logging
+        .effective_level_for("control")
+        .parse::<LogLevel>()
+        .unwrap_or(LogLevel::Info);
+    cfg.log_dir = default_log_dir().ok();
+    if let Ok(logger) = OwoLogger::init_global(cfg)
+        && cmd != "logs"
+    {
+        let mut fields = Map::new();
+        fields.insert("command".into(), Value::String(cmd.to_string()));
+        let _ = logger.log(LogLevel::Debug, "owo_cli::main", "cli.exec", fields);
+    }
 }
 
 fn run_mcp_subcommand(args: &[String]) -> Result<(), String> {

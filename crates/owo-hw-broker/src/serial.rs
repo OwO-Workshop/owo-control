@@ -9,7 +9,28 @@ use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::ptr;
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use owo_ctl::{LogLevel, OwoLogger};
+use serde_json::{Map, Value, json};
+
+/// Canonical structured log target for ESP32 USB-CDC serial diagnostics (`policies/logging.md`).
+pub const ESP32_FIRMWARE_LOG_TARGET: &str = "firmware.esp32";
+
+/// Emits one ESP32 firmware serial diagnostic record via `logger` (`target = "firmware.esp32"`).
+pub fn log_esp32_diagnostic(
+    logger: &OwoLogger,
+    level: LogLevel,
+    event: &str,
+    fields: Map<String, Value>,
+) -> std::io::Result<()> {
+    logger.log(level, ESP32_FIRMWARE_LOG_TARGET, event, fields)
+}
+
+/// Emits one ESP32 firmware serial diagnostic record via the process-global [`OwoLogger`] if initialized.
+pub fn emit_esp32_diagnostic(level: LogLevel, event: &str, fields: Map<String, Value>) {
+    if let Some(logger) = OwoLogger::global() {
+        let _ = log_esp32_diagnostic(logger, level, event, fields);
+    }
+}
 
 use crate::error::BrokerError;
 use crate::protocol::{
@@ -523,13 +544,24 @@ impl MacOsSerialTransport {
                             payload: payload_bytes,
                         };
                         if validate_hello_response_frame(&synthetic, seq).is_ok() {
+                            let mut fields = Map::new();
+                            fields.insert("port".into(), Value::String(path.clone()));
+                            emit_esp32_diagnostic(LogLevel::Info, "esp32.connected", fields);
                             self.link = Some(candidate);
                             break;
                         }
                         last_err = format!("{path} did not return valid OwO Terminal v1 hello ACK");
+                        let mut fields = Map::new();
+                        fields.insert("port".into(), Value::String(path.clone()));
+                        fields.insert("reason".into(), Value::String("invalid_hello_ack".into()));
+                        emit_esp32_diagnostic(LogLevel::Warn, "esp32.hello_rejected", fields);
                     }
                     Err(e) => {
                         last_err = e.to_string();
+                        let mut fields = Map::new();
+                        fields.insert("port".into(), Value::String(path.clone()));
+                        fields.insert("error".into(), Value::String(last_err.clone()));
+                        emit_esp32_diagnostic(LogLevel::Warn, "esp32.io_error", fields);
                     }
                 }
             }
@@ -594,7 +626,11 @@ impl HardwareTransport for MacOsSerialTransport {
     }
 
     fn disconnect(&mut self) {
-        self.link = None;
+        if let Some(link) = self.link.take() {
+            let mut fields = Map::new();
+            fields.insert("port".into(), Value::String(link.path));
+            emit_esp32_diagnostic(LogLevel::Debug, "esp32.disconnected", fields);
+        }
     }
 }
 

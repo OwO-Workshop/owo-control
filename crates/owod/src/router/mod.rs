@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use owo_config::{
@@ -11,7 +12,7 @@ use owo_config::{
 };
 use owo_ctl::{
     CallerOrigin, CtlError, ErrorCode, ErrorObject, EventEmitParams, HealthReportParams,
-    HubDrainingReason, MAX_EVENT_PAYLOAD_BYTES, PeerRole, ProtocolCompat, ServerConfig,
+    HubDrainingReason, MAX_EVENT_PAYLOAD_BYTES, OwoLogger, PeerRole, ProtocolCompat, ServerConfig,
     UnsupportedVersionData, UpdateReadinessParams, VerifiedPeer, is_valid_service_id,
 };
 use serde_json::{Map, Value, json};
@@ -33,11 +34,12 @@ mod state_config;
 mod updates;
 
 pub use pending::{PendingForward, PendingForwards};
+pub(crate) use policy::is_peer_visible_for_service;
+use policy::is_pid_descendant_of_any;
 pub use policy::{
     PolicyDecision, config_file_owning_service, evaluate_mcp_policy, is_service_visible,
     load_mcp_policy, topic_owning_service, validate_against_input_schema,
 };
-use policy::{is_peer_visible_for_service, is_pid_descendant_of_any};
 
 /// Outcome of routing one inbound `Envelope` from a connected peer.
 #[derive(Debug)]
@@ -120,6 +122,7 @@ pub struct HubRouter {
     pub started_at: Instant,
     pub draining: bool,
     pub owns_socket_file: bool,
+    pub logger: Option<Arc<OwoLogger>>,
 }
 
 impl HubRouter {
@@ -183,6 +186,9 @@ impl HubRouter {
             "events".into(),
         ];
 
+        let mut state_table = StateTable::default();
+        crate::logging::publish_initial_logging_state(&mut state_table, &config_store);
+
         Self {
             ability_cache: AbilityCache::new(&runtime_dir),
             approvals: ApprovalEngine::new(&runtime_dir),
@@ -195,7 +201,7 @@ impl HubRouter {
             config_gen,
             updates: UpdateInventory::default(),
             events: EventBus::default(),
-            state_table: StateTable::default(),
+            state_table,
             updater: UpdateOrchestrator::default(),
             config_store,
             discovered_manifests,
@@ -206,6 +212,7 @@ impl HubRouter {
             started_at: Instant::now(),
             draining: false,
             owns_socket_file,
+            logger: None,
         }
     }
 
@@ -345,29 +352,15 @@ impl HubRouter {
                 });
             }
 
-            if change.file == "owo.toml" && change.changed_keys.iter().any(|k| k == "theme") {
-                let theme_targets: Vec<ConnId> = self
-                    .events
-                    .matching_subscribers_filtered("theme.changed", |orig, pid| {
-                        is_peer_visible_for_service(policy.as_ref(), "config", orig, pid, &mux_pids)
-                    })
-                    .into_iter()
-                    .filter(|c| handshaken_ids.contains(c))
-                    .collect();
-                if !theme_targets.is_empty()
-                    && let Value::Object(ev_map) = json!({
-                        "topic": "theme.changed",
-                        "source_service": "control",
-                        "payload": params,
-                    })
-                {
-                    actions.push(RouteAction::BroadcastNotify {
-                        targets: theme_targets,
-                        method: "event.emit".into(),
-                        params: ev_map,
-                        coalesce: EventCoalesceKey::None,
-                    });
-                }
+            if change.file == "owo.toml" {
+                self.handle_owo_toml_changed(
+                    &change,
+                    &params,
+                    policy.as_ref(),
+                    &mux_pids,
+                    &handshaken_ids,
+                    &mut actions,
+                );
             }
         }
         actions

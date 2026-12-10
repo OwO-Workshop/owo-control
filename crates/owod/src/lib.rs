@@ -6,6 +6,7 @@ pub mod audit;
 pub mod auth;
 pub mod launchd;
 pub mod limits;
+pub mod logging;
 pub mod reactor;
 pub mod router;
 pub mod state;

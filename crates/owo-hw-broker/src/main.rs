@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use owo_config::current_euid;
-use owo_ctl::resolve_socket_path;
+use owo_config::{LkgConfigStore, current_euid, default_log_dir};
+use owo_ctl::{LogLevel, LoggerConfig, OwoLogger, resolve_socket_path};
 use owo_hw_broker::{
     BrokerServerConfig, HardwareBroker, LAUNCH_AGENT_LABEL, LaunchAgentPaths, MacOsSerialTransport,
     MacOsVialHidTransport, OWO_PAD_DEFAULT_PID, OWO_PAD_DEFAULT_VID, SystemLaunchctlRunner,
@@ -14,6 +14,7 @@ use owo_hw_broker::{
     install_launch_agent, render_launch_agent_plist, select_terminal_serial_ports,
     serve_broker_until, uninstall_launch_agent,
 };
+use serde_json::{Map, Value};
 
 static SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
 
@@ -319,6 +320,7 @@ fn run() -> Result<(), String> {
     let transport = MacOsSerialTransport::new(serial_port, timeout);
     let vial = MacOsVialHidTransport::new(vial_filter);
     let resolved_config_dir = owo_config::default_config_dir().ok();
+    init_broker_logger(resolved_config_dir.as_deref());
     let broker = Arc::new(
         HardwareBroker::with_vial(transport, vial, timeout, resolved_approvals_dir)
             .with_config_dir(resolved_config_dir),
@@ -327,9 +329,47 @@ fn run() -> Result<(), String> {
         .with_launchd(launchd_mode)
         .with_owod_socket(resolved_owod_sock);
 
+    if let Some(logger) = OwoLogger::global() {
+        let mut fields = Map::new();
+        fields.insert(
+            "version".into(),
+            Value::String(env!("CARGO_PKG_VERSION").to_string()),
+        );
+        fields.insert("launchd".into(), Value::Bool(launchd_mode));
+        let _ = logger.log(
+            LogLevel::Info,
+            "owo_hw_broker::main",
+            "daemon.start",
+            fields,
+        );
+    }
+
     let reason = serve_broker_until(&server_cfg, broker, Arc::clone(&shutdown))
         .map_err(|e| e.to_string())?;
     shutdown.store(true, Ordering::Release);
+    if let Some(logger) = OwoLogger::global() {
+        let mut fields = Map::new();
+        fields.insert("reason".into(), Value::String(format!("{reason:?}")));
+        let _ = logger.log(LogLevel::Info, "owo_hw_broker::main", "daemon.stop", fields);
+    }
     eprintln!("owo-hw-broker: exited cleanly ({reason:?})");
     Ok(())
+}
+
+fn init_broker_logger(config_dir: Option<&std::path::Path>) {
+    let logging = config_dir
+        .and_then(|dir| LkgConfigStore::new(dir, None).current().ok())
+        .map(|eff| eff.logging.clone())
+        .unwrap_or_default();
+    let mut cfg = LoggerConfig::for_service("hardware")
+        .with_max_file_mb(logging.max_file_mb)
+        .with_max_rotated_files(logging.max_rotated_files);
+    cfg.level = logging
+        .effective_level_for("hardware")
+        .parse::<LogLevel>()
+        .unwrap_or(LogLevel::Info);
+    cfg.log_dir = default_log_dir().ok();
+    if let Err(err) = OwoLogger::init_global(cfg) {
+        eprintln!("owo-hw-broker: structured logging disabled ({err})");
+    }
 }

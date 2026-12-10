@@ -13,8 +13,8 @@ use crate::helper::{
     read_helper_actions, read_helper_hotkeys,
 };
 use crate::model::{
-    HardwareConfig, HarnessConfig, HotkeysConfig, MacrosConfig, MakerConfig, McpPolicyConfig,
-    MuxConfig, OwoConfig, PrintConfig, ProfileOverlay, SpeakConfig, ThemeConfig,
+    HardwareConfig, HarnessConfig, HotkeysConfig, LoggingConfig, MacrosConfig, MakerConfig,
+    McpPolicyConfig, MuxConfig, OwoConfig, PrintConfig, ProfileOverlay, SpeakConfig, ThemeConfig,
 };
 use crate::paths::{ConfigFile, discover_config_files_in_dir};
 use crate::schema::parse_and_validate_toml;
@@ -38,6 +38,7 @@ pub struct EffectiveConfig {
     pub owo: OwoConfig,
     pub theme: ThemeConfig,
     pub hotkeys: HotkeysConfig,
+    pub logging: LoggingConfig,
     #[serde(flatten, default)]
     pub components: BTreeMap<String, Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -57,6 +58,7 @@ impl Default for EffectiveConfig {
             resolved_mcp_profile: None,
             theme: owo.theme.clone(),
             hotkeys: owo.hotkeys.clone(),
+            logging: owo.logging.clone(),
             owo,
             components: BTreeMap::new(),
             helper_hotkeys: None,
@@ -316,6 +318,7 @@ impl ConfigStore {
             EffectiveConfig {
                 active_profile,
                 resolved_mcp_profile,
+                logging: owo.logging.clone(),
                 owo,
                 theme,
                 hotkeys,
@@ -477,6 +480,7 @@ impl LkgConfigStore {
                             next.active_profile = active_profile;
                             next.theme = theme;
                             next.hotkeys = hotkeys;
+                            next.logging = owo.logging.clone();
                             next.resolved_mcp_profile = resolved_mcp_profile;
                             next.owo = owo;
                         }
@@ -496,6 +500,7 @@ impl LkgConfigStore {
                 next.active_profile = default_owo.active_profile.clone();
                 next.theme = default_owo.theme.clone();
                 next.hotkeys = default_owo.hotkeys.clone();
+                next.logging = default_owo.logging.clone();
                 next.resolved_mcp_profile = None;
                 next.owo = default_owo;
             }

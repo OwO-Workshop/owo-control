@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod discovery;
 pub mod doctor;
 pub mod install;
+pub mod logs;
 #[cfg(feature = "cli")]
 pub mod mcp;
 pub mod mcp_doctor;

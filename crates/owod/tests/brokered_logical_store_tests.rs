@@ -202,7 +202,14 @@ fn state_watch_snapshot_on_subscribe_deltas_tombstone_and_secret_rejection() -> 
         )
         .map_err(|e| e.to_string())?;
     assert_eq!(pub1.get("published"), Some(&Value::Bool(true)));
-    assert_eq!(pub1.get("rev").and_then(Value::as_u64), Some(1));
+    let rev1 = pub1
+        .get("rev")
+        .and_then(Value::as_u64)
+        .ok_or("missing rev1")?;
+    assert!(
+        rev1 >= 2,
+        "expected rev >= 2 after boot logging publish, got {rev1}"
+    );
 
     // RULE-036: secret in state.publish MUST be rejected with SECRET_REJECTED without echoing.
     let secret_canary = format!("sk-ant-api03-{}", "A".repeat(40));
@@ -239,14 +246,16 @@ fn state_watch_snapshot_on_subscribe_deltas_tombstone_and_secret_rejection() -> 
         .get("snapshot")
         .and_then(Value::as_array)
         .ok_or("missing snapshot array")?;
-    assert_eq!(snap.len(), 1);
+    let speak_snap = snap
+        .iter()
+        .find(|e| e.get("service_id") == Some(&Value::String("speak".into())))
+        .ok_or("missing speak entry in state.watch snapshot")?;
     assert_eq!(
-        snap[0].get("service_id"),
-        Some(&Value::String("speak".into()))
+        speak_snap.get("key"),
+        Some(&Value::String("summary".into()))
     );
-    assert_eq!(snap[0].get("key"), Some(&Value::String("summary".into())));
     assert_eq!(
-        snap[0].get("summary_state"),
+        speak_snap.get("summary_state"),
         Some(&Value::String("working".into()))
     );
 
@@ -262,7 +271,7 @@ fn state_watch_snapshot_on_subscribe_deltas_tombstone_and_secret_rejection() -> 
             })),
         )
         .map_err(|e| e.to_string())?;
-    assert_eq!(pub2.get("rev").and_then(Value::as_u64), Some(2));
+    assert_eq!(pub2.get("rev").and_then(Value::as_u64), Some(rev1 + 1));
 
     let d1 = recv_notify_matching(&mut watcher, "state.delta", Duration::from_secs(2))?;
     assert_eq!(d1.get("service_id"), Some(&Value::String("speak".into())));
@@ -281,7 +290,7 @@ fn state_watch_snapshot_on_subscribe_deltas_tombstone_and_secret_rejection() -> 
         )
         .map_err(|e| e.to_string())?;
     assert_eq!(pub3.get("removed"), Some(&Value::Bool(true)));
-    assert_eq!(pub3.get("rev").and_then(Value::as_u64), Some(3));
+    assert_eq!(pub3.get("rev").and_then(Value::as_u64), Some(rev1 + 2));
 
     let d2 = recv_notify_matching(&mut watcher, "state.delta", Duration::from_secs(2))?;
     assert_eq!(d2.get("service_id"), Some(&Value::String("speak".into())));
@@ -537,10 +546,17 @@ mode = "read-only"
         .get("entries")
         .and_then(Value::as_array)
         .ok_or("missing entries")?;
-    assert_eq!(entries.len(), 1);
-    assert_eq!(
-        entries[0].get("service_id"),
-        Some(&Value::String("print".into()))
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.get("service_id") == Some(&Value::String("print".into()))),
+        "expected print entry in state.get"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.get("service_id") == Some(&Value::String("speak".into()))),
+        "speak (off) must never appear in AgentMcp state.get"
     );
 
     // Explicitly querying `speak` returns empty (zero existence leak).
@@ -563,10 +579,16 @@ mode = "read-only"
         .get("snapshot")
         .and_then(Value::as_array)
         .ok_or("missing snapshot")?;
-    assert_eq!(snap.len(), 1);
-    assert_eq!(
-        snap[0].get("service_id"),
-        Some(&Value::String("print".into()))
+    assert!(
+        snap.iter()
+            .any(|e| e.get("service_id") == Some(&Value::String("print".into()))),
+        "expected print in AgentMcp state.watch snapshot"
+    );
+    assert!(
+        !snap
+            .iter()
+            .any(|e| e.get("service_id") == Some(&Value::String("speak".into()))),
+        "speak (off) must be omitted from AgentMcp state.watch snapshot"
     );
 
     // 3. AgentMcp `config.get`: `speak.toml` -> POLICY_DENIED; `owo.toml` -> Ok.
