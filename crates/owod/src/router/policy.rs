@@ -46,7 +46,13 @@ pub fn load_mcp_policy(config_dir: &Path) -> Result<McpPolicyConfig, &'static st
     parse_and_validate_toml(&policy_file, &raw)
         .ok()
         .and_then(|(_, val)| serde_json::from_value(val).ok())
-        .ok_or("mcp-policy.toml failed schema validation (fail-closed to deny).")
+        .ok_or_else(|| {
+            if owo_config::is_legacy_v1_mcp_policy(&raw) {
+                "legacy v1 mcp-policy.toml detected (run `owo doctor --fix` or `owo config policy reset`; fail-closed to deny)."
+            } else {
+                "mcp-policy.toml failed schema validation (fail-closed to deny)."
+            }
+        })
 }
 
 /// Pure policy visibility check using a pre-loaded `mcp-policy.toml` snapshot.
@@ -57,7 +63,11 @@ pub fn is_service_visible(
     origin: &CallerOrigin,
 ) -> bool {
     match origin {
-        CallerOrigin::PtyDescendant => false,
+        CallerOrigin::PtyDescendant => policy.is_some_and(|pol| {
+            !pol.denies_pty_descendants(service_id)
+                && !pol.denies_pty_descendants("control")
+                && pol.effective_tier(service_id, None) != PolicyTier::Off
+        }),
         CallerOrigin::AgentMcp => {
             policy.is_some_and(|pol| pol.effective_tier(service_id, None) != PolicyTier::Off)
         }
@@ -74,10 +84,12 @@ pub(crate) fn is_peer_visible_for_service(
     pid: i32,
     mux_pids: &[i32],
 ) -> bool {
-    if is_pid_descendant_of_any(pid, mux_pids) {
-        return false;
-    }
-    is_service_visible(policy, service_id, origin)
+    let effective_origin = if is_pid_descendant_of_any(pid, mux_pids) {
+        &CallerOrigin::PtyDescendant
+    } else {
+        origin
+    };
+    is_service_visible(policy, service_id, effective_origin)
 }
 
 /// Maps an event topic pattern or concrete topic to its policy-owning `service_id`.

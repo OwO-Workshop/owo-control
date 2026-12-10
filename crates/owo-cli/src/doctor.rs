@@ -7,7 +7,10 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use owo_config::{ConfigStore, discover_config_files_in_dir, verify_dir_permissions};
+use owo_config::{
+    ConfigStore, PolicyMigrationReport, discover_config_files_in_dir, migrate_legacy_mcp_policy,
+    verify_dir_permissions,
+};
 use owo_ctl::{MAX_SUN_PATH_BYTES, verify_socket_dir, verify_socket_file};
 use serde::Serialize;
 
@@ -91,6 +94,8 @@ pub struct SystemDoctorReport {
     pub discovery: DiscoverySnapshot,
     pub owod: OwodDoctorReport,
     pub mcp: McpDoctorReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_migration: Option<PolicyMigrationReport>,
     pub recommendations: Vec<String>,
 }
 
@@ -499,6 +504,7 @@ pub fn run_system_doctor_with_owod(
         discovery,
         owod,
         mcp,
+        policy_migration: None,
         recommendations,
     }
 }
@@ -648,7 +654,7 @@ pub fn render_system_doctor_text(report: &SystemDoctorReport) -> String {
         if report.mcp.policy_valid {
             "valid 0600"
         } else {
-            "fail-closed -> off"
+            "fail-closed -> deny"
         }
     );
     for (svc, tier) in &report.mcp.service_tiers {
@@ -672,20 +678,48 @@ pub fn run_doctor_command(
     args: &[String],
 ) -> Result<String, String> {
     let mut as_json = false;
+    let mut fix = false;
     for arg in args {
         match arg.as_str() {
             "--json" => as_json = true,
-            "-h" | "--help" | "help" => return Ok("Usage:\n  owo doctor [--json]\n".to_string()),
+            "--fix" => fix = true,
+            "-h" | "--help" | "help" => {
+                return Ok("Usage:\n  owo doctor [--fix] [--json]\n".to_string());
+            }
             other => return Err(format!("unknown doctor flag '{other}'")),
         }
     }
 
-    let report = run_system_doctor(config_dir, runtime_dir, app_search_dirs);
+    let migration = if fix {
+        Some(
+            migrate_legacy_mcp_policy(config_dir)
+                .map_err(|e| format!("doctor --fix failed: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    let mut report = run_system_doctor(config_dir, runtime_dir, app_search_dirs);
+    report.policy_migration = migration;
     if as_json {
         serde_json::to_string_pretty(&report)
             .map(|s| format!("{s}\n"))
             .map_err(|e| e.to_string())
     } else {
-        Ok(render_system_doctor_text(&report))
+        let mut out = String::new();
+        if let Some(ref mig) = report.policy_migration
+            && mig.migrated
+        {
+            let _ = writeln!(
+                out,
+                "Fixed: {} (backup: {})\n",
+                mig.reason,
+                mig.backup_path
+                    .as_ref()
+                    .map_or_else(|| "none".to_string(), |p| p.display().to_string())
+            );
+        }
+        out.push_str(&render_system_doctor_text(&report));
+        Ok(out)
     }
 }

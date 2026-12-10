@@ -302,11 +302,14 @@ impl HubRouter {
             }
         }
 
+        let deny_pty = super::policy::load_mcp_policy(&self.config_dir)
+            .map_or(true, |p| p.denies_pty_descendants("control"));
         match self.updater.plan_and_evaluate_apply(
             &self.updates,
             &params,
             origin,
             approval_satisfied,
+            deny_pty,
         ) {
             Ok((reply, should_self_drain)) => {
                 let result_map = match serde_json::to_value(&reply) {

@@ -351,14 +351,87 @@ impl ConfigStore {
                 ),
             },
             Ok(None) => (McpPolicyConfig::default_open_allow_all(), true, None),
-            Err(err) => (
-                McpPolicyConfig::fail_closed_all_off(),
-                false,
-                Some(ConfigDiagnostic {
-                    file: policy_file.filename(),
-                    message: format!("fail-closed to deny: {err}"),
-                }),
-            ),
+            Err(err) => {
+                let policy_path = policy_file.path_in(&self.dir);
+                let legacy_hint = read_secure_string(&policy_path)
+                    .ok()
+                    .is_some_and(|(raw, _)| crate::edit::is_legacy_v1_mcp_policy(&raw));
+                let message = if legacy_hint {
+                    format!(
+                        "legacy v1 mcp-policy.toml detected (run `owo doctor --fix` or `owo config policy reset`); fail-closed to deny: {err}"
+                    )
+                } else {
+                    format!("fail-closed to deny: {err}")
+                };
+                (
+                    McpPolicyConfig::fail_closed_all_off(),
+                    false,
+                    Some(ConfigDiagnostic {
+                        file: policy_file.filename(),
+                        message,
+                    }),
+                )
+            }
+        }
+    }
+}
+
+impl McpPolicyConfig {
+    /// Returns `true` when the user explicitly opted into `deny_pty_descendants = true` for `service`.
+    /// Defaults to `false` (default-open) when unset.
+    #[must_use]
+    pub fn denies_pty_descendants(&self, service: &str) -> bool {
+        match service {
+            "control" => self
+                .services
+                .control
+                .as_ref()
+                .is_some_and(|s| s.deny_pty_descendants),
+            "mux" => self
+                .services
+                .mux
+                .as_ref()
+                .is_some_and(|s| s.deny_pty_descendants),
+            "speak" => self
+                .services
+                .speak
+                .as_ref()
+                .is_some_and(|s| s.deny_pty_descendants),
+            "hardware" => self
+                .services
+                .hardware
+                .as_ref()
+                .is_some_and(|s| s.deny_pty_descendants),
+            "macros" => self
+                .services
+                .macros
+                .as_ref()
+                .is_some_and(|s| s.deny_pty_descendants),
+            "print" => self
+                .services
+                .print
+                .as_ref()
+                .is_some_and(|s| s.deny_pty_descendants),
+            "maker" => self
+                .services
+                .maker
+                .as_ref()
+                .is_some_and(|s| s.deny_pty_descendants),
+            "config" => self
+                .services
+                .config
+                .as_ref()
+                .is_some_and(|s| s.deny_pty_descendants),
+            "harness" => self
+                .services
+                .harness
+                .as_ref()
+                .is_some_and(|s| s.deny_pty_descendants),
+            other => self
+                .services
+                .extra
+                .get(other)
+                .is_some_and(|s| s.deny_pty_descendants),
         }
     }
 }

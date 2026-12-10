@@ -397,16 +397,231 @@ pub struct BootstrapReport {
     pub tightened_files: Vec<String>,
     pub migrated_schema_files: Vec<String>,
     pub created_mcp_policy: bool,
+    pub migrated_mcp_policy_backup: Option<std::path::PathBuf>,
+}
+
+/// Result of migrating a legacy v1 `mcp-policy.toml` or resetting it to default-open (`allow`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct PolicyMigrationReport {
+    pub migrated: bool,
+    pub backup_path: Option<std::path::PathBuf>,
+    pub policy_path: std::path::PathBuf,
+    pub reason: String,
+}
+
+const LEGACY_V1_SERVICE_KEYS: &[&str] = &[
+    "allow_cloud_relay",
+    "allow_cloud_upload",
+    "allow_execution",
+    "allow_factory_wipe",
+    "allow_firmware_flash",
+    "allow_network_access",
+    "allow_orchestrate",
+    "allow_public_ip_connections",
+    "allow_unapproved_admit_peer",
+    "allow_unapproved_baseline_overwrite",
+    "allow_unapproved_baseline_update",
+    "allow_unapproved_config_write",
+    "allow_unapproved_exec",
+    "allow_unapproved_gcode",
+    "allow_unapproved_outside_workspace_export",
+    "allow_unapproved_publish_wasm",
+    "allow_unapproved_share_terminal",
+    "allow_unapproved_start_print",
+    "allow_unapproved_start_room",
+    "allow_unapproved_stop_print",
+    "allow_unapproved_temps",
+    "allow_unapproved_writes",
+    "allow_vial_eeprom_write",
+    "allow_writes",
+    "expose_raw_audio",
+    "expose_vault_keys",
+    "lease_ttl_secs",
+    "max_window_bytes",
+    "require_approval_for_physical_actions",
+    "require_approval_for_writes",
+    "verify_peer_token",
+];
+
+/// Returns `true` when `raw_toml` is syntactically valid TOML that fails current
+/// `mcp-policy.schema.json` validation specifically because it uses stale `"off"` tiers or
+/// removed legacy v1 per-service keys.
+#[must_use]
+pub fn is_legacy_v1_mcp_policy(raw_toml: &str) -> bool {
+    let Ok(doc) = raw_toml.parse::<DocumentMut>() else {
+        return false;
+    };
+    if parse_and_validate_toml(&ConfigFile::mcp_policy(), raw_toml).is_ok() {
+        return false;
+    }
+
+    if doc.get("default_action").and_then(Item::as_str) == Some("off") {
+        return true;
+    }
+
+    if let Some(services) = doc.get("services").and_then(Item::as_table) {
+        for (_svc, item) in services {
+            if let Some(tbl) = item.as_table() {
+                if tbl.get("mode").and_then(Item::as_str) == Some("off") {
+                    return true;
+                }
+                if tbl.iter().any(|(k, _)| LEGACY_V1_SERVICE_KEYS.contains(&k)) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if let Some(profiles) = doc.get("profiles").and_then(Item::as_table) {
+        for (_prof, item) in profiles {
+            if let Some(prof_tbl) = item.as_table()
+                && let Some(svcs) = prof_tbl.get("services").and_then(Item::as_table)
+                && svcs.iter().any(|(_, tier)| tier.as_str() == Some("off"))
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn choose_unique_backup_path(dir: &Path, stem: &str) -> Result<std::path::PathBuf, ConfigError> {
+    let first = dir.join(format!("{stem}.bak"));
+    match std::fs::symlink_metadata(&first) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(first),
+        Ok(_) => {}
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: first,
+                source,
+            });
+        }
+    }
+    for idx in 1..=999u32 {
+        let candidate = dir.join(format!("{stem}.{idx}.bak"));
+        match std::fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => {}
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    path: candidate,
+                    source,
+                });
+            }
+        }
+    }
+    Err(ConfigError::InvalidPath {
+        path: dir.display().to_string(),
+        reason: "exhausted mcp-policy backup slots".into(),
+    })
+}
+
+fn backup_and_write_default_policy_locked(
+    dir: &Path,
+    policy_path: &Path,
+    raw: &str,
+    backup_stem: &str,
+) -> Result<std::path::PathBuf, ConfigError> {
+    let backup_path = choose_unique_backup_path(dir, backup_stem)?;
+    write_atomic_secure_locked(&backup_path, raw.as_bytes())?;
+    parse_and_validate_toml(&ConfigFile::mcp_policy(), DEFAULT_MCP_POLICY_TOML)?;
+    write_atomic_secure_locked(policy_path, DEFAULT_MCP_POLICY_TOML.as_bytes())?;
+    Ok(backup_path)
+}
+
+fn rewrite_mcp_policy(
+    dir: &Path,
+    only_if_legacy: bool,
+) -> Result<PolicyMigrationReport, ConfigError> {
+    let policy_path = ConfigFile::mcp_policy().path_in(dir);
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PolicyMigrationReport {
+                migrated: false,
+                backup_path: None,
+                policy_path,
+                reason: "config directory absent (already default-open)".into(),
+            });
+        }
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: dir.to_path_buf(),
+                source,
+            });
+        }
+        Ok(_) => crate::fs_sec::verify_dir_permissions(dir)?,
+    }
+
+    let _lock = DirFlock::acquire(dir)?;
+    let (raw, _fp) = match read_secure_string(&policy_path) {
+        Ok(pair) => pair,
+        Err(ConfigError::Io { ref source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(PolicyMigrationReport {
+                migrated: false,
+                backup_path: None,
+                policy_path,
+                reason: "mcp-policy.toml absent (already default-open)".into(),
+            });
+        }
+        Err(err) => return Err(err),
+    };
+
+    let is_legacy = is_legacy_v1_mcp_policy(&raw);
+    if only_if_legacy && !is_legacy {
+        return Ok(PolicyMigrationReport {
+            migrated: false,
+            backup_path: None,
+            policy_path,
+            reason: "mcp-policy.toml is not a legacy v1 policy".into(),
+        });
+    }
+
+    let stem = if is_legacy {
+        "mcp-policy.toml.v1"
+    } else {
+        "mcp-policy.toml"
+    };
+    let backup_path = backup_and_write_default_policy_locked(dir, &policy_path, &raw, stem)?;
+    let reason = if only_if_legacy {
+        "migrated legacy v1 mcp-policy.toml to default-open (allow)"
+    } else {
+        "reset mcp-policy.toml to default-open (allow)"
+    };
+    Ok(PolicyMigrationReport {
+        migrated: true,
+        backup_path: Some(backup_path),
+        policy_path,
+        reason: reason.into(),
+    })
+}
+
+/// Detects a legacy v1 `mcp-policy.toml` (stale `"off"` or removed v1 keys), backs it up with
+/// `0600` permissions, and migrates it to the default-open (`allow`) policy.
+///
+/// Fails closed on symlinks, foreign UIDs, or insecure permissions; leaves valid or genuinely
+/// corrupt non-legacy files untouched.
+pub fn migrate_legacy_mcp_policy(dir: &Path) -> Result<PolicyMigrationReport, ConfigError> {
+    rewrite_mcp_policy(dir, true)
+}
+
+/// Resets `mcp-policy.toml` to default-open (`allow`), writing a `0600` backup of the existing
+/// file first. Refuses symlinks, foreign UIDs, or insecurely permissioned files.
+pub fn reset_mcp_policy(dir: &Path) -> Result<PolicyMigrationReport, ConfigError> {
+    rewrite_mcp_policy(dir, false)
 }
 
 /// Self-healing first-run and legacy upgrade helper invoked strictly by the `owo ui` launcher
-/// (never by `owo mcp`, which remains strictly fail-closed on missing or legacy files).
+/// (never by `owo mcp`, which remains strictly fail-closed on invalid files).
 ///
 /// 1. Tightens legacy `0755` config dir permissions to `0700` (refusing symlinks/foreign UIDs).
 /// 2. Tightens legacy `0644` permissions on existing `*.toml` files to `0600` via `O_NOFOLLOW` + `fchmod`.
 /// 3. Prepends `schema_version = 1` to existing valid TOML files missing it, committing atomically
 ///    only if the migrated document passes full JSON Schema validation.
-/// 4. Bootstraps a safe `0600` `mcp-policy.toml` when absent.
+/// 4. Migrates legacy v1 `mcp-policy.toml` (with `0600` backup) or bootstraps a default-open
+///    `0600` `mcp-policy.toml` when absent.
 pub fn bootstrap_ui_config_dir(dir: &Path) -> Result<BootstrapReport, ConfigError> {
     let mut report = BootstrapReport {
         tightened_dir: tighten_dir_permissions(dir)?,
@@ -454,12 +669,26 @@ pub fn bootstrap_ui_config_dir(dir: &Path) -> Result<BootstrapReport, ConfigErro
 
     let policy_file = ConfigFile::mcp_policy();
     let policy_path = policy_file.path_in(dir);
-    if let Err(err) = std::fs::symlink_metadata(&policy_path)
-        && err.kind() == std::io::ErrorKind::NotFound
-    {
-        parse_and_validate_toml(&policy_file, DEFAULT_MCP_POLICY_TOML)?;
-        write_atomic_secure_locked(&policy_path, DEFAULT_MCP_POLICY_TOML.as_bytes())?;
-        report.created_mcp_policy = true;
+    match std::fs::symlink_metadata(&policy_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            parse_and_validate_toml(&policy_file, DEFAULT_MCP_POLICY_TOML)?;
+            write_atomic_secure_locked(&policy_path, DEFAULT_MCP_POLICY_TOML.as_bytes())?;
+            report.created_mcp_policy = true;
+        }
+        Ok(_) => {
+            if let Ok((raw, _)) = read_secure_string(&policy_path)
+                && is_legacy_v1_mcp_policy(&raw)
+            {
+                let backup = backup_and_write_default_policy_locked(
+                    dir,
+                    &policy_path,
+                    &raw,
+                    "mcp-policy.toml.v1",
+                )?;
+                report.migrated_mcp_policy_backup = Some(backup);
+            }
+        }
+        Err(_) => {}
     }
 
     Ok(report)

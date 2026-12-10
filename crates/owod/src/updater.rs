@@ -251,15 +251,16 @@ impl UpdateOrchestrator {
         params: &UpdateApplyParams,
         caller_origin: &CallerOrigin,
         has_verified_approval_token: bool,
+        deny_pty_descendants: bool,
     ) -> Result<(UpdateApplyResult, bool), ErrorObject> {
         let dry_run = params.dry_run.unwrap_or(false);
         let force = params.force.unwrap_or(false);
 
         // Pillar 5 fail-closed gate: non-dry-run mutations over `owod.sock` always require a
-        // verified single-use `approval_token` (untrusted `hello.capabilities` cannot self-claim
-        // `LocalCli` + `confirmed: true` to bypass human confirmation).
+        // verified single-use `approval_token` (or default-open `PolicyDecision::Allow`), and
+        // reject PTY descendants when `deny_pty_descendants = true` is configured.
         if !dry_run {
-            if *caller_origin == CallerOrigin::PtyDescendant {
+            if *caller_origin == CallerOrigin::PtyDescendant && deny_pty_descendants {
                 return Err(ErrorObject::new(
                     ErrorCode::PtyAncestryDenied,
                     "PTY descendants are blocked from update.apply.",
@@ -429,7 +430,7 @@ mod tests {
             confirmed: Some(true),
             approval_token: None,
         };
-        let res = orch.plan_and_evaluate_apply(&inv, &params, &CallerOrigin::LocalCli, true);
+        let res = orch.plan_and_evaluate_apply(&inv, &params, &CallerOrigin::LocalCli, true, false);
         assert!(res.is_ok());
         if let Ok((reply, _)) = res {
             assert_eq!(reply.results[0].outcome, UpdateApplyOutcome::RefusedBusy);
@@ -438,7 +439,7 @@ mod tests {
 
         // Without verified approval token, non-dry-run update.apply MUST fail closed with APPROVAL_REQUIRED.
         let unapproved =
-            orch.plan_and_evaluate_apply(&inv, &params, &CallerOrigin::LocalCli, false);
+            orch.plan_and_evaluate_apply(&inv, &params, &CallerOrigin::LocalCli, false, false);
         assert_eq!(
             unapproved.err().map(|e| e.code),
             Some(ErrorCode::ApprovalRequired)
@@ -448,11 +449,23 @@ mod tests {
             force: Some(true),
             ..params
         };
-        let res_forced = orch.plan_and_evaluate_apply(&inv, &forced, &CallerOrigin::LocalCli, true);
+        let res_forced =
+            orch.plan_and_evaluate_apply(&inv, &forced, &CallerOrigin::LocalCli, true, false);
         assert!(res_forced.is_ok());
         if let Ok((reply, _)) = res_forced {
             assert_eq!(reply.results[0].outcome, UpdateApplyOutcome::Updated);
         }
+
+        // PTY descendant is allowed when deny_pty_descendants=false and blocked when true.
+        let pty_allowed =
+            orch.plan_and_evaluate_apply(&inv, &forced, &CallerOrigin::PtyDescendant, true, false);
+        assert!(pty_allowed.is_ok());
+        let pty_denied =
+            orch.plan_and_evaluate_apply(&inv, &forced, &CallerOrigin::PtyDescendant, true, true);
+        assert_eq!(
+            pty_denied.err().map(|e| e.code),
+            Some(ErrorCode::PtyAncestryDenied)
+        );
     }
 
     #[test]
