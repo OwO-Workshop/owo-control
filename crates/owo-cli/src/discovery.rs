@@ -274,15 +274,19 @@ pub fn ensure_manifest_schemas_registered(config_dir: &Path) {
 }
 
 /// Overlays validated drop-in manifest `direct_socket` declarations onto a socket map
-/// without shadowing canonical, app-bundle, or explicit `services/*.json` entries.
+/// without shadowing built-in core, canonical, app-bundle, or explicit `services/*.json` entries.
 pub fn overlay_manifest_sockets(
     socket_map: &mut BTreeMap<String, (PathBuf, String)>,
     runtime_dir: &Path,
     manifests: &[DiscoveredManifest],
 ) {
     for discovered in manifests {
+        let id = discovered.manifest.service_id.as_str();
+        if matches!(id, "control" | "config" | "harness") {
+            continue;
+        }
         if let Some(ref raw_sock) = discovered.manifest.direct_socket
-            && is_valid_service_name(&discovered.manifest.service_id)
+            && is_valid_service_name(id)
             && let Ok(expanded) = expand_config_path(raw_sock)
             && validate_no_traversal(&expanded).is_ok()
         {
@@ -302,12 +306,13 @@ pub fn overlay_manifest_sockets(
 }
 
 /// Collects candidate service sockets from canonical Zone 2 paths, `services/*.json` descriptors,
-/// discovered signed `OwOComponent` app bundles, and validated drop-in component manifests.
+/// discovered signed `OwOComponent` app bundles, and an explicit slice of validated manifests.
 #[must_use]
-pub fn collect_service_sockets(
+pub fn collect_service_sockets_with_manifests(
     config_dir: &Path,
     runtime_dir: &Path,
     apps: &[DiscoveredApp],
+    manifests: &[DiscoveredManifest],
 ) -> BTreeMap<String, (PathBuf, String)> {
     let mut map: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
 
@@ -371,11 +376,22 @@ pub fn collect_service_sockets(
 
     // Validated drop-in component manifests (`<service_id>.json` / `.app` bundles) fill in
     // additional services without shadowing canonical, app-bundle, or descriptor sockets.
-    let require_signed = crate::ui_api::require_signed_components_in(config_dir);
-    let manifests = discover_validated_manifests(&default_app_search_dirs(), require_signed);
-    overlay_manifest_sockets(&mut map, runtime_dir, &manifests);
+    overlay_manifest_sockets(&mut map, runtime_dir, manifests);
 
     map
+}
+
+/// Collects candidate service sockets from canonical Zone 2 paths, `services/*.json` descriptors,
+/// discovered signed `OwOComponent` app bundles, and validated drop-in component manifests.
+#[must_use]
+pub fn collect_service_sockets(
+    config_dir: &Path,
+    runtime_dir: &Path,
+    apps: &[DiscoveredApp],
+) -> BTreeMap<String, (PathBuf, String)> {
+    let require_signed = crate::ui_api::require_signed_components_in(config_dir);
+    let manifests = discover_validated_manifests(&default_app_search_dirs(), require_signed);
+    collect_service_sockets_with_manifests(config_dir, runtime_dir, apps, &manifests)
 }
 
 /// Performs a live `lstat` + `getpeereid()` + `ping`/`health` probe on one `0600` socket.
@@ -462,8 +478,8 @@ pub fn discover_system(
     let owo_home_exists = owo_home.as_ref().is_some_and(|p| p.is_dir());
     let apps = discover_app_bundles(app_search_dirs);
     let manifests = discover_validated_manifests(app_search_dirs, true);
-    let mut socket_map = collect_service_sockets(config_dir, runtime_dir, &apps);
-    overlay_manifest_sockets(&mut socket_map, runtime_dir, &manifests);
+    let socket_map =
+        collect_service_sockets_with_manifests(config_dir, runtime_dir, &apps, &manifests);
     let sockets = socket_map
         .into_iter()
         .map(|(svc, (path, source))| probe_socket(&svc, &path, &source))

@@ -29,9 +29,9 @@ use serde_json::{Map, Value, json};
 
 use crate::ctl_client::{connect_owod_client, is_fallback_eligible, owod_call_typed};
 use crate::discovery::{
-    SOCKET_PROBE_TIMEOUT, SocketProbe, collect_service_sockets, discover_app_bundles,
-    discover_validated_manifests, is_hard_denied, is_privileged_hardware_action,
-    normalize_wire_tool_name, overlay_manifest_sockets, probe_socket,
+    SOCKET_PROBE_TIMEOUT, SocketProbe, collect_service_sockets,
+    collect_service_sockets_with_manifests, discover_app_bundles, discover_validated_manifests,
+    is_hard_denied, is_privileged_hardware_action, normalize_wire_tool_name, probe_socket,
 };
 use crate::install::InstallPaths;
 use crate::mcp_doctor::run_doctor;
@@ -471,11 +471,13 @@ impl UiAppState {
             return Err(ApiReply::err(404, format!("unknown service '{service}'")));
         }
 
-        let mut sockets = collect_service_sockets(&self.config_dir, &self.runtime_dir, &[]);
-        if self.manifest_share_dirs.is_some() {
-            let manifests = self.discover_manifests();
-            overlay_manifest_sockets(&mut sockets, &self.runtime_dir, &manifests);
-        }
+        let manifests = self.discover_manifests();
+        let sockets = collect_service_sockets_with_manifests(
+            &self.config_dir,
+            &self.runtime_dir,
+            &[],
+            &manifests,
+        );
         let Some((socket_path, _source)) = sockets.get(service) else {
             return Err(ApiReply::err(404, format!("unknown service '{service}'")));
         };
@@ -1476,9 +1478,12 @@ impl UiAppState {
         // Pillar 1 standalone fallback when `owod` is stopped/unavailable.
         let probes: BTreeMap<String, SocketProbe> = if !owod_connected {
             let apps = discover_app_bundles(&self.app_search_dirs);
-            let mut socket_map =
-                collect_service_sockets(&self.config_dir, &self.runtime_dir, &apps);
-            overlay_manifest_sockets(&mut socket_map, &self.runtime_dir, &manifests);
+            let socket_map = collect_service_sockets_with_manifests(
+                &self.config_dir,
+                &self.runtime_dir,
+                &apps,
+                &manifests,
+            );
             socket_map
                 .into_iter()
                 .map(|(svc, (path, source))| {
