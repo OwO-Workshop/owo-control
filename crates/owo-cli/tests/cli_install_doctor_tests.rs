@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use owo_cli::doctor::{render_system_doctor_text, run_system_doctor};
 use owo_cli::install::{
     InstallOptions, InstallPaths, SystemOps, UninstallOptions, lookup_component, run_install,
-    run_uninstall,
+    run_uninstall, run_uninstall_with_manifests,
 };
 use owo_cli::ui_approvals::allowed_components;
 
@@ -585,7 +585,7 @@ fn uninstall_rejects_unknown_component_and_symlinks() {
     let bin_link = paths.home_dir.join(".local").join("bin").join("owo-print");
     let _ = symlink(&decoy, &bin_link);
 
-    let sym_res = run_uninstall(
+    let sym_res = run_uninstall_with_manifests(
         &UninstallOptions {
             component: "owo-print".into(),
             purge_data: true,
@@ -594,6 +594,8 @@ fn uninstall_rejects_unknown_component_and_symlinks() {
             as_json: false,
         },
         &paths,
+        &[],
+        true,
         &ops,
     );
     assert!(sym_res.is_err());
@@ -607,7 +609,7 @@ fn uninstall_rejects_unknown_component_and_symlinks() {
     let _ = fs::remove_file(&bin_link);
     let runtime_link = paths.runtime_dir.join("print");
     let _ = symlink(&decoy, &runtime_link);
-    let tier1_sym = run_uninstall(
+    let tier1_sym = run_uninstall_with_manifests(
         &UninstallOptions {
             component: "owo-print".into(),
             purge_data: false,
@@ -616,6 +618,8 @@ fn uninstall_rejects_unknown_component_and_symlinks() {
             as_json: false,
         },
         &paths,
+        &[],
+        true,
         &ops,
     );
     assert!(tier1_sym.is_err());

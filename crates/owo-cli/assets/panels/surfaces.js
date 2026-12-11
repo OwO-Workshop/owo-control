@@ -21,6 +21,7 @@
       renderConsoleDrawer,
       refreshAll,
       stagePolicyEnable,
+      controlComponent,
       renderProductSurface,
       renderMain,
     } = ctx;
@@ -1108,6 +1109,12 @@
 
       const right = el('div', 'owo-row');
       right.appendChild(el('span', pillClass(badge), badge.toUpperCase()));
+      const isRunning = badge === 'running' || badge === 'busy' || badge === 'degraded';
+      right.appendChild(
+        makeButton(isRunning ? 'Restart' : 'Start', 'owo-btn owo-btn-sm', () =>
+          controlComponent(prod.service_id, isRunning ? 'restart' : 'start')
+        )
+      );
       right.appendChild(makeButton('Open', 'owo-btn owo-btn-sm', () => navigateToSurface(prod.surface)));
       row.appendChild(right);
       svcList.appendChild(row);
@@ -1165,6 +1172,11 @@
     kv.appendChild(el('span', 'owo-kv-key', 'Health'));
     kv.appendChild(el('span', 'owo-kv-val', prod.health_summary || badge));
     statusCard.body.appendChild(kv);
+
+    const lifecycleRow = el('div', 'owo-row');
+    lifecycleRow.appendChild(makeButton('Start', 'owo-btn owo-btn-sm', () => controlComponent(prod.service_id, 'start')));
+    lifecycleRow.appendChild(makeButton('Restart', 'owo-btn owo-btn-sm', () => controlComponent(prod.service_id, 'restart')));
+    statusCard.body.appendChild(lifecycleRow);
 
     if (Array.isArray(prod.state_entries) && prod.state_entries.length > 0) {
       const list = el('div', 'owo-status-list');

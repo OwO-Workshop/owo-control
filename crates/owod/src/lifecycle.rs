@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use owo_config::{ColdStartKind, DiscoveredManifest};
+use owo_config::{
+    ColdStartKind, DiscoveredManifest, ManifestSourceKind, resolve_share_manifest_relative_path,
+};
 use owo_ctl::{UpdateApplyServiceResult, UpdatePrepareResult};
 
 use crate::state::ConnId;
@@ -66,14 +68,15 @@ pub fn resolve_current_uid(owned_dir: &Path) -> u32 {
 }
 
 /// Resolves the `.app` bundle path for an `AppBundle` manifest.
+///
+/// Walks ancestors of `manifest.root_dir` first (handling `.../<App>.app/Contents/Resources`),
+/// then ancestors of `binary_path`, falling back to `manifest.root_dir`.
 #[must_use]
 pub fn resolve_app_bundle_path(manifest: &DiscoveredManifest) -> PathBuf {
-    if manifest
-        .root_dir
-        .extension()
-        .is_some_and(|ext| ext == "app")
-    {
-        return manifest.root_dir.clone();
+    for ancestor in manifest.root_dir.ancestors() {
+        if ancestor.extension().is_some_and(|ext| ext == "app") {
+            return ancestor.to_path_buf();
+        }
     }
     let bin = PathBuf::from(&manifest.manifest.binary_path);
     for ancestor in bin.ancestors() {
@@ -89,10 +92,22 @@ pub fn resolve_app_bundle_path(manifest: &DiscoveredManifest) -> PathBuf {
 pub fn resolve_manifest_binary_path(manifest: &DiscoveredManifest) -> PathBuf {
     let raw = PathBuf::from(&manifest.manifest.binary_path);
     if raw.is_absolute() {
-        raw
-    } else {
-        manifest.root_dir.join(raw)
+        return raw;
     }
+    if manifest.source_kind == ManifestSourceKind::AppBundle {
+        let app_root = resolve_app_bundle_path(manifest);
+        let from_app = app_root.join(&raw);
+        if raw.starts_with("Contents") || fs::symlink_metadata(&from_app).is_ok() {
+            return from_app;
+        }
+    }
+    if manifest.source_kind == ManifestSourceKind::ShareDir
+        && let Ok(resolved) =
+            resolve_share_manifest_relative_path(&manifest.root_dir, &manifest.manifest.binary_path)
+    {
+        return resolved;
+    }
+    manifest.root_dir.join(raw)
 }
 
 /// Launches or kickstarts a component using its verified `cold_start` manifest metadata.
@@ -272,5 +287,78 @@ pub fn prepare_refusal_reason(res: &UpdatePrepareResult, force: bool) -> Option<
         )
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use owo_config::{ComponentManifest, PolicyTier, PurgeMetadata};
+
+    fn dummy_manifest(
+        root_dir: PathBuf,
+        binary_path: &str,
+        source_kind: ManifestSourceKind,
+    ) -> DiscoveredManifest {
+        DiscoveredManifest {
+            manifest: ComponentManifest {
+                schema_version: 1,
+                protocol_version: None,
+                min_protocol_version: None,
+                spec_version: None,
+                service_id: "mux".into(),
+                display_name: "OwO Mux".into(),
+                binary_path: binary_path.into(),
+                direct_socket: None,
+                config_file: None,
+                config_schema_path: None,
+                ui_surface: None,
+                csp_opt_in: Vec::new(),
+                supports_mux_metal_stage: false,
+                default_policy_tier: PolicyTier::Allow,
+                purge_metadata: PurgeMetadata {
+                    runtime_dir: "mux".into(),
+                    bundle_id: None,
+                    keychain_service: None,
+                    tcc_reset: false,
+                },
+                cold_start: None,
+            },
+            manifest_path: root_dir.join("owo-component.json"),
+            root_dir,
+            source_kind,
+            code_signed: false,
+            resolved_schema_path: None,
+        }
+    }
+
+    #[test]
+    fn resolve_app_bundle_and_binary_paths_walk_up_from_contents_resources() {
+        let m = dummy_manifest(
+            PathBuf::from("/Applications/OwO Mux.app/Contents/Resources"),
+            "Contents/MacOS/OwO Mux",
+            ManifestSourceKind::AppBundle,
+        );
+        assert_eq!(
+            resolve_app_bundle_path(&m),
+            PathBuf::from("/Applications/OwO Mux.app")
+        );
+        assert_eq!(
+            resolve_manifest_binary_path(&m),
+            PathBuf::from("/Applications/OwO Mux.app/Contents/MacOS/OwO Mux")
+        );
+    }
+
+    #[test]
+    fn resolve_share_dir_binary_path_uses_install_prefix() {
+        let m = dummy_manifest(
+            PathBuf::from("/opt/homebrew/share/owo/components"),
+            "libexec/owo-hw-broker",
+            ManifestSourceKind::ShareDir,
+        );
+        assert_eq!(
+            resolve_manifest_binary_path(&m),
+            PathBuf::from("/opt/homebrew/libexec/owo-hw-broker")
+        );
     }
 }

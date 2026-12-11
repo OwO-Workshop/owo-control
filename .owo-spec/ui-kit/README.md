@@ -33,7 +33,7 @@ default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; f
 ```
 
 - Zero `eval`, zero `new Function`, zero inline scripts/styles, zero `innerHTML` with untrusted text, zero third-party origins.
-- Self-hosted OFL-1.1 fonts live in `ui-kit/fonts/` (`sub-SpaceGrotesk-700.woff2` + `sub-JetBrainsMono-400.woff2`, total `< 30 KiB` / `30,720 B`) with verbatim `OFL-SpaceGrotesk.txt` and `OFL-JetBrainsMono.txt`.
+- Self-hosted OFL-1.1 fonts live in `ui-kit/fonts/` (`sub-SpaceGrotesk-700.woff2` + `sub-0xProto-400.woff2`, total `< 30 KiB` / `30,720 B`) with verbatim `OFL-SpaceGrotesk.txt` and `OFL-0xProto.txt`.
 
 ## Runtime API (`window.OwOUI`)
 
@@ -45,10 +45,12 @@ default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; f
 - `OwOUI.call(endpoint, body?, options?)` - Validates relative same-origin paths (`/` prefix, rejects `..` and control chars), calls `owo-ui://` directly inside `OwO Mux` or attaches `X-OwO-Token` on `127.0.0.1` loopback, and refuses any non-loopback origin.
 - `OwOUI.toast(message, kind?, durationMs?)` - Accessible (`role="status"` / `role="alert"`) toast notification using pure DOM `textContent`, capped at 4 simultaneous toasts (evicting oldest).
 - `OwOUI.confirmApproval({ title, badge?, summary?, scope?, diffLines?, danger?, modal?, container? })` - Mounts a machined-metal **Micro-Approval Card** (with `aria-labelledby`, focus restoration on close, and optional `modal: true` `.owo-modal-backdrop` scrim) whenever an action resolves to `prompt-user` under opt-in `mcp-policy.toml`, failing closed to `false` on `Deny` or `Escape`.
+- `OwOUI.bindHoldAction(el, onConfirm, { durationMs?, onStart?, onCancel? }?)` - Strict-CSP click-and-hold helper required for all destructive **cancel**, **delete**, and **bulk-close/clear** actions (`policies/ui-design-governance.md` §6). Adds `.owo-hold-btn`, enforces a `>= 800 ms` hold floor (clamping shorter values to `800 ms`), blocks accidental single-click activation, supports primary pointer/touch hold and keyboard `Space`/`Enter` hold, cancels with zero side effects on early release, `pointerleave`, `pointercancel`, `blur`, `contextmenu`, or `Escape`, and drives the `.owo-hold-btn::before` progress fill via `data-owo-holding="true"` (zero inline styles). Returns `{ destroy, cancel, isHolding, durationMs }`.
 
 ## Layout Primitives & Tokens
 
 - **WCAG AA Accent Text:** Use `--owo-accent-text` / `--owo-accent-text-rgb` for links, active borders, and topbar hairlines so contrast stays `>= 4.5:1` across all 9 dark and light presets.
+- **Destructive Hold Buttons:** Pair `.owo-btn.owo-btn-danger.owo-hold-btn` with `OwOUI.bindHoldAction(el, onConfirm)` for every destructive cancel, delete, or bulk-close/clear action. Customize fill duration in CSS via `--owo-hold-duration` (default `800ms`, matching `opts.durationMs >= 800`).
 - **Shell & Canvas Variants:** `.owo-shell` (`260px` sidebar, `52px` topbar), `.owo-shell--app` (`100dvh` fixed viewport with independent scrolling panes), `.owo-shell--no-sidebar`, `.owo-main--narrow` (`max-width: 960px`), and `.owo-main--fluid`.
 - **Inline Selects & Controls:** All primary controls align to `36px` (`--owo-control-height`). `.owo-select` remains `width: 100%` inside `.owo-field` and switches to `width: auto; max-width: 100%` inside `.owo-topbar-actions`, `.owo-row`, or with `.owo-select--inline`. Use `.owo-textarea--mono` for code/JSON textareas.
 - **Split Panes & Inspector Rail:** `.owo-split` (main + `300px` inspector), `.owo-split--equal`, `.owo-split--3col` (responsive stack at `<= 960px`), `.owo-inspector`, `.owo-inspector-section`, and tabular key-value telemetry (`.owo-kv-list`, `.owo-kv-row`, `.owo-kv-key`, `.owo-kv-val`).

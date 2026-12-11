@@ -19,12 +19,13 @@ use crate::ctl_client::{
     fallback_abilities, fallback_health, fallback_invoke, format_ctl_error, owod_abilities_get,
     owod_command_invoke, owod_health_get, protocol_status_label, read_cached_ability,
 };
-use crate::discovery::{DiscoveredApp, discover_app_bundles};
+use crate::discovery::{DiscoveredApp, discover_app_bundles, discover_validated_manifests};
 use crate::schema_cli::{
     DispatchOptions, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, ParsedActionArgs, action_name,
     parse_action_args, parse_json_object_arg, render_action_help, render_service_help,
     risk_tier_label,
 };
+use crate::ui_api::require_signed_components_in;
 
 /// Built-in top-level `owo` subcommands that take precedence over dynamic `<service>` dispatch.
 pub const BUILTIN_COMMANDS: &[&str] = &[
@@ -293,7 +294,7 @@ pub fn run_dynamic_service_command(
                         "service '{service_id}' is offline (and cold-start activation is disabled). Start it first and retry."
                     ));
                 }
-                attempt_cold_start_activation(&ctx.app_dirs, service_id)?;
+                attempt_cold_start_activation(&ctx.config_dir, &ctx.app_dirs, service_id)?;
                 // Re-resolve after cold-start activation attempt.
                 if let Some(refreshed) = resolve_service_abilities(ctx, service_id)? {
                     record = refreshed;
@@ -400,16 +401,41 @@ fn dispatch_command(
     }
 }
 
+/// Resolves the LaunchAgent label for `service_id`, honoring `cold_start.label` from a
+/// discovered component manifest before falling back to `dev.constdecimalserrno.owo-<service>`.
+#[must_use]
+fn resolve_cold_start_launchd_label(
+    manifests: &[owo_config::DiscoveredManifest],
+    service_id: &str,
+) -> String {
+    manifests
+        .iter()
+        .find(|m| m.manifest.service_id == service_id)
+        .and_then(|m| m.manifest.cold_start.as_ref())
+        .and_then(|cs| cs.label.as_deref())
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("dev.constdecimalserrno.owo-{service_id}"))
+}
+
 /// Attempts bounded cold-start activation for an installed-but-stopped OwO service:
-/// 1. `launchctl kickstart gui/<uid>/dev.constdecimalserrno.owo-<service>` (socket-activated agents)
-/// 2. `open -g -a <app_bundle>` if a signed `OwO *.app` declares `product_id == service_id`
-/// 3. Plain-English guidance if neither is installed.
-fn attempt_cold_start_activation(app_dirs: &[PathBuf], service_id: &str) -> Result<(), String> {
+/// 1. Manifest `cold_start` (`launchctl kickstart gui/<uid>/<label>`, `open -g -a <app>`, or libexec)
+/// 2. Fallback `launchctl kickstart gui/<uid>/dev.constdecimalserrno.owo-<service>`
+/// 3. Fallback `open -g -a <app_bundle>` if a signed `OwO *.app` declares `product_id == service_id`
+/// 4. Plain-English guidance if none succeed.
+fn attempt_cold_start_activation(
+    config_dir: &std::path::Path,
+    app_dirs: &[PathBuf],
+    service_id: &str,
+) -> Result<(), String> {
+    let manifests =
+        discover_validated_manifests(app_dirs, require_signed_components_in(config_dir));
     let uid = current_uid();
-    let label = format!("gui/{uid}/dev.constdecimalserrno.owo-{service_id}");
+    let launchd_label = resolve_cold_start_launchd_label(&manifests, service_id);
+    let target = format!("gui/{uid}/{launchd_label}");
     if let Ok(status) = Command::new("/bin/launchctl")
         .arg("kickstart")
-        .arg(&label)
+        .arg(&target)
         .status()
         && status.success()
     {
@@ -559,4 +585,58 @@ fn render_health_text(res: &Map<String, Value>) -> String {
         let _ = writeln!(out, "  {id:<12} {st:<10} v{ver} (uptime {up}s)");
     }
     out
+}
+
+#[cfg(test)]
+mod cold_start_label_tests {
+    use super::*;
+    use owo_config::{
+        ColdStartKind, ColdStartManifest, ComponentManifest, DiscoveredManifest,
+        ManifestSourceKind, PolicyTier, PurgeMetadata,
+    };
+
+    #[test]
+    fn resolve_cold_start_launchd_label_uses_manifest_label_for_hardware() {
+        let hw = DiscoveredManifest {
+            manifest: ComponentManifest {
+                schema_version: 1,
+                protocol_version: None,
+                min_protocol_version: None,
+                spec_version: None,
+                service_id: "hardware".into(),
+                display_name: "OwO Hardware".into(),
+                binary_path: "libexec/owo-hw-broker".into(),
+                direct_socket: None,
+                config_file: None,
+                config_schema_path: None,
+                ui_surface: None,
+                csp_opt_in: Vec::new(),
+                supports_mux_metal_stage: false,
+                default_policy_tier: PolicyTier::Allow,
+                purge_metadata: PurgeMetadata {
+                    runtime_dir: "hardware".into(),
+                    bundle_id: None,
+                    keychain_service: None,
+                    tcc_reset: false,
+                },
+                cold_start: Some(ColdStartManifest {
+                    kind: ColdStartKind::Launchd,
+                    label: Some("dev.constdecimalserrno.owo-hw-broker".into()),
+                }),
+            },
+            manifest_path: PathBuf::from("/opt/homebrew/share/owo/components/hardware.json"),
+            root_dir: PathBuf::from("/opt/homebrew/share/owo/components"),
+            source_kind: ManifestSourceKind::ShareDir,
+            code_signed: false,
+            resolved_schema_path: None,
+        };
+        assert_eq!(
+            resolve_cold_start_launchd_label(&[hw], "hardware"),
+            "dev.constdecimalserrno.owo-hw-broker"
+        );
+        assert_eq!(
+            resolve_cold_start_launchd_label(&[], "speak"),
+            "dev.constdecimalserrno.owo-speak"
+        );
+    }
 }

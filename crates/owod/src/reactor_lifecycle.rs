@@ -25,7 +25,133 @@ use crate::reactor::{OwodReactor, apply_kevents};
 use crate::state::ConnId;
 use crate::ui::{DEFAULT_LOOPBACK_IDLE_TIMEOUT, LazyLoopbackSession};
 
+/// In-flight `command.invoke` waiting briefly for an on-demand cold-started component to register.
+pub(crate) struct PendingColdStartInvoke {
+    pub(crate) conn_id: ConnId,
+    pub(crate) req_id: u64,
+    pub(crate) service_id: String,
+    pub(crate) params_val: Value,
+    pub(crate) deadline: Instant,
+}
+
 impl OwodReactor {
+    pub(crate) fn exec_cold_start_and_retry_invoke(
+        &mut self,
+        conn_id: ConnId,
+        req_id: u64,
+        service_id: String,
+        params_val: Value,
+        manifest: DiscoveredManifest,
+        now: Instant,
+    ) {
+        let already_starting = self
+            .pending_cold_start_invokes
+            .iter()
+            .any(|p| p.service_id == service_id);
+        self.pending_cold_start_invokes
+            .push(PendingColdStartInvoke {
+                conn_id,
+                req_id,
+                service_id,
+                params_val,
+                deadline: now + Duration::from_secs(2),
+            });
+        if !already_starting {
+            let config_dir = self.router.config_dir.clone();
+            self.workers.spawn(move || {
+                let _ = launch_component(&manifest, &config_dir);
+            });
+        }
+    }
+
+    pub(crate) fn retry_cold_start_invokes_for(&mut self, service_id: &str, now: Instant) {
+        let pending = std::mem::take(&mut self.pending_cold_start_invokes);
+        let mut remaining = Vec::with_capacity(pending.len());
+        let mut ready = Vec::new();
+        for item in pending {
+            if item.service_id == service_id {
+                ready.push(item);
+            } else {
+                remaining.push(item);
+            }
+        }
+        self.pending_cold_start_invokes = remaining;
+        if ready.is_empty() {
+            return;
+        }
+        let all_conns: Vec<ConnId> = self.peers.keys().copied().collect();
+        for item in ready {
+            let Value::Object(params) = item.params_val else {
+                continue;
+            };
+            let Some(conn) = self.peers.get_mut(&item.conn_id) else {
+                continue;
+            };
+            let actions = self.router.route_request(
+                item.conn_id,
+                item.req_id,
+                "command.invoke",
+                params,
+                &conn.peer,
+                conn.handshaken,
+                conn.role,
+                &conn.origin,
+                conn.instance_id.as_deref(),
+                &mut conn.rate_limiter,
+                &all_conns,
+                now,
+            );
+            self.execute_actions(actions, now);
+        }
+    }
+
+    pub(crate) fn expire_cold_start_invokes(&mut self, now: Instant) {
+        let mut still_waiting = Vec::with_capacity(self.pending_cold_start_invokes.len());
+        let pending_cs = std::mem::take(&mut self.pending_cold_start_invokes);
+        for item in pending_cs {
+            if now >= item.deadline {
+                if let Some(caller) = self.peers.get_mut(&item.conn_id) {
+                    caller.inflight_from_peer = caller.inflight_from_peer.saturating_sub(1);
+                }
+                self.send_control_envelope(
+                    item.conn_id,
+                    &Envelope::ResErr {
+                        id: item.req_id,
+                        error: ErrorObject::new(
+                            ErrorCode::Unavailable,
+                            format!("Target service '{}' is not connected.", item.service_id),
+                        )
+                        .with_retryable(true),
+                    },
+                    false,
+                    now,
+                );
+            } else {
+                still_waiting.push(item);
+            }
+        }
+        self.pending_cold_start_invokes = still_waiting;
+    }
+
+    pub(crate) fn accept_loopback_peers(&mut self, now: Instant) {
+        let Some(ref mut lb) = self.loopback else {
+            return;
+        };
+        while let Ok(Some(job)) = lb.try_accept_job(now) {
+            let active = std::sync::Arc::clone(&self.active_ui_sessions);
+            let close_req = std::sync::Arc::clone(&self.loopback_close_requested);
+            let kq = std::sync::Arc::clone(&self.kq);
+            active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.workers.spawn(move || {
+                if job() {
+                    close_req.store(true, std::sync::atomic::Ordering::Release);
+                }
+                active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                crate::reactor::trigger_wake(kq.as_raw_fd());
+            });
+        }
+    }
+
     /// Starts (or reuses) the lazy ephemeral `127.0.0.1:0` loopback UI session and returns its URL.
     pub fn open_loopback_session(
         &mut self,
@@ -47,6 +173,8 @@ impl OwodReactor {
                 udata: std::ptr::null_mut(),
             };
             apply_kevents(self.kq.as_raw_fd(), &[ev]).map_err(|e| e.to_string())?;
+            self.loopback_close_requested
+                .store(false, std::sync::atomic::Ordering::Release);
             self.loopback = Some(lb);
         }
         let Some(ref lb) = self.loopback else {

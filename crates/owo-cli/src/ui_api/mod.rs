@@ -14,7 +14,10 @@ use owo_config::{
     EffectiveConfig, LkgConfigStore, MuxAppPreset, PolicyTier, default_log_dir, remove_mux_app,
     set_config_key, unset_config_key, upsert_mux_app,
 };
-use owo_ctl::{ThemePreset, ThemeSetParams, ThemeSetResult};
+use owo_ctl::{
+    ComponentActionParams, ComponentActionResult, ThemePreset, ThemeSetParams, ThemeSetResult,
+    is_valid_service_id,
+};
 use owo_ipc::{
     IpcError, RpcClient, ServiceToolDef, connect_verified, read_frame_bytes, write_frame,
 };
@@ -148,6 +151,12 @@ struct MuxAppRemoveBody {
 #[derive(Debug, Deserialize)]
 struct ThemeSetBody {
     preset: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComponentActionBody {
+    service_id: String,
 }
 
 impl UiAppState {
@@ -335,6 +344,12 @@ impl UiAppState {
             ApiEndpoint::ConsoleInvoke => self.handle_console_invoke(body_bytes),
             ApiEndpoint::LogsQuery { query } => self.handle_logs_query(query.as_deref()),
             ApiEndpoint::LogsIngest => self.handle_logs_ingest(body_bytes),
+            ApiEndpoint::ComponentStart => {
+                self.handle_component_lifecycle("component.start", body_bytes)
+            }
+            ApiEndpoint::ComponentRestart => {
+                self.handle_component_lifecycle("component.restart", body_bytes)
+            }
             ApiEndpoint::MuxTool(tool) => self.handle_mux_tool(tool, body_bytes),
             ApiEndpoint::ServiceCall { service, tool } => {
                 self.handle_service_call(&service, &tool, body_bytes)
@@ -534,6 +549,166 @@ impl UiAppState {
         Ok((socket_path.clone(), tier, effective))
     }
 
+    fn handle_component_lifecycle(&self, method: &str, body_bytes: &[u8]) -> ApiReply {
+        let req: ComponentActionBody = match serde_json::from_slice(body_bytes) {
+            Ok(v) => v,
+            Err(err) => return ApiReply::err(400, format!("invalid JSON body: {err}")),
+        };
+        if !is_valid_service_id(&req.service_id) {
+            return ApiReply::err(400, format!("invalid service_id '{}'", req.service_id));
+        }
+
+        let params = ComponentActionParams {
+            service_id: req.service_id.clone(),
+            force: false,
+            timeout_ms: Some(5_000),
+            approval_token: None,
+        };
+        let owod_res = connect_owod_client(
+            &self.runtime_dir,
+            "owo-ui",
+            "origin:ui",
+            Duration::from_secs(6),
+        )
+        .and_then(|mut client| {
+            owod_call_typed::<_, ComponentActionResult>(&mut client, method, &params)
+        });
+
+        match owod_res {
+            Ok(res) => match serde_json::to_value(res) {
+                Ok(val) => ApiReply::ok(val),
+                Err(err) => ApiReply::err(500, err.to_string()),
+            },
+            Err(err) if is_fallback_eligible(&err) => {
+                let manifests = self.discover_manifests();
+                let Some(manifest) = manifests
+                    .iter()
+                    .find(|m| m.manifest.service_id == req.service_id)
+                else {
+                    return ApiReply::err(
+                        503,
+                        format!(
+                            "owod unavailable and no manifest found for '{}'",
+                            req.service_id
+                        ),
+                    );
+                };
+                match self.launch_manifest_cold_start(manifest) {
+                    Ok(()) => ApiReply::ok(json!({
+                        "service_id": req.service_id,
+                        "state": "starting",
+                    })),
+                    Err(msg) => ApiReply::err(503, msg),
+                }
+            }
+            Err(err) => ApiReply::err(502, format!("{method} failed: {err}")),
+        }
+    }
+
+    fn launch_manifest_cold_start(&self, discovered: &DiscoveredManifest) -> Result<(), String> {
+        let Some(ref cs) = discovered.manifest.cold_start else {
+            return Err(format!(
+                "component '{}' does not declare cold_start metadata",
+                discovered.manifest.service_id
+            ));
+        };
+        match cs.kind {
+            owo_config::ColdStartKind::Launchd => {
+                let label = cs.label.as_deref().ok_or_else(|| {
+                    format!(
+                        "component '{}' cold_start.kind='launchd' missing label",
+                        discovered.manifest.service_id
+                    )
+                })?;
+                let uid = owo_config::current_euid();
+                let target = format!("gui/{uid}/{label}");
+                let status = std::process::Command::new("/bin/launchctl")
+                    .args(["kickstart", "-k", &target])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map_err(|e| format!("launchctl kickstart -k {target}: {e}"))?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("launchctl kickstart -k {target} failed ({status})"))
+                }
+            }
+            owo_config::ColdStartKind::AppBundle => {
+                let bundle = discovered
+                    .root_dir
+                    .ancestors()
+                    .find(|p| p.extension().is_some_and(|ext| ext == "app"))
+                    .unwrap_or(&discovered.root_dir);
+                let status = std::process::Command::new("/usr/bin/open")
+                    .args(["-g", "-a"])
+                    .arg(bundle)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map_err(|e| format!("open -g -a {}: {e}", bundle.display()))?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("open -g -a {} failed ({status})", bundle.display()))
+                }
+            }
+            owo_config::ColdStartKind::Libexec => {
+                let bin = owo_config::resolve_share_manifest_relative_path(
+                    &discovered.root_dir,
+                    &discovered.manifest.binary_path,
+                )
+                .map_err(|e| e.to_string())?;
+                std::process::Command::new(&bin)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("spawn {}: {e}", bin.display()))?;
+                Ok(())
+            }
+        }
+    }
+
+    fn try_cold_start_and_connect(&self, service: &str, socket_path: &Path) -> Option<RpcClient> {
+        let manifests = self.discover_manifests();
+        let manifest = manifests
+            .iter()
+            .find(|m| m.manifest.service_id == service && m.manifest.cold_start.is_some())?;
+
+        // Prefer owod `component.start`; fall back to local cold_start when owod is unavailable.
+        let params = ComponentActionParams {
+            service_id: service.to_owned(),
+            force: false,
+            timeout_ms: Some(2_000),
+            approval_token: None,
+        };
+        let started_via_owod = connect_owod_client(
+            &self.runtime_dir,
+            "owo-ui",
+            "origin:ui",
+            Duration::from_millis(500),
+        )
+        .and_then(|mut client| {
+            owod_call_typed::<_, ComponentActionResult>(&mut client, "component.start", &params)
+        })
+        .is_ok();
+        if !started_via_owod && self.launch_manifest_cold_start(manifest).is_err() {
+            return None;
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if let Ok(client) = RpcClient::connect(socket_path, self.svc_rpc_timeout) {
+                return Some(client);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        None
+    }
+
     fn connect_and_find_tool(
         &self,
         service: &str,
@@ -542,8 +717,17 @@ impl UiAppState {
         tier: PolicyTier,
         effective: &EffectiveConfig,
     ) -> Result<(RpcClient, ServiceToolDef), ApiReply> {
-        let mut client = RpcClient::connect(socket_path, self.svc_rpc_timeout)
-            .map_err(|err| map_svc_ipc_error(service, tool, socket_path, &err))?;
+        let mut client = match RpcClient::connect(socket_path, self.svc_rpc_timeout) {
+            Ok(c) => c,
+            Err(err) if mux_not_running(&err) => {
+                if let Some(c) = self.try_cold_start_and_connect(service, socket_path) {
+                    c
+                } else {
+                    return Err(map_svc_ipc_error(service, tool, socket_path, &err));
+                }
+            }
+            Err(err) => return Err(map_svc_ipc_error(service, tool, socket_path, &err)),
+        };
         let desc = client
             .describe()
             .map_err(|err| map_svc_ipc_error(service, tool, socket_path, &err))?;

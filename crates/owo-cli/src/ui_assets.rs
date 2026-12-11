@@ -84,8 +84,7 @@ pub fn themes_json() -> &'static str {
 }
 const FONT_SPACE_GROTESK: &[u8] =
     include_bytes!("../../../.owo-spec/ui-kit/fonts/sub-SpaceGrotesk-700.woff2");
-const FONT_JETBRAINS_MONO: &[u8] =
-    include_bytes!("../../../.owo-spec/ui-kit/fonts/sub-JetBrainsMono-400.woff2");
+const FONT_0XPROTO: &[u8] = include_bytes!("../../../.owo-spec/ui-kit/fonts/sub-0xProto-400.woff2");
 
 /// Canonical 9 shared theme preset identifiers matching `.owo-spec/themes/themes.json`.
 pub const CANONICAL_THEME_PRESETS: [&str; 9] = [
@@ -222,9 +221,9 @@ pub fn embedded_asset(relative_path: &str) -> Option<EmbeddedAsset> {
             content_type: "font/woff2",
             bytes: FONT_SPACE_GROTESK,
         }),
-        "ui-kit/fonts/sub-JetBrainsMono-400.woff2" => Some(EmbeddedAsset {
+        "ui-kit/fonts/sub-0xProto-400.woff2" => Some(EmbeddedAsset {
             content_type: "font/woff2",
-            bytes: FONT_JETBRAINS_MONO,
+            bytes: FONT_0XPROTO,
         }),
         "app.css" => inflate_once(&APP_CSS_CACHE, APP_CSS_Z).map(|bytes| EmbeddedAsset {
             content_type: "text/css; charset=utf-8",

@@ -430,6 +430,51 @@ fn is_valid_reverse_dns_label(label: &str) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// If `root_dir` is a standard `<prefix>/share/owo/components` directory, returns `Some(<prefix>)`.
+#[must_use]
+pub fn share_manifest_install_prefix(root_dir: &Path) -> Option<PathBuf> {
+    let comp = root_dir.file_name()?.to_str()?;
+    let owo_dir = root_dir.parent()?;
+    let owo = owo_dir.file_name()?.to_str()?;
+    let share_dir = owo_dir.parent()?;
+    let share = share_dir.file_name()?.to_str()?;
+    let prefix = share_dir.parent()?;
+    if comp == "components" && owo == "owo" && share == "share" && !prefix.as_os_str().is_empty() {
+        Some(prefix.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Resolves a relative manifest path under a `ShareDir`, checking `<prefix>/<raw>` first when
+/// `root_dir` is `<prefix>/share/owo/components`, and falling back to `root_dir/<raw>`.
+pub fn resolve_share_manifest_relative_path(
+    root_dir: &Path,
+    raw: &str,
+) -> Result<PathBuf, ConfigError> {
+    let p = Path::new(raw);
+    validate_no_traversal(p)?;
+    if p.is_absolute() {
+        return Ok(p.to_path_buf());
+    }
+    if let Some(prefix) = share_manifest_install_prefix(root_dir) {
+        let prefix_candidate = prefix.join(p);
+        validate_no_traversal(&prefix_candidate)?;
+        if fs::symlink_metadata(&prefix_candidate).is_ok() {
+            return Ok(prefix_candidate);
+        }
+        let local_candidate = root_dir.join(p);
+        validate_no_traversal(&local_candidate)?;
+        if fs::symlink_metadata(&local_candidate).is_ok() {
+            return Ok(local_candidate);
+        }
+        return Ok(prefix_candidate);
+    }
+    let resolved = root_dir.join(p);
+    validate_no_traversal(&resolved)?;
+    Ok(resolved)
+}
+
 fn resolve_manifest_relative_path(root_dir: &Path, raw: &str) -> Result<PathBuf, ConfigError> {
     let p = Path::new(raw);
     validate_no_traversal(p)?;
@@ -475,7 +520,7 @@ pub fn load_share_manifest(
         });
     }
 
-    let bin_path = resolve_manifest_relative_path(parent, &manifest.binary_path)?;
+    let bin_path = resolve_share_manifest_relative_path(parent, &manifest.binary_path)?;
     let expected_uid = current_euid();
     let code_signed = match fs::symlink_metadata(&bin_path) {
         Ok(meta)
@@ -502,7 +547,7 @@ pub fn load_share_manifest(
     }
 
     let resolved_schema_path = match manifest.config_schema_path.as_deref() {
-        Some(raw_schema) => Some(resolve_manifest_relative_path(parent, raw_schema)?),
+        Some(raw_schema) => Some(resolve_share_manifest_relative_path(parent, raw_schema)?),
         None => None,
     };
 
@@ -665,4 +710,50 @@ fn parse_semver_part(part: &str) -> Option<u16> {
         return None;
     }
     part.parse::<u16>().ok()
+}
+
+#[cfg(test)]
+mod share_prefix_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn share_manifest_install_prefix_extracts_prefix() {
+        assert_eq!(
+            share_manifest_install_prefix(Path::new("/opt/homebrew/share/owo/components")),
+            Some(PathBuf::from("/opt/homebrew"))
+        );
+        assert_eq!(
+            share_manifest_install_prefix(Path::new("/tmp/custom")),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_share_manifest_relative_path_prefers_prefix_and_falls_back_to_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base =
+            std::env::temp_dir().join(format!("owo-manifest-prefix-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let share_dir = base.join("share/owo/components");
+        let libexec_dir = base.join("libexec");
+        fs::create_dir_all(&share_dir)?;
+        fs::create_dir_all(&libexec_dir)?;
+        let _ = fs::set_permissions(&share_dir, fs::Permissions::from_mode(0o755));
+
+        let broker = libexec_dir.join("owo-hw-broker");
+        fs::write(&broker, b"bin")?;
+        let local_ui = share_dir.join("ui");
+        fs::create_dir_all(&local_ui)?;
+
+        let resolved_bin =
+            resolve_share_manifest_relative_path(&share_dir, "libexec/owo-hw-broker")?;
+        assert_eq!(resolved_bin, broker);
+
+        let resolved_local = resolve_share_manifest_relative_path(&share_dir, "ui")?;
+        assert_eq!(resolved_local, local_ui);
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
 }

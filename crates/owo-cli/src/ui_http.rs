@@ -40,7 +40,7 @@ use crate::ui_guard::{
 };
 use crate::ui_hardware_bundle::{
     HardwareBundleLoad, load_hardware_bundle_from_dir, resolve_hardware_bundle_with_manifests,
-    resolve_surface_bundle_from_manifests,
+    resolve_surface_bundle_with_manifests,
 };
 
 const CONNECTION_TOTAL_DEADLINE: Duration = Duration::from_secs(5);
@@ -140,6 +140,47 @@ impl UiLoopbackServer {
     #[must_use]
     pub fn listener_raw_fd(&self) -> RawFd {
         self.listener.as_raw_fd()
+    }
+
+    /// Accepts at most one pending loopback connection without blocking and returns a worker job
+    /// that serves the HTTP/1.1 request off the caller's reactor thread.
+    ///
+    /// The returned closure returns `true` if `/api/bye` requested closing the loopback listener.
+    pub fn try_accept_job(&self) -> Result<Option<Box<dyn FnOnce() -> bool + Send>>, String> {
+        match self.listener.accept() {
+            Ok((mut stream, peer)) => {
+                if !peer.ip().is_loopback() {
+                    return Ok(Some(Box::new(|| false)));
+                }
+                let _ = stream.set_nonblocking(false);
+                let port = self.port;
+                let token = self.token.clone();
+                let state = self.state.clone();
+                let hardware_bundle = self.hardware_bundle.clone();
+                Ok(Some(Box::new(move || {
+                    let mode = TransportMode::Loopback {
+                        port,
+                        token: &token,
+                    };
+                    let deadline = Instant::now() + CONNECTION_TOTAL_DEADLINE;
+                    let _ = stream.set_read_timeout(Some(CONNECTION_READ_SLICE));
+                    let _ = stream.set_write_timeout(Some(CONNECTION_TOTAL_DEADLINE));
+                    matches!(
+                        handle_http_stream(
+                            &mut stream,
+                            mode,
+                            &state,
+                            &hardware_bundle,
+                            deadline,
+                            true,
+                        ),
+                        Ok(true)
+                    )
+                })))
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(err) => Err(format!("loopback accept failed: {err}")),
+        }
     }
 
     /// Accepts and handles at most one pending loopback HTTP/1.1 connection without blocking.
@@ -980,26 +1021,51 @@ fn handle_http_stream<S: Read + Write>(
                 TransportMode::Loopback { .. } => "owo_brass",
             };
             let html = match surface.as_str() {
-                "hardware" => match hardware_bundle {
-                    HardwareBundleLoad::Loaded(bundle) => {
-                        apply_embedded_attr(bundle.render_index_html(theme), embedded)
+                "hardware" => {
+                    let dynamic_hw;
+                    let effective_hw = match hardware_bundle {
+                        HardwareBundleLoad::Loaded(_) => hardware_bundle,
+                        existing => {
+                            let manifests =
+                                discovered_manifests.unwrap_or_else(|| state.discover_manifests());
+                            dynamic_hw = resolve_hardware_bundle_with_manifests(
+                                &state.config_dir,
+                                &state.runtime_dir,
+                                &manifests,
+                            );
+                            match (&dynamic_hw, existing) {
+                                (HardwareBundleLoad::Loaded(_), _) => &dynamic_hw,
+                                (_, HardwareBundleLoad::Missing) => &dynamic_hw,
+                                _ => existing,
+                            }
+                        }
+                    };
+                    match effective_hw {
+                        HardwareBundleLoad::Loaded(bundle) => {
+                            apply_embedded_attr(bundle.render_index_html(theme), embedded)
+                        }
+                        HardwareBundleLoad::Invalid(_) => apply_embedded_attr(
+                            render_hardware_fallback_html(theme, "invalid"),
+                            embedded,
+                        ),
+                        HardwareBundleLoad::Missing => apply_embedded_attr(
+                            render_hardware_fallback_html(theme, "missing"),
+                            embedded,
+                        ),
                     }
-                    HardwareBundleLoad::Invalid(_) => apply_embedded_attr(
-                        render_hardware_fallback_html(theme, "invalid"),
-                        embedded,
-                    ),
-                    HardwareBundleLoad::Missing => apply_embedded_attr(
-                        render_hardware_fallback_html(theme, "missing"),
-                        embedded,
-                    ),
-                },
+                }
                 other if CORE_SURFACES.contains(&other) => {
                     render_index_html_with_options(other, surface_label(other), theme, embedded)
                 }
                 other => {
                     let manifests =
                         discovered_manifests.unwrap_or_else(|| state.discover_manifests());
-                    match resolve_surface_bundle_from_manifests(other, &manifests) {
+                    match resolve_surface_bundle_with_manifests(
+                        other,
+                        &state.config_dir,
+                        &state.runtime_dir,
+                        &manifests,
+                    ) {
                         HardwareBundleLoad::Loaded(bundle) => {
                             apply_embedded_attr(bundle.render_index_html(theme), embedded)
                         }
@@ -1063,7 +1129,21 @@ fn handle_http_stream<S: Read + Write>(
                 return Ok(false);
             }
             if let Some(sub) = rel.strip_prefix("hardware/") {
-                if let HardwareBundleLoad::Loaded(bundle) = hardware_bundle {
+                let dynamic_hw;
+                let effective_hw = match hardware_bundle {
+                    HardwareBundleLoad::Loaded(_) => hardware_bundle,
+                    _ => {
+                        let manifests =
+                            discovered_manifests.unwrap_or_else(|| state.discover_manifests());
+                        dynamic_hw = resolve_hardware_bundle_with_manifests(
+                            &state.config_dir,
+                            &state.runtime_dir,
+                            &manifests,
+                        );
+                        &dynamic_hw
+                    }
+                };
+                if let HardwareBundleLoad::Loaded(bundle) = effective_hw {
                     if let Some(asset) = bundle.asset(sub) {
                         write_http_response(stream, 200, "OK", asset.content_type, asset.bytes)?;
                         return Ok(false);
@@ -1086,9 +1166,12 @@ fn handle_http_stream<S: Read + Write>(
                 && !CORE_SURFACES.contains(&surface)
             {
                 let manifests = discovered_manifests.unwrap_or_else(|| state.discover_manifests());
-                if let HardwareBundleLoad::Loaded(bundle) =
-                    resolve_surface_bundle_from_manifests(surface, &manifests)
-                {
+                if let HardwareBundleLoad::Loaded(bundle) = resolve_surface_bundle_with_manifests(
+                    surface,
+                    &state.config_dir,
+                    &state.runtime_dir,
+                    &manifests,
+                ) {
                     if let Some(asset) = bundle.asset(sub) {
                         write_http_response(stream, 200, "OK", asset.content_type, asset.bytes)?;
                         return Ok(false);

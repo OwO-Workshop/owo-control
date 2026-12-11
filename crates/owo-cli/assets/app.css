@@ -10,6 +10,21 @@
   min-width: 0;
 }
 
+.owo-bundle-toolbar {
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.owo-bundle-frame {
+  width: 100%;
+  min-height: 70vh;
+  height: calc(100vh - 180px);
+  border: 1px solid var(--owo-border-subtle, #262930);
+  border-radius: var(--owo-radius-md, 6px);
+  background: var(--owo-bg-window, #101113);
+}
+
 .owo-main > .owo-segmented {
   align-self: flex-start;
   flex-wrap: wrap;

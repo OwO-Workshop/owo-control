@@ -21,7 +21,7 @@ const MAX_STATIC_PATH_LENGTH: usize = 160;
 pub const MAX_SUBPATH_BYTES: usize = 128;
 
 /// Strict Content-Security-Policy emitted on every `owo ui` response (`.owo-spec/ui-kit/README.md`).
-pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'";
 
 /// Route prefix forwarding one OwO Mux settings tool to Mux's `control.sock` as `ctl/call`.
 pub const MUX_TOOL_PREFIX: &str = "/api/svc/mux/";
@@ -271,6 +271,8 @@ pub enum ApiEndpoint {
         query: Option<String>,
     },
     LogsIngest,
+    ComponentStart,
+    ComponentRestart,
     Bye,
     /// One allowlisted OwO Mux control tool from [`MUX_SETTINGS_TOOLS`].
     MuxTool(&'static str),
@@ -423,6 +425,8 @@ pub fn route_with_surfaces(
                 false,
             ),
             (Method::Post, "/api/logs/ingest") => (ApiEndpoint::LogsIngest, true),
+            (Method::Post, "/api/component/start") => (ApiEndpoint::ComponentStart, true),
+            (Method::Post, "/api/component/restart") => (ApiEndpoint::ComponentRestart, true),
             (Method::Post, "/api/bye") => (ApiEndpoint::Bye, true),
             (Method::Post, _) if path.starts_with(MUX_TOOL_PREFIX) => (mux_tool(path)?, true),
             (Method::Post, _) if path.starts_with(SVC_TOOL_PREFIX) => (svc_tool(path)?, true),

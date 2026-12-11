@@ -1,0 +1,103 @@
+{
+  "schemaVersion": "1.0.0",
+  "brand": "The OwO Line",
+  "figma": {
+    "fileKey": "vEAXvPK7qIWqYlbe8EB2Zc",
+    "pageNodeId": "78:2",
+    "frameNodeId": "80:2",
+    "url": "https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=80-2"
+  },
+  "icons": [
+    {
+      "slug": "tickets",
+      "name": "icon/tickets",
+      "fileKey": "vEAXvPK7qIWqYlbe8EB2Zc",
+      "nodeId": "111:2",
+      "svg": "svg/tickets.svg"
+    },
+    {
+      "slug": "artifacts",
+      "name": "icon/artifacts",
+      "fileKey": "vEAXvPK7qIWqYlbe8EB2Zc",
+      "nodeId": "111:8",
+      "svg": "svg/artifacts.svg"
+    },
+    {
+      "slug": "dictation",
+      "name": "icon/dictation",
+      "fileKey": "vEAXvPK7qIWqYlbe8EB2Zc",
+      "nodeId": "111:13",
+      "svg": "svg/dictation.svg"
+    },
+    {
+      "slug": "helper",
+      "name": "icon/helper",
+      "fileKey": "vEAXvPK7qIWqYlbe8EB2Zc",
+      "nodeId": "111:19",
+      "svg": "svg/helper.svg"
+    },
+    {
+      "slug": "close",
+      "name": "icon/close",
+      "fileKey": "vEAXvPK7qIWqYlbe8EB2Zc",
+      "nodeId": "111:30",
+      "svg": "svg/close.svg"
+    },
+    {
+      "slug": "refresh",
+      "name": "icon/refresh",
+      "fileKey": "vEAXvPK7qIWqYlbe8EB2Zc",
+      "nodeId": "111:39",
+      "svg": "svg/refresh.svg"
+    },
+    {
+      "slug": "external-link",
+      "name": "icon/external-link",
+      "fileKey": "vEAXvPK7qIWqYlbe8EB2Zc",
+      "nodeId": "111:49",
+      "svg": "svg/external-link.svg"
+    },
+    {
+      "slug": "link",
+      "name": "icon/link",
+      "fileKey": "vEAXvPK7qIWqYlbe8EB2Zc",
+      "nodeId": "111:59",
+      "svg": "svg/link.svg"
+    },
+    {
+      "slug": "sessions",
+      "name": "icon/sessions",
+      "fileKey": "vEAXvPK7qIWqYlbe8EB2Zc",
+      "nodeId": "221:3359",
+      "svg": "svg/sessions.svg"
+    },
+    {
+      "slug": "session-terminal",
+      "name": "icon/session-terminal",
+      "fileKey": "vEAXvPK7qIWqYlbe8EB2Zc",
+      "nodeId": "221:3371",
+      "svg": "svg/session-terminal.svg"
+    },
+    {
+      "slug": "session-remote",
+      "name": "icon/session-remote",
+      "fileKey": "vEAXvPK7qIWqYlbe8EB2Zc",
+      "nodeId": "221:3383",
+      "svg": "svg/session-remote.svg"
+    },
+    {
+      "slug": "session-browser",
+      "name": "icon/session-browser",
+      "fileKey": "vEAXvPK7qIWqYlbe8EB2Zc",
+      "nodeId": "221:3395",
+      "svg": "svg/session-browser.svg"
+    },
+    {
+      "slug": "session-app",
+      "name": "icon/session-app",
+      "fileKey": "vEAXvPK7qIWqYlbe8EB2Zc",
+      "nodeId": "221:3407",
+      "svg": "svg/session-app.svg"
+    }
+  ]
+}

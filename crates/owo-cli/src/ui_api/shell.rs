@@ -446,7 +446,7 @@ fn derive_status_badge(
 
     if let Some(p) = probe {
         if !p.exists {
-            return ("stopped", None, "socket not present".to_string());
+            return ("stopped", None, "stopped (socket not present)".to_string());
         }
         if !p.permissions_ok {
             return (
@@ -471,8 +471,9 @@ fn derive_status_badge(
             "stopped",
             None,
             p.error
-                .clone()
-                .unwrap_or_else(|| "socket unreachable".to_string()),
+                .as_deref()
+                .map(|e| format!("stale socket ({e})"))
+                .unwrap_or_else(|| "stale socket (connection refused)".to_string()),
         );
     }
 

@@ -155,9 +155,9 @@ pub fn render_status_text(report: &StatusReport) -> String {
                 sock.error.as_deref().unwrap_or("mode error")
             )
         } else if sock.exists {
-            "stale/offline".to_string()
+            "stale socket".to_string()
         } else {
-            "not running".to_string()
+            "stopped".to_string()
         };
         out.push_str(&format!(
             "  - {:<10} {:<20} [{}] {}\n",

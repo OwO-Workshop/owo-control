@@ -98,6 +98,14 @@ pub enum RouteAction {
     },
     /// Register PID for `EVFILT_PROC` `NOTE_EXIT` dead-peer reaping.
     WatchPid { conn_id: ConnId, pid: i32 },
+    /// Cold-start an installed-but-stopped component and retry `command.invoke` once it registers.
+    ColdStartAndRetryInvoke {
+        conn_id: ConnId,
+        req_id: u64,
+        service_id: String,
+        params_val: Value,
+        manifest: DiscoveredManifest,
+    },
     /// Cold-start a stopped component via its verified manifest `cold_start` metadata.
     ComponentStart {
         conn_id: ConnId,

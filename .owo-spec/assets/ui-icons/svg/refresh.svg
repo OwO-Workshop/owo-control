@@ -1,0 +1,6 @@
+<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <g id="icon/refresh">
+    <path id="Vector" d="M19.5 12C19.5015 13.7352 18.9013 15.4173 17.8016 16.7596C16.7019 18.1019 15.1708 19.0214 13.4692 19.3613C11.7676 19.7012 10.0007 19.4406 8.46971 18.6238C6.93872 17.807 5.73832 16.4846 5.07306 14.8819C4.40781 13.2793 4.31886 11.4955 4.82139 9.83463C5.32391 8.17374 6.3868 6.73849 7.82894 5.77345C9.27108 4.8084 11.0032 4.37329 12.7302 4.54224C14.4572 4.71119 16.0722 5.47376 17.3 6.7L20 9.2" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>
+    <path id="Vector_2" d="M20 4.5V9.2H15.3" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>
+  </g>
+</svg>

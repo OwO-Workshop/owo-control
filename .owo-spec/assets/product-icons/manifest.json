@@ -5,12 +5,19 @@
     "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
     "url": "https://www.figma.com/design/QxpkEf3wXU7xgzUz5RWovq/The-OwO-Line-%E2%80%94-Product-Icons"
   },
+  "masterFigma": {
+    "fileKey": "vEAXvPK7qIWqYlbe8EB2Zc",
+    "pageNodeId": "78:2",
+    "frameNodeId": "78:3",
+    "url": "https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=78-3"
+  },
   "icons": [
     {
       "slug": "owo-line",
       "name": "The OwO Line",
       "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
       "nodeId": "4:109",
+      "masterNodeId": "78:16",
       "svg": "svg/owo-line.svg",
       "png": null
     },
@@ -19,6 +26,7 @@
       "name": "OwO Mux",
       "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
       "nodeId": "4:119",
+      "masterNodeId": "78:52",
       "svg": "svg/owo-mux.svg",
       "png": "png/owo-mux.png"
     },
@@ -27,6 +35,7 @@
       "name": "OwO Control",
       "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
       "nodeId": "4:134",
+      "masterNodeId": "78:97",
       "svg": "svg/owo-control.svg",
       "png": null
     },
@@ -35,6 +44,7 @@
       "name": "OwO Speak",
       "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
       "nodeId": "4:146",
+      "masterNodeId": "78:136",
       "svg": "svg/owo-speak.svg",
       "png": "png/owo-speak.png"
     },
@@ -43,6 +53,7 @@
       "name": "OwO Terminal",
       "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
       "nodeId": "4:163",
+      "masterNodeId": "78:187",
       "svg": "svg/owo-terminal.svg",
       "png": null
     },
@@ -51,6 +62,7 @@
       "name": "OwO Pad",
       "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
       "nodeId": "4:180",
+      "masterNodeId": "78:239",
       "svg": "svg/owo-pad.svg",
       "png": null
     },
@@ -59,6 +71,7 @@
       "name": "OwO Studio",
       "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
       "nodeId": "4:198",
+      "masterNodeId": "78:290",
       "svg": "svg/owo-studio.svg",
       "png": null
     },
@@ -67,6 +80,7 @@
       "name": "OwO Macros",
       "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
       "nodeId": "4:210",
+      "masterNodeId": "78:329",
       "svg": "svg/owo-macros.svg",
       "png": "png/owo-macros.png"
     },
@@ -75,6 +89,7 @@
       "name": "OwO Maker",
       "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
       "nodeId": null,
+      "masterNodeId": "78:374",
       "svg": "svg/owo-maker.svg",
       "png": null
     },
@@ -83,6 +98,7 @@
       "name": "OwO Print",
       "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
       "nodeId": "4:225",
+      "masterNodeId": "78:419",
       "svg": "svg/owo-print.svg",
       "png": null
     },
@@ -91,6 +107,7 @@
       "name": "OwO Engine",
       "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
       "nodeId": null,
+      "masterNodeId": "78:465",
       "svg": "svg/owo-engine.svg",
       "png": null
     },
@@ -99,6 +116,7 @@
       "name": "OwO Pixel",
       "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
       "nodeId": null,
+      "masterNodeId": "78:510",
       "svg": "svg/owo-pixel.svg",
       "png": null
     },
@@ -107,6 +125,7 @@
       "name": "OwO Room",
       "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
       "nodeId": null,
+      "masterNodeId": "78:558",
       "svg": "svg/owo-room.svg",
       "png": null
     },
@@ -115,6 +134,7 @@
       "name": "OwO Harness",
       "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
       "nodeId": "4:240",
+      "masterNodeId": "78:603",
       "svg": "svg/owo-harness.svg",
       "png": null
     },
@@ -123,6 +143,7 @@
       "name": "OwO Monitor",
       "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
       "nodeId": "4:251",
+      "masterNodeId": "78:639",
       "svg": "svg/owo-monitor.svg",
       "png": null
     }

@@ -266,7 +266,7 @@ fn embedded_ui_assets_contain_zero_external_urls_and_all_spec_files() -> Result<
         "ui-kit/owo-ui.css",
         "ui-kit/owo-ui.js",
         "ui-kit/fonts/sub-SpaceGrotesk-700.woff2",
-        "ui-kit/fonts/sub-JetBrainsMono-400.woff2",
+        "ui-kit/fonts/sub-0xProto-400.woff2",
         "app.css",
         "app.js",
     ] {
