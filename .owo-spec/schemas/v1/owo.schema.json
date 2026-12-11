@@ -33,6 +33,16 @@
         }
       }
     },
+    "suites": {
+      "type": "object",
+      "description": "Named multi-tool workspace suites launched via `owo open <suite>`, `⌘K` `> Launch Suite`, or `owo_mux_open_suite` (including overrides or extensions of built-in suites game, hardware, and print).",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9_-]{0,31}$": {
+          "$ref": "#/$defs/suiteDefinition"
+        }
+      }
+    },
     "hotkeys": {
       "$ref": "#/$defs/hotkeys"
     },
@@ -169,6 +179,64 @@
           "minLength": 1,
           "maxLength": 128,
           "description": "Canonical default model identifier inherited by Global OwO Helper and coupled Browser Drivers."
+        },
+        "lazy_start_coupled_driver": {
+          "type": "boolean",
+          "default": true,
+          "description": "Lazily start a Unified Browser session's coupled Agent Terminal only on first interaction or explicit activation (default true); when the session shares a suite/folder with an active Terminal PTY, binds to that folder's driver instead of spawning a duplicate agent."
+        }
+      }
+    },
+    "suiteDefinition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sessions"],
+      "description": "Multi-tool workspace suite definition spawning a grouped set of OwO Mux sessions (Terminal PTY and/or embedded OwO product WebViews) inside a shared folder.",
+      "properties": {
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Optional human-readable display label shown in ⌘K and the + Quick-Open picker."
+        },
+        "sessions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "enum": [
+              "terminal",
+              "mux",
+              "control",
+              "speak",
+              "hardware",
+              "macros",
+              "maker",
+              "print",
+              "engine",
+              "pixel",
+              "room",
+              "harness",
+              "monitor"
+            ]
+          },
+          "description": "Ordered list of session slugs to open in the suite folder (terminal PTY plus canonical OwO product surfaces)."
+        },
+        "folder_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Optional OwO Mux sidebar folder name grouping the suite's sessions (defaults to the suite label or slug)."
+        },
+        "workspace": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "not": {
+            "pattern": "(^|/)\\.\\.(/|$)"
+          },
+          "description": "Optional working directory path or workspace identifier bound to the suite's Terminal PTY and coupled driver sessions."
         }
       }
     },

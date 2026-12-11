@@ -559,6 +559,115 @@ pub fn run_ui_command(
     server.serve()
 }
 
+/// Launch options for opening standalone suite UI surfaces on one loopback server.
+#[derive(Debug, Clone, Copy)]
+pub struct StandaloneSuiteOptions {
+    pub detach: bool,
+    pub no_open: bool,
+    pub as_json: bool,
+    pub idle_secs: u64,
+}
+
+/// Opens one or more standalone UI surfaces for a workspace suite on a single loopback server.
+pub fn open_standalone_surfaces(
+    config_dir: &Path,
+    runtime_dir: &Path,
+    app_search_dirs: &[PathBuf],
+    suite_slug: &str,
+    surfaces: &[String],
+    opts: StandaloneSuiteOptions,
+) -> Result<(), String> {
+    let Some(first) = surfaces.first() else {
+        if opts.as_json {
+            let text = serde_json::to_string(&json!({
+                "opened_in": "none",
+                "suite": suite_slug,
+                "urls": [],
+            }))
+            .map_err(|e| e.to_string())?;
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "{text}").map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())?;
+        } else {
+            println!(
+                "Suite '{suite_slug}' has no standalone UI surfaces to open (OwO Mux is not running)."
+            );
+        }
+        return Ok(());
+    };
+
+    if let Err(err) = bootstrap_ui_config_dir(config_dir) {
+        eprintln!("owo open: config bootstrap skipped: {err}");
+    }
+
+    if opts.detach {
+        let first_target = UiTarget {
+            surface: first.clone(),
+            path: None,
+        };
+        let (port, first_url) =
+            spawn_detached_loopback(config_dir, runtime_dir, &first_target, opts.idle_secs)?;
+        let token = first_url
+            .split_once("#t=")
+            .map(|(_, tok)| tok)
+            .filter(|tok| !tok.is_empty())
+            .ok_or_else(|| "detached ui server readiness url missing session token".to_string())?;
+        let urls: Vec<String> = surfaces
+            .iter()
+            .map(|s| format!("http://127.0.0.1:{port}/{s}#t={token}"))
+            .collect();
+        finish_suite_browser_launch(suite_slug, port, &urls, opts.no_open, opts.as_json)?;
+        return Ok(());
+    }
+
+    let state = UiAppState::new(
+        config_dir.to_path_buf(),
+        runtime_dir.to_path_buf(),
+        app_search_dirs.to_vec(),
+    );
+    let server = UiLoopbackServer::bind_ephemeral(state, Duration::from_secs(opts.idle_secs))?;
+    let urls: Vec<String> = surfaces.iter().map(|s| server.url_for_surface(s)).collect();
+    finish_suite_browser_launch(suite_slug, server.port(), &urls, opts.no_open, opts.as_json)?;
+    server.serve()
+}
+
+fn finish_suite_browser_launch(
+    suite_slug: &str,
+    port: u16,
+    urls: &[String],
+    no_open: bool,
+    as_json: bool,
+) -> Result<(), String> {
+    if !no_open {
+        for url in urls {
+            open_browser_url(url);
+        }
+    }
+    if as_json {
+        let opened_in = if no_open { "none" } else { "browser" };
+        let payload = json!({
+            "opened_in": opened_in,
+            "suite": suite_slug,
+            "urls": urls,
+        });
+        let text = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "{text}").map_err(|e| e.to_string())?;
+        stdout.flush().map_err(|e| e.to_string())?;
+    } else {
+        println!(
+            "OwO UI suite '{suite_slug}' listening on 127.0.0.1:{port} ({} tab(s))",
+            urls.len()
+        );
+        if no_open {
+            for url in urls {
+                println!("Open in browser: {url}");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn finish_browser_launch(
     surface: &str,
     port: u16,

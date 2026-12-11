@@ -299,6 +299,62 @@ impl McpGateway {
                     "ui_command": ui_command,
                 }))
             }
+            "open_suite" => {
+                let raw_suite = req_str(args, "suite")?.trim().to_ascii_lowercase();
+                let Some(suite_def) = effective.resolve_suite(&raw_suite) else {
+                    let known: Vec<String> = owo_config::effective_suites(&effective.owo.suites)
+                        .into_keys()
+                        .collect();
+                    return Err(format!(
+                        "unknown suite '{raw_suite}' (expected one of: {})",
+                        known.join(", ")
+                    ));
+                };
+                let workspace_override = match args.get("workspace") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(ws)) => {
+                        Some(owo_config::validate_suite_workspace(ws).map_err(|e| e.to_string())?)
+                    }
+                    Some(_) => {
+                        return Err("argument 'workspace' must be a string or null".to_string());
+                    }
+                };
+                let effective_ws = workspace_override
+                    .as_deref()
+                    .or(suite_def.workspace.as_deref());
+                let dry_run = args
+                    .get("dry_run")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || matches!(tier, PolicyTier::ReadOnly);
+                let mux_result = if dry_run {
+                    None
+                } else {
+                    crate::open::try_open_suite_in_mux(
+                        &raw_suite,
+                        effective_ws,
+                        suite_def.folder_name.as_deref(),
+                        &self.opts.runtime_dir,
+                        "owo-mcp",
+                        "origin:mcp",
+                    )?
+                };
+                let cli_command = match effective_ws {
+                    Some(ws) => format!("owo open {raw_suite} --workspace {ws}"),
+                    None => format!("owo open {raw_suite}"),
+                };
+                let opened_in_mux = mux_result.is_some();
+                ok_json(&json!({
+                    "suite": raw_suite,
+                    "workspace": effective_ws,
+                    "folder_name": suite_def.folder_name,
+                    "sessions": suite_def.sessions,
+                    "opened_in_mux": opened_in_mux,
+                    "transport": if opened_in_mux { "owod-command-invoke" } else { "standalone-cli" },
+                    "cli_command": cli_command,
+                    "result": mux_result.map(|r| r.output),
+                }))
+            }
             "close_windows" => {
                 let surface = opt_str(args, "surface");
                 let all = args.get("all").and_then(Value::as_bool);

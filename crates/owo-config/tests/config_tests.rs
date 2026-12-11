@@ -2265,5 +2265,128 @@ default_model = "claude-opus-4-6"
         eff.defaults.default_model.as_deref(),
         Some("claude-opus-4-6")
     );
+    assert!(eff.defaults.lazy_start_coupled_driver);
+    Ok(())
+}
+
+#[test]
+fn defaults_lazy_start_coupled_driver_default_override_and_invalid() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("lazy_coupled_driver")?;
+    let owo_path = ConfigFile::owo().path_in(&tmp.path);
+
+    // 1. Missing field defaults to true.
+    write_atomic_secure(&owo_path, b"schema_version = 1\n")?;
+    let (eff, _) = ConfigStore::new(&tmp.path).load_strict(None)?;
+    assert!(eff.defaults.lazy_start_coupled_driver);
+
+    // 2. Explicit false is preserved across profile overlay that only overrides default_model.
+    let raw = r#"schema_version = 1
+active_profile = "dev"
+
+[defaults]
+default_coding_agent = "claude"
+lazy_start_coupled_driver = false
+
+[profiles.dev.defaults]
+default_model = "claude-opus-4-6"
+"#;
+    write_atomic_secure(&owo_path, raw.as_bytes())?;
+    let (eff_false, _) = ConfigStore::new(&tmp.path).load_strict(None)?;
+    assert!(!eff_false.defaults.lazy_start_coupled_driver);
+    assert_eq!(
+        eff_false.defaults.default_model.as_deref(),
+        Some("claude-opus-4-6")
+    );
+
+    // 3. Profile overlay can explicitly flip lazy_start_coupled_driver back to true.
+    let raw_override = r#"schema_version = 1
+active_profile = "dev"
+
+[defaults]
+lazy_start_coupled_driver = false
+
+[profiles.dev.defaults]
+lazy_start_coupled_driver = true
+"#;
+    write_atomic_secure(&owo_path, raw_override.as_bytes())?;
+    let (eff_true, _) = ConfigStore::new(&tmp.path).load_strict(None)?;
+    assert!(eff_true.defaults.lazy_start_coupled_driver);
+
+    // 4. Non-boolean value fails schema validation.
+    let invalid = "schema_version = 1\n\n[defaults]\nlazy_start_coupled_driver = \"yes\"\n";
+    assert!(parse_and_validate_toml(&ConfigFile::owo(), invalid).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn suites_config_parses_resolves_builtins_and_rejects_invalid() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("suites_cfg")?;
+    let owo_path = ConfigFile::owo().path_in(&tmp.path);
+
+    // 1. Valid custom suite + built-in override.
+    let raw = r#"schema_version = 1
+
+[suites.studio]
+label = "Studio Bench"
+sessions = ["terminal", "maker", "print"]
+folder_name = "Studio"
+workspace = "projects/studio"
+
+[suites.game]
+label = "Custom Game"
+sessions = ["terminal", "engine"]
+"#;
+    write_atomic_secure(&owo_path, raw.as_bytes())?;
+    let (eff, _) = ConfigStore::new(&tmp.path).load_strict(None)?;
+
+    let studio = eff
+        .resolve_suite("studio")
+        .ok_or("expected custom suite 'studio'")?;
+    assert_eq!(studio.label.as_deref(), Some("Studio Bench"));
+    assert_eq!(studio.sessions, vec!["terminal", "maker", "print"]);
+    assert_eq!(studio.folder_name.as_deref(), Some("Studio"));
+    assert_eq!(studio.workspace.as_deref(), Some("projects/studio"));
+
+    // Built-in override wins over default 'game' suite.
+    let game = eff
+        .resolve_suite("game")
+        .ok_or("expected overridden suite 'game'")?;
+    assert_eq!(game.label.as_deref(), Some("Custom Game"));
+    assert_eq!(game.sessions, vec!["terminal", "engine"]);
+
+    // Unconfigured built-ins still resolve.
+    let hw = eff
+        .resolve_suite("hardware")
+        .ok_or("expected built-in suite 'hardware'")?;
+    assert_eq!(hw.sessions, vec!["terminal", "hardware", "maker", "print"]);
+    let print = eff
+        .resolve_suite("print")
+        .ok_or("expected built-in suite 'print'")?;
+    assert_eq!(print.sessions, vec!["terminal", "print"]);
+    assert!(eff.resolve_suite("unknown_suite").is_none());
+
+    // 2. Invalid suite configs must fail schema validation.
+    let invalid_cases = [
+        // Missing required `sessions`.
+        "schema_version = 1\n\n[suites.bad]\nlabel = \"No Sessions\"\n",
+        // Empty `sessions`.
+        "schema_version = 1\n\n[suites.bad]\nsessions = []\n",
+        // Unknown session slug.
+        "schema_version = 1\n\n[suites.bad]\nsessions = [\"terminal\", \"bogus\"]\n",
+        // Invalid uppercase suite slug.
+        "schema_version = 1\n\n[suites.BadSuite]\nsessions = [\"terminal\"]\n",
+        // Workspace path traversal.
+        "schema_version = 1\n\n[suites.bad]\nsessions = [\"terminal\"]\nworkspace = \"../secret\"\n",
+        // Unknown field.
+        "schema_version = 1\n\n[suites.bad]\nsessions = [\"terminal\"]\nextra = true\n",
+    ];
+    for case in invalid_cases {
+        assert!(
+            parse_and_validate_toml(&ConfigFile::owo(), case).is_err(),
+            "expected schema validation error for:\n{case}"
+        );
+    }
+
     Ok(())
 }

@@ -18,6 +18,8 @@ pub mod monitor;
 #[cfg(feature = "cli")]
 pub mod one_cli;
 #[cfg(feature = "cli")]
+pub mod open;
+#[cfg(feature = "cli")]
 pub mod schema_cli;
 pub mod setup;
 #[cfg(feature = "cli")]

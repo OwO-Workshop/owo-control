@@ -16,6 +16,7 @@ use owo_cli::one_cli::{
     OneCliContext, run_abilities_command, run_dynamic_service_command, run_health_command,
     run_invoke_command,
 };
+use owo_cli::open::run_open_command;
 use owo_cli::setup::{
     parse_setup_options, render_setup_text, run_setup, run_update_command, setup_usage,
 };
@@ -52,6 +53,7 @@ Usage:\n\
   owo config <get|set|profile|validate|export-env> [args...]\n\
   owo ui [<surface>[/<path>]] [--detach] [--json] [--browser] [--no-open] [--idle-timeout-secs <n>]\n\
   owo ui serve-socket [--socket <path>] [--idle-timeout-secs <n>]\n\
+  owo open <tool|suite> [--workspace <dir>] [--detach] [--json] [--browser] [--no-open] [--idle-timeout-secs <n>]\n\
   owo mcp [--service <svc>...] [--profile <dev|maker|hardware|name>]\n\
   owo mcp print [--agent <claude|codex|agy|opencode|goose|cursor|all>] [--service <svc>...] [--profile <dev|maker|hardware|name>]\n\
   owo mcp doctor [--json]\n\
@@ -118,6 +120,17 @@ fn run() -> Result<(), String> {
             let config_dir = default_config_dir().map_err(|e| e.to_string())?;
             let runtime_dir = default_app_support_dir().map_err(|e| e.to_string())?;
             run_ui_command(&config_dir, &runtime_dir, &default_app_search_dirs(), rest)
+        }
+        "open" => {
+            if !rest
+                .iter()
+                .any(|a| matches!(a.as_str(), "-h" | "--help" | "help"))
+            {
+                let _ = maybe_auto_bootstrap_owod();
+            }
+            let config_dir = default_config_dir().map_err(|e| e.to_string())?;
+            let runtime_dir = default_app_support_dir().map_err(|e| e.to_string())?;
+            run_open_command(&config_dir, &runtime_dir, &default_app_search_dirs(), rest)
         }
         "mcp" => run_mcp_subcommand(rest),
         "setup" => {

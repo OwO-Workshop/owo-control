@@ -31,6 +31,7 @@ pub const BUILTIN_COMMANDS: &[&str] = &[
     "status",
     "config",
     "ui",
+    "open",
     "mcp",
     "setup",
     "update",

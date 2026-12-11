@@ -6,13 +6,13 @@ This policy is enforceable across every UI-bearing repository in **The OwO Line*
 
 ## 1. North Star: Figma Master File
 
-The canonical visual source of truth for **The OwO Line** is the **Figma Master File** (`fileKey: vEAXvPK7qIWqYlbe8EB2Zc`, **16 Pages · 54 Frames**):
+The canonical visual source of truth for **The OwO Line** is the **Figma Master File** (`fileKey: vEAXvPK7qIWqYlbe8EB2Zc`, **17 Pages · 58 Frames**):
 
 - **Master File:** `https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc`
 - **Canonical Spec Companion:** [`../design/ui-grid-and-chrome.md`](../design/ui-grid-and-chrome.md)
 - **Pre-Overhaul Baseline Archive:** `OwO-Workshop/old-design-ui` baseline archive (reference snapshot only; never re-introduce retired chrome).
 
-### All 16 Locked Figma Pages
+### All 17 Locked Figma Pages
 
 | Page | Scope | Frames | Canonical URL |
 |---|---|---:|---|
@@ -32,6 +32,14 @@ The canonical visual source of truth for **The OwO Line** is the **Figma Master 
 | `14` | OwO Macros | 2 | `https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-15` |
 | `15` | OwO Harness | 2 | `https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-16` |
 | `16` | Vector Art Buddies & Ambient | 3 | `https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-17` |
+| `17` | Iconography, Flourishes & Design Rules | 4 | `https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=78-2` |
+
+### Canonical Figma Component Library (Page 17 — 24 Components)
+
+Page 17 (`node-id=78-2`, 4 frames) locks **24 canonical Figma components** reused across every product surface (zero third-party icon packs):
+
+- **8 Chrome / Action Icons:** `icon/tickets` (fanned Admit One), `icon/artifacts` (folded document), `icon/dictation` (capsule mic w/ grille), `icon/helper` (Sparkle Terminal `>_✦`), `icon/close`, `icon/refresh`, `icon/external-link`, `icon/link`.
+- **16 `#4 Anodized Duo-Tone` Vector Buddies:** All 16 theme-adaptive silhouettes (`owo_bot`, `neko`, `hoot`, `bolt`, `byte`, `clack`, `cloud`, `hex`, `moth`, `pincer`, `pip`, `shell`, `spark`, `sprout`, `squid`, `wisp`) bound to semantic color slots via `themes/themes.json` `buddySlotMap` with warm-white eyes.
 
 ---
 
@@ -39,7 +47,7 @@ The canonical visual source of truth for **The OwO Line** is the **Figma Master 
 
 **No agent or contributor may write or modify UI code without first consulting the corresponding Figma Master File page and `design/ui-grid-and-chrome.md`.**
 
-1. **Before coding any UI change:** Identify the owning Figma page (`01`–`16`), verify layout geometry, tab count/names, chrome suppression (`[data-owo-embedded="true"]`), and semantic color slots against the locked frames.
+1. **Before coding any UI change:** Identify the owning Figma page (`01`–`17`), verify layout geometry, tab count/names, chrome suppression (`[data-owo-embedded="true"]`), and semantic color slots against the locked frames.
 2. **New views or layout changes:** Update the Figma Master File and `owo-spec` (`design/ui-grid-and-chrome.md` + `products/owo-*.md`) **before** implementing UI code in a product repository.
 3. **Zero ad-hoc chrome:** Never invent extra tabs, redundant search/filter pills, secondary toolbars, synthetic terminal input boxes, or unapproved modal dialogs that contradict the locked frames.
 
@@ -70,9 +78,18 @@ Otherwise, **the agent does everything**. UI views exist to serve live telemetry
 
 ---
 
-## 5. Unified Agent & Model Defaults
+## 5. Unified Agent & Model Defaults, Quick-Open & Suites
 
 Both the **Global OwO Helper** and **coupled Browser Driver Agent Terminals** inherit one canonical configuration under `owo.toml` `[defaults]` (edited in **OwO Control → Config**):
 
 - `defaults.default_coding_agent` — canonical default coding agent profile/command (local model CLI or hosted coding CLI).
 - `defaults.default_model` — canonical default model identifier.
+- `defaults.lazy_start_coupled_driver` (default `true`) — coupled Agent Terminals start lazily on first interaction or explicit activation; when a Unified Browser session shares a suite/folder with an active Terminal PTY, it binds to that folder's existing driver rather than spawning a duplicate agent.
+
+### Quick-Open Tools & Multi-Tool Suites
+
+Opening any installed OwO tool or multi-tool workspace suite stays 2-keystroke fast with 100% Agent-User Action Parity:
+
+- **`⌘K` Omni-Search (`>` Actions):** `> Open OwO <Tool>` opens or focuses any installed product WebView session; `> Launch Suite` spawns a named `[suites.<slug>]` workspace folder (or built-in default suite).
+- **`+` Sub-Bar Picker:** Clicking `+` in `◈ Sessions` offers a compact Quick-Open picker for New Terminal, installed OwO Tools, and configured Suites without adding extra sidebar chrome.
+- **CLI & MCP Parity:** `owo open <tool|suite>` and `owo_mux_open_suite` (`mux.open_suite`) invoke the exact same core launcher path.
