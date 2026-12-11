@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::ConfigError;
 use crate::paths::validate_no_traversal;
 use crate::secrets::detect_secret_in_str;
+pub use crate::suites::{DefaultsConfig, DefaultsOverlay, SuiteDefinition};
 
 /// MCP capability tier (`mcp-policy.schema.json` `#/$defs/serviceTier`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -74,6 +75,8 @@ pub struct OwoConfig {
     #[serde(default)]
     pub agents: BTreeMap<String, AgentProfile>,
     #[serde(default)]
+    pub suites: BTreeMap<String, SuiteDefinition>,
+    #[serde(default)]
     pub hotkeys: HotkeysConfig,
     #[serde(default)]
     pub security: SecurityConfig,
@@ -93,6 +96,7 @@ impl Default for OwoConfig {
             theme: ThemeConfig::default(),
             defaults: DefaultsConfig::default(),
             agents: BTreeMap::new(),
+            suites: BTreeMap::new(),
             hotkeys: HotkeysConfig::default(),
             security: SecurityConfig::default(),
             updates: UpdatesConfig::default(),
@@ -227,16 +231,6 @@ pub struct ThemeOverlay {
     pub font_size_pt: Option<f64>,
 }
 
-/// Canonical ecosystem-wide agent and model defaults (`[defaults]` in `owo.toml`).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DefaultsConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_coding_agent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_model: Option<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentProfile {
@@ -332,7 +326,7 @@ pub struct ProfileOverlay {
     pub extends: Option<String>,
     pub description: Option<String>,
     pub theme: Option<ThemeOverlay>,
-    pub defaults: Option<DefaultsConfig>,
+    pub defaults: Option<DefaultsOverlay>,
     pub hotkeys: Option<HotkeysOverlay>,
     pub mcp_profile: Option<String>,
 }

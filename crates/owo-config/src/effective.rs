@@ -19,6 +19,7 @@ use crate::model::{
 };
 use crate::paths::{ConfigFile, discover_config_files_in_dir};
 use crate::schema::parse_and_validate_toml;
+use crate::suites::{SuiteDefinition, resolve_suite};
 
 /// Non-fatal diagnostic emitted when a file fails validation during reload (LKG retained)
 /// or when a deprecated legacy file triggers a migration warning.
@@ -123,6 +124,12 @@ impl EffectiveConfig {
     pub fn harness(&self) -> Option<HarnessConfig> {
         self.component("harness")
     }
+
+    /// Resolves a named workspace suite against `[suites.*]` overrides first, then built-ins.
+    #[must_use]
+    pub fn resolve_suite(&self, slug: &str) -> Option<SuiteDefinition> {
+        resolve_suite(slug, &self.owo.suites)
+    }
 }
 
 /// Applies single-inheritance profile overlays (`extends`) onto `owo.toml` with cycle protection.
@@ -220,6 +227,9 @@ fn resolve_profile_full(
             }
             if let Some(ref model) = d.default_model {
                 defaults.default_model = Some(model.clone());
+            }
+            if let Some(lazy) = d.lazy_start_coupled_driver {
+                defaults.lazy_start_coupled_driver = lazy;
             }
         }
         if let Some(ref h) = overlay.hotkeys {

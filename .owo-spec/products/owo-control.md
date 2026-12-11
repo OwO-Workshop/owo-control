@@ -38,7 +38,7 @@ An à-la-carte package manager and add-on installer backed by `OwO-Workshop/home
 | Surface | OwO Control (`owo` / `owo ui`) | Optional Hub (`owod`) | Unified `owo mcp` | `owo-hw-broker` | `owo-fetch` |
 |---|---|---|---|---|---|
 | **GitHub Repo** | `OwO-Workshop/owo-control` + `owo-spec/{schemas/v1,protocols/owo-ctl/v1,themes,ui-kit}/` | `OwO-Workshop/owo-control` + `owo-spec/protocols/owo-ctl/v1/` | `OwO-Workshop/owo-control` (`crates/owo-mcp`) | `OwO-Workshop/owo-control` (`crates/owo-hw-broker`) | `OwO-Workshop/owo-control` (`crates/owo-fetch`) |
-| **CLI / Binary** | `bin/owo` (sole `$PATH` CLI: `<service> <action>`, `ui`, `config`, `mcp`, `state`, `abilities`, `health`, `run`, `update`, `daemon`, `install`, `uninstall`, `doctor`) | `libexec/owod` (`launchd` socket-activated, optional, off `$PATH`) | `owo mcp` (sole user-facing MCP stdio entry point; subcommand of `bin/owo`) | `libexec/owo-hw-broker` (`launchd` socket-activated, off `$PATH`) | `libexec/owo-fetch` (ephemeral internal helper, off `$PATH`) |
+| **CLI / Binary** | `bin/owo` (sole `$PATH` CLI: `<service> <action>`, `ui`, `open`, `config`, `mcp`, `state`, `abilities`, `health`, `run`, `update`, `daemon`, `install`, `uninstall`, `doctor`) | `libexec/owod` (`launchd` socket-activated, optional, off `$PATH`) | `owo mcp` (sole user-facing MCP stdio entry point; subcommand of `bin/owo`) | `libexec/owo-hw-broker` (`launchd` socket-activated, off `$PATH`) | `libexec/owo-fetch` (ephemeral internal helper, off `$PATH`) |
 | **macOS App & Bundle ID** | CLI + on-demand One Master UI Shell (`owo ui`, zero `.app`) | LaunchAgent (`dev.constdecimalserrno.owod`) | `bin/owo` subcommand (`~2 MB` `arm64`, zero `.app`) | LaunchAgent (`dev.constdecimalserrno.owo-hw-broker`) | App-Sandboxed helper (`dev.constdecimalserrno.owo-fetch`) |
 | **Trust Zone** | Zone B1 (zero network) + Zone B3 (offline verifier) | Zone B1 (zero network) | Zone B1 (zero network) | Zone B1 (zero network) | Zone B2 (`network.client` ONLY, zero TCC) |
 | **Config & Policy** | `~/.config/owo/owo.toml` + open-world `<service_id>.toml` overlays (`0700`/`0600`) | `~/.config/owo/{owo,mcp-policy}.toml` (`0600`) | `~/.config/owo/mcp-policy.toml` (`0600`, opt-in; default `allow`) | `~/.config/owo/hardware.toml` | Allowlisted TLS 1.3 or `--from-file .owo-pkg` |
@@ -54,7 +54,7 @@ An à-la-carte package manager and add-on installer backed by `OwO-Workshop/home
 ### 3-Zone Filesystem & Configuration Split
 
 1. **Zone 1 - Declarative Non-Secret Config (`~/.config/owo/`, dir `0700`, files `0600`):**
-   - `owo.toml` (shared hub: `[theme]` with canonical 9-preset enum from `themes/themes.json`, `[agents.*]`, `[hotkeys]`, `[security]`, `[profiles.*]`).
+   - `owo.toml` (shared hub: `[theme]` with canonical 9-preset enum from `themes/themes.json`, `[defaults]` including `default_coding_agent`, `default_model`, and `lazy_start_coupled_driver`, `[agents.*]`, `[suites.*]`, `[hotkeys]`, `[security]`, `[profiles.*]`).
    - Open-world per-product overlays (`<service_id>.toml`, matching `^[a-z0-9][a-z0-9_-]{0,31}\.toml$`) validated dynamically against each component's signed `config_schema_path` (or `owo-spec/schemas/v1/*.schema.json` for core products). Single-product installations have zero dead config sections, and adding a new product requires zero central schema or registry edits.
    - `mcp-policy.toml` (opt-in permissions layer defaulting to `allow` when absent; optional `immutable_via_mcp = true` lock; fails closed to `deny` if an existing file is malformed, symlinked, or group/world-writable).
    - Zero secrets, zero PII, zero personal dictation dictionaries or snippets.
@@ -173,16 +173,20 @@ Normative visual design: [Figma Page 07 — OwO Control](https://www.figma.com/d
 - **Embedded chrome (`html[data-owo-embedded="true"]`):** Hides `.owo-topbar`, collapses `.owo-sidebar` into a single `32px` inline tab strip (`--owo-subnav-height: 32px`), and inherits host theme CSS variables with zero per-app chrome overrides and zero MCP visual overrides.
 - **Locked 6-Tab Layout (`Overview · Config · Approvals · Install · Setup · Console`):**
   1. **`Overview`** — Fleet health, live `StateTable` 6-state badges, and quick deep-links.
-  2. **`Config`** — Canonical home for the **live 9-theme picker**, **100% customizable color slots** (`theme.color_overrides` across all 24 tokens in `themes/themes.json` + `theme.ambient_preset` across 6 Vector Ambient presets), and the canonical **`[defaults]`** section (**`default_coding_agent`** / command and **`default_model`** inherited by both Global OwO Helper and coupled Browser Drivers).
+  2. **`Config`** — Canonical home for the **live 9-theme picker**, **100% customizable color slots** (`theme.color_overrides` across all 24 tokens in `themes/themes.json` + `theme.ambient_preset` across 6 Vector Ambient presets), and the canonical **`[defaults]`** section (**`default_coding_agent`** / command, **`default_model`**, and **`lazy_start_coupled_driver`** default `true` inherited by Global OwO Helper and coupled Browser Drivers).
   3. **`Approvals`** — **Sole central Pillar 5 Micro-Approval queue** across all OwO products (including `OwO Maker`, `OwO Print`, `OwO Room`, `OwO Hardware`, and `owo update`); individual product UIs do not duplicate approval tabs.
   4. **`Install`** — Modular à-la-carte product installer, fleet updates, and air-gap `.owo-pkg` import.
   5. **`Setup`** — First-run self-healing checks, `owod` daemon status, and shell/MCP integration status.
   6. **`Console`** — Live `RULE-036`-redacted `owo-ctl/v1` Command I/O Stream + toggleable Interactive Send mode.
 
-### Mux Webview Sessions
+### Mux Webview Sessions, Quick-Open (`owo open`) & Multi-Tool Suites
 - **Sessions, not overlays:** Inside `OwO Mux`, each opened surface is a **webview session**: a sidebar session like any other (folders, title, Buddy), several open at once, persisted in `sessions.json`.
 - **Never takes over:** Opening a surface creates the webview session for that `<surface>[/<path>]`, or focuses it if it already exists. A surface is never rendered as a Center Stage override on top of another session.
 - **`Cmd+,` is Mux-only:** `Cmd+,` inside `OwO Mux` opens `owo ui mux` as a webview session. It is not a line-wide shortcut (other products are headless).
+- **Quick-Open & Suites (`owo open <tool|suite>`):**
+  - `owo open <tool>` routes to `owo ui <tool>` (opening or focusing that product's Mux webview session, or loopback browser tab when Mux is not running).
+  - `owo open <suite>` resolves `<suite>` against `~/.config/owo/owo.toml` `[suites.<slug>]` or the built-in default suites — **`game`** (`["terminal","pixel","engine"]`), **`hardware`** (`["terminal","hardware","maker","print"]`), and **`print`** (`["terminal","print"]`) — and dispatches **`mux.open_suite`** (`owo_mux_open_suite`) to spawn or focus the grouped sessions in one sidebar folder.
+  - **Lazy coupled driver (`defaults.lazy_start_coupled_driver = true`):** Unified Browser sessions opened individually or inside a suite defer starting a coupled Agent Terminal until first interaction or explicit activation, and bind to the suite folder's active Terminal PTY when one is already present.
 
 ---
 
@@ -196,7 +200,7 @@ Per [`CHARTER.md`](../CHARTER.md) Pillar 2 & Pillar 5, **`owo`** is the **single
   - `owo <service> --help` (or `-h`) lists all discovered actions for `<service>` with their `CommandSpec.description`, `risk_tier`, and approval indicator.
   - `owo <service> <action> --help` renders the action's `description`, generated `--kebab-case` flags derived from `CommandSpec.input_schema` (type, required/optional, default, enum values, property description), and global dispatch flags (`--args`, `--json`, `--approval-token`, `--timeout-ms`, `--no-start`).
 - **Explicit/scriptable alias:** `owo run <service>.<action> [--args '<json>'] [--approval-token <apr_...>] [--timeout-ms <n>] [--json]` is permanently retained for scripts and automation that prefer raw JSON payloads over flag parsing.
-- **Built-in subcommand precedence:** Built-in `owo` subcommands (`ui`, `config`, `mcp`, `state`, `abilities`, `health`, `run`, `update`, `daemon`, `install`, `uninstall`, `doctor`) take precedence over dynamic `<service>` names; no product `service_id` may collide with a built-in subcommand.
+- **Built-in subcommand precedence:** Built-in `owo` subcommands (`ui`, `open`, `config`, `mcp`, `state`, `abilities`, `health`, `run`, `update`, `daemon`, `install`, `uninstall`, `doctor`) take precedence over dynamic `<service>` names; no product `service_id` may collide with a built-in subcommand.
 
 ### Deterministic Flag Mapping (`CommandSpec.input_schema`, Draft 2020-12)
 When translating CLI flags into the JSON object sent in `command.invoke.params.arguments`, `owo` MUST apply these deterministic, fail-closed rules:

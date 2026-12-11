@@ -14,6 +14,7 @@ pub mod paths;
 pub mod schema;
 pub mod secrets;
 pub mod sha256;
+pub mod suites;
 pub mod watcher;
 
 pub use edit::{
@@ -47,17 +48,16 @@ pub use manifest::{
     verify_codesign_strict, verify_manifest_dir_safe,
 };
 pub use model::{
-    ActionDecision, AgentProfile, DefaultsConfig, HardwareConfig, HarnessConfig,
-    HarnessWorkspaceConfig, HotkeysConfig, LoggingConfig, MacroAction, MacrosConfig,
-    MacrosSettings, MakerBlenderConfig, MakerConfig, MakerDfmConfig, MakerEcadConfig,
-    MakerMcadConfig, McpAuditPolicy, McpControlServicePolicy, McpGenericServicePolicy,
-    McpHardwareServicePolicy, McpHarnessServicePolicy, McpMacrosServicePolicy,
-    McpMakerServicePolicy, McpMuxServicePolicy, McpPolicyConfig, McpPrintServicePolicy,
-    McpProfilePolicy, McpReadOnlyServicePolicy, McpServicesPolicy, McpSpeakServicePolicy,
-    MuxAppPreset, MuxApps, MuxConfig, OwoConfig, PolicyTier, PrintConfig, PrintDaemonConfig,
-    PrintMuxBridgeConfig, PrintPrinterProfile, PrintSafetyConfig, PrintSlicerConfig,
-    ProfileOverlay, SecurityConfig, SpeakConfig, ThemeConfig, UpdatesConfig, validate_mux_app_id,
-    validate_mux_app_preset,
+    ActionDecision, AgentProfile, HardwareConfig, HarnessConfig, HarnessWorkspaceConfig,
+    HotkeysConfig, LoggingConfig, MacroAction, MacrosConfig, MacrosSettings, MakerBlenderConfig,
+    MakerConfig, MakerDfmConfig, MakerEcadConfig, MakerMcadConfig, McpAuditPolicy,
+    McpControlServicePolicy, McpGenericServicePolicy, McpHardwareServicePolicy,
+    McpHarnessServicePolicy, McpMacrosServicePolicy, McpMakerServicePolicy, McpMuxServicePolicy,
+    McpPolicyConfig, McpPrintServicePolicy, McpProfilePolicy, McpReadOnlyServicePolicy,
+    McpServicesPolicy, McpSpeakServicePolicy, MuxAppPreset, MuxApps, MuxConfig, OwoConfig,
+    PolicyTier, PrintConfig, PrintDaemonConfig, PrintMuxBridgeConfig, PrintPrinterProfile,
+    PrintSafetyConfig, PrintSlicerConfig, ProfileOverlay, SecurityConfig, SpeakConfig, ThemeConfig,
+    UpdatesConfig, validate_mux_app_id, validate_mux_app_preset,
 };
 pub use paths::{
     ConfigFile, CoreConfigFile, default_app_support_dir, default_config_dir, default_log_dir,
@@ -71,4 +71,8 @@ pub use schema::{
 };
 pub use secrets::{detect_secret_in_str, scan_json_for_secrets, scan_raw_text_for_secrets};
 pub use sha256::{Sha256, constant_time_eq, encode_hex_lower, sha256_hex};
+pub use suites::{
+    BUILTIN_SUITES, DefaultsConfig, DefaultsOverlay, SuiteDefinition, builtin_suite_definition,
+    effective_suites, is_valid_suite_slug, resolve_suite, validate_suite_workspace,
+};
 pub use watcher::ConfigWatcher;

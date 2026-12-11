@@ -288,6 +288,14 @@ pub(super) fn builtin_control_tools(tier: PolicyTier) -> Vec<ResolvedTool> {
         ),
     ));
     tools.push(ctrl_tool(
+        "open_suite",
+        tier,
+        "Launch a built-in (game|hardware|print) or user-defined [suites.<slug>] multi-tool workspace suite in OwO Mux via owod mux.open_suite (or return standalone CLI fallback metadata).",
+        parse_schema(
+            r#"{"type":"object","properties":{"suite":{"type":"string"},"workspace":{"type":["string","null"]},"dry_run":{"type":"boolean"}},"required":["suite"],"additionalProperties":false}"#,
+        ),
+    ));
+    tools.push(ctrl_tool(
         "check_updates",
         tier,
         "Check available updates for OwO components (read-only; offline dry-run unless online=true).",
