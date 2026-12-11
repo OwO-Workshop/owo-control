@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use owo_cli::config_cmd::run_config_command;
 use owo_cli::ctl_client::{OwodClientConfig, spec_version};
-use owo_cli::daemon::run_daemon_command;
+use owo_cli::daemon::{maybe_auto_bootstrap_owod, run_daemon_command};
 use owo_cli::discovery::default_app_search_dirs;
 use owo_cli::doctor::run_doctor_command;
 use owo_cli::install::{InstallPaths, RealSystemOps, run_install_command, run_uninstall_command};
@@ -44,7 +44,7 @@ Usage:\n\
   owo abilities [--service <id>] [--offline] [--json]\n\
   owo health [--service <id>] [--probe-live] [--json]\n\
   owo run <service>.<command> [--args '<json>'] [--approval-token <apr_...>] [--timeout-ms <n>] [--json]\n\
-  owo daemon <install|uninstall|status|restart|drain> [options...]\n\
+  owo daemon <install|ensure|uninstall|status|restart|drain> [options...]\n\
   owo monitor [args...]\n\
   owo state <get|list|watch|query> [args...]\n\
   owo logs [--service <id>...] [--level <lvl>] [--since <dur>] [--limit <n>] [--follow] [--json]\n\
@@ -88,6 +88,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "status" => {
+            let _ = maybe_auto_bootstrap_owod();
             let as_json = rest.iter().any(|a| a == "--json");
             let config_dir = default_config_dir().map_err(|e| e.to_string())?;
             let runtime_dir = default_app_support_dir().map_err(|e| e.to_string())?;
@@ -108,6 +109,12 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "ui" => {
+            if !rest
+                .iter()
+                .any(|a| matches!(a.as_str(), "-h" | "--help" | "help"))
+            {
+                let _ = maybe_auto_bootstrap_owod();
+            }
             let config_dir = default_config_dir().map_err(|e| e.to_string())?;
             let runtime_dir = default_app_support_dir().map_err(|e| e.to_string())?;
             run_ui_command(&config_dir, &runtime_dir, &default_app_search_dirs(), rest)
@@ -189,6 +196,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "run" => {
+            let _ = maybe_auto_bootstrap_owod();
             let ctx = default_one_cli_context()?;
             let out = run_invoke_command(&ctx, rest)?;
             print!("{out}");
@@ -284,6 +292,7 @@ fn run_mcp_subcommand(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    let _ = maybe_auto_bootstrap_owod();
     let config_dir = default_config_dir().map_err(|e| e.to_string())?;
     let runtime_dir = default_app_support_dir().map_err(|e| e.to_string())?;
     let gateway = McpGateway::new(McpOptions {

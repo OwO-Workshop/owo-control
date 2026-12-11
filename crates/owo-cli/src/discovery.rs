@@ -10,7 +10,10 @@ use owo_config::{
     open_secure_read, read_secure_string, register_manifest_schemas, resolve_owo_home_env,
     validate_no_traversal,
 };
-use owo_ipc::{HealthResult, PingResult, RpcClient, verify_socket_file};
+use owo_ipc::{
+    HealthResult, PingResult, RpcClient, connect_verified, read_frame, verify_socket_file,
+    write_frame,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -458,9 +461,35 @@ pub fn probe_socket(service: &str, socket_path: &Path, source: &str) -> SocketPr
         Ok(mut client) => {
             let peer_uid = Some(client.peer().uid);
             let peer_pid = client.peer().pid;
-            let ping = client.ping().ok();
+            let pid_u32 = peer_pid.and_then(|p| u32::try_from(p).ok()).unwrap_or(0);
+            let ping = match client.call("ping", serde_json::Value::Object(serde_json::Map::new()))
+            {
+                Ok(val) => serde_json::from_value::<PingResult>(val.clone())
+                    .ok()
+                    .or_else(|| {
+                        // Standard JSON-RPC 2.0 / MCP `ping` (e.g. OwO Mux) replies with `{}`.
+                        val.is_object().then(|| PingResult {
+                            ok: true,
+                            service: service.to_string(),
+                            version: val
+                                .get("version")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            pid: pid_u32,
+                        })
+                    }),
+                Err(_) => None,
+            };
             let health = client.health().ok();
-            let reachable = ping.as_ref().is_some_and(|p| p.ok) || health.is_some();
+            let mut reachable = ping.as_ref().is_some_and(|p| p.ok) || health.is_some();
+            let mut final_ping = ping;
+            if !reachable
+                && let Some(status_ping) = probe_legacy_op_status(service, socket_path, pid_u32)
+            {
+                reachable = true;
+                final_ping = Some(status_ping);
+            }
             SocketProbe {
                 service: service.to_string(),
                 socket_path: socket_path.to_path_buf(),
@@ -470,7 +499,7 @@ pub fn probe_socket(service: &str, socket_path: &Path, source: &str) -> SocketPr
                 reachable,
                 peer_uid,
                 peer_pid,
-                ping,
+                ping: final_ping,
                 health,
                 error: None,
             }
@@ -489,6 +518,39 @@ pub fn probe_socket(service: &str, socket_path: &Path, source: &str) -> SocketPr
             error: Some(err.to_string()),
         },
     }
+}
+
+/// Probes services speaking the NDJSON `{"op":"status"}` protocol (e.g. `OwO Speak` `control.sock`)
+/// over a fresh peer-verified `0600` `AF_UNIX` connection.
+fn probe_legacy_op_status(
+    service: &str,
+    socket_path: &Path,
+    fallback_pid: u32,
+) -> Option<PingResult> {
+    let (stream, peer) = connect_verified(socket_path, SOCKET_PROBE_TIMEOUT).ok()?;
+    let mut writer = stream.try_clone().ok()?;
+    let mut reader = std::io::BufReader::new(stream);
+    write_frame(&mut writer, &serde_json::json!({ "op": "status" })).ok()?;
+    let resp: serde_json::Value = read_frame(&mut reader).ok()??;
+    if resp.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        return None;
+    }
+    let version = resp
+        .get("data")
+        .and_then(|d| d.get("version"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let pid = peer
+        .pid
+        .and_then(|p| u32::try_from(p).ok())
+        .unwrap_or(fallback_pid);
+    Some(PingResult {
+        ok: true,
+        service: service.to_string(),
+        version,
+        pid,
+    })
 }
 
 /// Runs full OS-native discovery across apps, `$OWO_HOME`, and live `0600` sockets.
@@ -674,5 +736,144 @@ pub fn is_hard_denied_with_safety(
         }
         "config" | "harness" => false,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use owo_ipc::UnixIpcListener;
+    use std::io::BufReader;
+    use std::thread;
+
+    fn short_sock_dir(tag: &str) -> Result<PathBuf, String> {
+        let base = owo_ctl::darwin_user_temp_dir().unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("od-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        owo_ctl::ensure_socket_dir(&dir).map_err(|e| e.to_string())?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn probe_socket_accepts_mux_empty_jsonrpc_ping_reply() -> Result<(), String> {
+        let dir = short_sock_dir("mux")?;
+        let sock = dir.join("control.sock");
+        let listener = UnixIpcListener::bind(&sock).map_err(|e| e.to_string())?;
+
+        let server = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept_verified()
+                && let Ok(mut writer) = stream.try_clone()
+            {
+                let mut reader = BufReader::new(stream);
+                if let Ok(Some(req)) = read_frame::<_, serde_json::Value>(&mut reader) {
+                    let id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+                    let _ = write_frame(
+                        &mut writer,
+                        &serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    );
+                }
+            }
+        });
+
+        let probe = probe_socket("mux", &sock, "test");
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(probe.exists);
+        assert!(probe.permissions_ok);
+        assert!(
+            probe.reachable,
+            "Mux empty JSON-RPC ping result must be live"
+        );
+        assert!(probe.ping.as_ref().is_some_and(|p| p.ok));
+        Ok(())
+    }
+
+    #[test]
+    fn probe_socket_accepts_speak_op_status_reply() -> Result<(), String> {
+        let dir = short_sock_dir("spk")?;
+        let sock = dir.join("control.sock");
+        let listener = UnixIpcListener::bind(&sock).map_err(|e| e.to_string())?;
+
+        let server = thread::spawn(move || {
+            // Serve 2 connections: first rejects JSON-RPC ping, second accepts {"op":"status"}.
+            for _ in 0..2 {
+                if let Ok((stream, _)) = listener.accept_verified()
+                    && let Ok(mut writer) = stream.try_clone()
+                {
+                    let mut reader = BufReader::new(stream);
+                    if let Ok(Some(req)) = read_frame::<_, serde_json::Value>(&mut reader) {
+                        if req.get("op").and_then(serde_json::Value::as_str) == Some("status") {
+                            let _ = write_frame(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "ok": true,
+                                    "data": { "version": "0.2.0", "encrypted": true }
+                                }),
+                            );
+                        } else {
+                            let _ = write_frame(
+                                &mut writer,
+                                &serde_json::json!({
+                                    "ok": false,
+                                    "error": { "code": "invalid_request", "message": "expected op" }
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+        });
+
+        let probe = probe_socket("speak", &sock, "test");
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(probe.exists);
+        assert!(probe.permissions_ok);
+        assert!(
+            probe.reachable,
+            "Speak op:status ok:true reply must be live"
+        );
+        assert_eq!(
+            probe.ping.as_ref().map(|p| p.version.as_str()),
+            Some("0.2.0")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn probe_socket_marks_error_only_server_unreachable() -> Result<(), String> {
+        let dir = short_sock_dir("err")?;
+        let sock = dir.join("control.sock");
+        let listener = UnixIpcListener::bind(&sock).map_err(|e| e.to_string())?;
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((stream, _)) = listener.accept_verified()
+                    && let Ok(mut writer) = stream.try_clone()
+                {
+                    let mut reader = BufReader::new(stream);
+                    if let Ok(Some(_)) = read_frame::<_, serde_json::Value>(&mut reader) {
+                        let _ = write_frame(
+                            &mut writer,
+                            &serde_json::json!({
+                                "ok": false,
+                                "error": { "code": "internal", "message": "not ready" }
+                            }),
+                        );
+                    }
+                }
+            }
+        });
+
+        let probe = probe_socket("broken", &sock, "test");
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(probe.exists);
+        assert!(probe.permissions_ok);
+        assert!(!probe.reachable);
+        Ok(())
     }
 }

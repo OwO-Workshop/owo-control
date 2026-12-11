@@ -25,6 +25,119 @@ use crate::ctl_client::{
 /// Canonical macOS LaunchAgent label for `owod`.
 pub const OWOD_LAUNCH_AGENT_LABEL: &str = "dev.constdecimalserrno.owod";
 
+/// Environment variable disabling automatic on-demand `owod` LaunchAgent bootstrapping
+/// (e.g. in isolated test sandboxes).
+pub const ENV_DISABLE_AUTO_BOOTSTRAP: &str = "OWO_DISABLE_AUTO_BOOTSTRAP";
+
+/// Result of an idempotent on-demand `owod` LaunchAgent auto-bootstrap attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoBootstrapOutcome {
+    /// `owod.sock` is already present on disk.
+    AlreadyPresent,
+    /// Skipped by guard (`OWO_DISABLE_AUTO_BOOTSTRAP`, custom `OWO_RUNTIME_DIR`/`OWO_CTL_SOCK`).
+    Skipped(&'static str),
+    /// `owod` binary was not found in any trusted `libexec/` directory.
+    BinaryNotFound,
+    /// `dev.constdecimalserrno.owod.plist` was installed and bootstrapped with `launchctl`.
+    Bootstrapped(PathBuf),
+    /// Best-effort bootstrap failed (caller degrades cleanly to Pillar 1 standalone mode).
+    Failed(String),
+}
+
+/// Pure guard deciding whether CLI/app startup should auto-bootstrap the `owod` LaunchAgent.
+///
+/// Returns `false` when `owod.sock` already exists, when `OWO_DISABLE_AUTO_BOOTSTRAP` is truthy
+/// (`1`, `true`, `yes`), or when `OWO_RUNTIME_DIR` / `OWO_CTL_SOCK` overrides the default host
+/// runtime path (protecting test sandboxes from mutating `~/Library/LaunchAgents`).
+#[must_use]
+pub fn should_auto_bootstrap_owod(
+    owod_sock_exists: bool,
+    disable_env: Option<&str>,
+    custom_runtime_dir_env: bool,
+    custom_ctl_sock_env: bool,
+) -> bool {
+    if owod_sock_exists || custom_runtime_dir_env || custom_ctl_sock_env {
+        return false;
+    }
+    if let Some(raw) = disable_env {
+        let trimmed = raw.trim();
+        if trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("yes")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Testable idempotent on-demand `owod` LaunchAgent auto-bootstrapper.
+pub fn maybe_auto_bootstrap_owod_with(
+    paths: &DaemonPaths,
+    libexec_dirs: &[PathBuf],
+    uid: u32,
+    disable_env: Option<&str>,
+    custom_runtime_dir_env: bool,
+    custom_ctl_sock_env: bool,
+    runner: &dyn LaunchctlRunner,
+) -> AutoBootstrapOutcome {
+    if fs::symlink_metadata(&paths.owod_socket).is_ok() {
+        return AutoBootstrapOutcome::AlreadyPresent;
+    }
+    if !should_auto_bootstrap_owod(
+        false,
+        disable_env,
+        custom_runtime_dir_env,
+        custom_ctl_sock_env,
+    ) {
+        let reason = if custom_runtime_dir_env || custom_ctl_sock_env {
+            "custom runtime/socket env override"
+        } else {
+            "disabled by OWO_DISABLE_AUTO_BOOTSTRAP"
+        };
+        return AutoBootstrapOutcome::Skipped(reason);
+    }
+    let Some(bin) = resolve_libexec_binary("owod", libexec_dirs) else {
+        return AutoBootstrapOutcome::BinaryNotFound;
+    };
+    match daemon_install(paths, &bin, uid, false, runner) {
+        Ok(_) => AutoBootstrapOutcome::Bootstrapped(bin),
+        Err(err) => AutoBootstrapOutcome::Failed(err),
+    }
+}
+
+/// Idempotently bootstraps `dev.constdecimalserrno.owod.plist` when `owod.sock` is absent
+/// and `libexec/owod` is installed (skipping test sandboxes with `OWO_DISABLE_AUTO_BOOTSTRAP=1`
+/// or custom `OWO_RUNTIME_DIR` / `OWO_CTL_SOCK`).
+#[must_use]
+pub fn maybe_auto_bootstrap_owod() -> AutoBootstrapOutcome {
+    let Ok(paths) = DaemonPaths::from_env() else {
+        return AutoBootstrapOutcome::Skipped("HOME unavailable");
+    };
+    let disable_env = std::env::var(ENV_DISABLE_AUTO_BOOTSTRAP).ok();
+    let custom_runtime = std::env::var_os("OWO_RUNTIME_DIR").is_some_and(|v| !v.is_empty());
+    let custom_sock = std::env::var_os("OWO_CTL_SOCK").is_some_and(|v| !v.is_empty());
+    let outcome = maybe_auto_bootstrap_owod_with(
+        &paths,
+        &default_libexec_search_dirs(),
+        current_uid(),
+        disable_env.as_deref(),
+        custom_runtime,
+        custom_sock,
+        &SystemLaunchctlRunner,
+    );
+    if matches!(outcome, AutoBootstrapOutcome::Bootstrapped(_)) {
+        // Give launchd up to 250ms to create the SockPathName socket before first connect.
+        for _ in 0..10 {
+            if fs::symlink_metadata(&paths.owod_socket).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    outcome
+}
+
 /// Canonical `ui.sock` filename alongside `owod.sock`.
 pub const DEFAULT_UI_SOCKET_NAME: &str = "ui.sock";
 
@@ -765,7 +878,7 @@ pub fn render_daemon_action_text(report: &DaemonActionReport) -> String {
 /// Usage text for `owo daemon`.
 #[must_use]
 pub fn daemon_usage() -> &'static str {
-    "Usage:\n  owo daemon install [--dry-run] [--bin <path>] [--json]\n  owo daemon uninstall [--dry-run] [--json]\n  owo daemon status [--json]\n  owo daemon drain [--deadline-ms <ms>] [--json]\n  owo daemon restart [--deadline-ms <ms>] [--json]\n"
+    "Usage:\n  owo daemon install [--dry-run] [--bin <path>] [--json]\n  owo daemon ensure [--json]\n  owo daemon uninstall [--dry-run] [--json]\n  owo daemon status [--json]\n  owo daemon drain [--deadline-ms <ms>] [--json]\n  owo daemon restart [--deadline-ms <ms>] [--json]\n"
 }
 
 /// CLI entrypoint for `owo daemon`.
@@ -875,6 +988,47 @@ pub fn run_daemon_command_with(
                 )?,
             };
             daemon_install(paths, &bin, uid, dry_run, runner)?
+        }
+        "ensure" => {
+            let disable_env = std::env::var(ENV_DISABLE_AUTO_BOOTSTRAP).ok();
+            match maybe_auto_bootstrap_owod_with(
+                paths,
+                libexec_dirs,
+                uid,
+                disable_env.as_deref(),
+                false,
+                false,
+                runner,
+            ) {
+                AutoBootstrapOutcome::AlreadyPresent => DaemonActionReport::new(
+                    "ensure",
+                    "already_present",
+                    false,
+                    paths,
+                    None,
+                    "owod.sock already present".into(),
+                ),
+                AutoBootstrapOutcome::Skipped(reason) => {
+                    DaemonActionReport::new("ensure", "skipped", false, paths, None, reason.into())
+                }
+                AutoBootstrapOutcome::BinaryNotFound => DaemonActionReport::new(
+                    "ensure",
+                    "not_installed",
+                    false,
+                    paths,
+                    None,
+                    "owod binary not found in trusted libexec/ directories".into(),
+                ),
+                AutoBootstrapOutcome::Bootstrapped(bin) => DaemonActionReport::new(
+                    "ensure",
+                    "bootstrapped",
+                    false,
+                    paths,
+                    Some(bin),
+                    "LaunchAgent installed and bootstrapped on demand".into(),
+                ),
+                AutoBootstrapOutcome::Failed(err) => return Err(err),
+            }
         }
         "uninstall" => daemon_uninstall(paths, ctl_cfg, uid, dry_run, runner)?,
         "drain" => daemon_drain(paths, ctl_cfg, deadline)?,
@@ -1066,6 +1220,121 @@ mod tests {
         assert_eq!(resolve_libexec_binary("owo-fetch", &filtered_dirs), None);
 
         let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_bootstrap_guard_respects_socket_and_sandbox_env_vars() {
+        assert!(should_auto_bootstrap_owod(false, None, false, false));
+        assert!(should_auto_bootstrap_owod(false, Some("0"), false, false));
+        assert!(!should_auto_bootstrap_owod(true, None, false, false));
+        assert!(!should_auto_bootstrap_owod(false, Some("1"), false, false));
+        assert!(!should_auto_bootstrap_owod(
+            false,
+            Some("true"),
+            false,
+            false
+        ));
+        assert!(!should_auto_bootstrap_owod(
+            false,
+            Some("YES"),
+            false,
+            false
+        ));
+        assert!(!should_auto_bootstrap_owod(false, None, true, false));
+        assert!(!should_auto_bootstrap_owod(false, None, false, true));
+    }
+
+    #[test]
+    fn maybe_auto_bootstrap_owod_installs_when_absent_and_is_idempotent() -> Result<(), String> {
+        let home = temp_home("autoboot");
+        let rt = home.join("rt");
+        let libexec = home.join("libexec");
+        fs::create_dir_all(&libexec).map_err(|e| e.to_string())?;
+        let fake_owod = libexec.join("owod");
+        fs::write(&fake_owod, "#!/bin/sh\n").map_err(|e| e.to_string())?;
+
+        let paths = DaemonPaths::resolve_with(None, Some(&rt), &home, Some(&home))?;
+        let runner = MockLaunchctl::new();
+
+        // Guard blocks bootstrap when OWO_DISABLE_AUTO_BOOTSTRAP=1 or custom runtime env is set.
+        assert!(matches!(
+            maybe_auto_bootstrap_owod_with(
+                &paths,
+                std::slice::from_ref(&libexec),
+                501,
+                Some("1"),
+                false,
+                false,
+                &runner
+            ),
+            AutoBootstrapOutcome::Skipped(_)
+        ));
+        assert!(matches!(
+            maybe_auto_bootstrap_owod_with(
+                &paths,
+                std::slice::from_ref(&libexec),
+                501,
+                None,
+                true,
+                false,
+                &runner
+            ),
+            AutoBootstrapOutcome::Skipped(_)
+        ));
+        assert!(runner.calls.borrow().is_empty());
+
+        // Missing binary degrades cleanly to BinaryNotFound.
+        assert_eq!(
+            maybe_auto_bootstrap_owod_with(&paths, &[], 501, None, false, false, &runner),
+            AutoBootstrapOutcome::BinaryNotFound
+        );
+
+        // Absent owod.sock + installed binary -> bootstraps plist via launchctl.
+        assert_eq!(
+            maybe_auto_bootstrap_owod_with(
+                &paths,
+                std::slice::from_ref(&libexec),
+                501,
+                None,
+                false,
+                false,
+                &runner
+            ),
+            AutoBootstrapOutcome::Bootstrapped(fake_owod.clone())
+        );
+        assert!(paths.plist_path.is_file());
+        assert_eq!(runner.calls.borrow().len(), 2);
+
+        // Once owod.sock exists, subsequent calls are a fast no-op (AlreadyPresent).
+        fs::write(&paths.owod_socket, b"").map_err(|e| e.to_string())?;
+        assert_eq!(
+            maybe_auto_bootstrap_owod_with(
+                &paths,
+                std::slice::from_ref(&libexec),
+                501,
+                None,
+                false,
+                false,
+                &runner
+            ),
+            AutoBootstrapOutcome::AlreadyPresent
+        );
+        assert_eq!(runner.calls.borrow().len(), 2);
+
+        // `owo daemon ensure --json` reports already_present when owod.sock exists.
+        let cfg = OwodClientConfig::for_socket(paths.owod_socket.clone());
+        let json_out = run_daemon_command_with(
+            &["ensure".to_string(), "--json".to_string()],
+            &paths,
+            &cfg,
+            501,
+            std::slice::from_ref(&libexec),
+            &runner,
+        )?;
+        assert!(json_out.contains("\"status\": \"already_present\""));
+
+        let _ = fs::remove_dir_all(&home);
         Ok(())
     }
 }
