@@ -1,11 +1,11 @@
-//! Version-pinned, SHA-256 integrity-verified loader for mounted component
-//! static WebView UI bundles (including `owo-hardware`).
+//! SHA-256 integrity-verified loader for mounted component static WebView UI bundles
+//! (including `owo-hardware`).
 //!
 //! Security invariants (fail-closed):
 //! - Refuses symlinks (`O_NOFOLLOW` + `symlink_metadata` on every path component)
 //!   and world-writable files/directories.
-//! - Verifies `bundle-manifest.json` (`schemaVersion == 1`, `surface == "hardware"`,
-//!   pinned `version == "0.1.0"`, `entry == "index.html"`).
+//! - Verifies `bundle-manifest.json` (`schemaVersion == 1`, `surface` match, valid SemVer
+//!   `version`, `entry == "index.html"`).
 //! - Verifies exact byte length and FIPS 180-4 SHA-256 digest for every listed file
 //!   before serving a single byte.
 //! - Zero network, zero `unsafe`, zero `.unwrap()` / `.expect()` / `panic!()`.
@@ -18,18 +18,16 @@ use std::path::{Component, Path, PathBuf};
 
 pub use owo_config::sha256_hex;
 use owo_config::{
-    DiscoveredManifest, ManifestSourceKind, constant_time_eq, current_euid, validate_no_traversal,
+    DiscoveredManifest, ManifestSourceKind, constant_time_eq, current_euid,
+    share_manifest_install_prefix, validate_no_traversal,
 };
 use owo_ctl::is_valid_sha256_hex;
 use serde::Deserialize;
 
 use crate::ui_assets::{normalize_theme_preset, theme_color_scheme};
 
-/// Pinned `bundle-manifest.json` schema version produced by `owo-hardware`.
+/// Pinned `bundle-manifest.json` schema version produced by `owo-hardware` and mounted UI bundles.
 pub const PINNED_HARDWARE_BUNDLE_SCHEMA_VERSION: u64 = 1;
-
-/// Pinned `owo-hardware` UI bundle version (`owo-hardware/host/web/package.json`).
-pub const PINNED_HARDWARE_BUNDLE_VERSION: &str = "0.1.0";
 
 /// Optional environment variable overriding `owo-hardware` UI bundle discovery.
 pub const HARDWARE_BUNDLE_DIR_ENV: &str = "OWO_HARDWARE_BUNDLE_DIR";
@@ -211,6 +209,20 @@ fn resolve_manifest_bundle_dir(discovered: &DiscoveredManifest) -> Result<Option
         return Ok(Some(verified));
     }
 
+    if discovered.source_kind == ManifestSourceKind::ShareDir
+        && let Some(prefix) = share_manifest_install_prefix(&discovered.root_dir)
+    {
+        let prefix_joined = prefix.join(path);
+        match fs::symlink_metadata(&prefix_joined) {
+            Ok(_) => {
+                let verified = verify_bundle_dir_chain(&prefix, path)?;
+                return Ok(Some(verified));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("failed to stat bundle_dir: {err}")),
+        }
+    }
+
     let joined = discovered.root_dir.join(path);
     match fs::symlink_metadata(&joined) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -228,7 +240,6 @@ pub fn resolve_surface_bundle_from_manifests(
     surface: &str,
     manifests: &[DiscoveredManifest],
 ) -> HardwareBundleLoad {
-    let pinned_version = (surface == "hardware").then_some(PINNED_HARDWARE_BUNDLE_VERSION);
     for discovered in manifests {
         let Some(ref ui) = discovered.manifest.ui_surface else {
             continue;
@@ -241,11 +252,57 @@ pub fn resolve_surface_bundle_from_manifests(
             Ok(None) => continue,
             Err(reason) => return HardwareBundleLoad::Invalid(reason),
         };
-        match load_surface_bundle_from_dir(&dir, surface, pinned_version) {
+        match load_surface_bundle_from_dir(&dir, surface, None) {
             HardwareBundleLoad::Missing => continue,
             outcome => return outcome,
         }
     }
+    HardwareBundleLoad::Missing
+}
+
+/// Resolves and verifies a mounted UI bundle for any `surface` from discovered component
+/// manifests (`ui_surface.bundle_dir`), `<runtime_dir>/bundles/<surface>`,
+/// `<config_dir>/bundles/<surface>`, or (for `hardware`) `OWO_HARDWARE_BUNDLE_DIR` and
+/// Homebrew share directories.
+#[must_use]
+pub fn resolve_surface_bundle_with_manifests(
+    surface: &str,
+    config_dir: &Path,
+    runtime_dir: &Path,
+    manifests: &[DiscoveredManifest],
+) -> HardwareBundleLoad {
+    if surface == "hardware"
+        && let Some(override_dir) =
+            std::env::var_os(HARDWARE_BUNDLE_DIR_ENV).filter(|v| !v.is_empty())
+    {
+        return load_hardware_bundle_from_dir(Path::new(&override_dir));
+    }
+
+    match resolve_surface_bundle_from_manifests(surface, manifests) {
+        HardwareBundleLoad::Missing => {}
+        outcome => return outcome,
+    }
+
+    let mut candidates = vec![
+        runtime_dir.join("bundles").join(surface),
+        config_dir.join("bundles").join(surface),
+    ];
+    if surface == "hardware" {
+        candidates.push(PathBuf::from(
+            "/opt/homebrew/share/owo-hardware/hardware-studio",
+        ));
+        candidates.push(PathBuf::from(
+            "/usr/local/share/owo-hardware/hardware-studio",
+        ));
+    }
+
+    for dir in candidates {
+        match load_surface_bundle_from_dir(&dir, surface, None) {
+            HardwareBundleLoad::Missing => continue,
+            outcome => return outcome,
+        }
+    }
+
     HardwareBundleLoad::Missing
 }
 
@@ -257,37 +314,13 @@ pub fn resolve_hardware_bundle_with_manifests(
     runtime_dir: &Path,
     manifests: &[DiscoveredManifest],
 ) -> HardwareBundleLoad {
-    if let Some(override_dir) = std::env::var_os(HARDWARE_BUNDLE_DIR_ENV).filter(|v| !v.is_empty())
-    {
-        return load_hardware_bundle_from_dir(Path::new(&override_dir));
-    }
-
-    match resolve_surface_bundle_from_manifests("hardware", manifests) {
-        HardwareBundleLoad::Missing => {}
-        outcome => return outcome,
-    }
-
-    let candidates = [
-        runtime_dir.join("bundles").join("hardware"),
-        config_dir.join("bundles").join("hardware"),
-        PathBuf::from("/opt/homebrew/share/owo-hardware/hardware-studio"),
-        PathBuf::from("/usr/local/share/owo-hardware/hardware-studio"),
-    ];
-
-    for dir in candidates {
-        match load_hardware_bundle_from_dir(&dir) {
-            HardwareBundleLoad::Missing => continue,
-            outcome => return outcome,
-        }
-    }
-
-    HardwareBundleLoad::Missing
+    resolve_surface_bundle_with_manifests("hardware", config_dir, runtime_dir, manifests)
 }
 
 /// Loads and verifies an `owo-hardware` UI bundle from `dir` fail-closed.
 #[must_use]
 pub fn load_hardware_bundle_from_dir(dir: &Path) -> HardwareBundleLoad {
-    load_surface_bundle_from_dir(dir, "hardware", Some(PINNED_HARDWARE_BUNDLE_VERSION))
+    load_surface_bundle_from_dir(dir, "hardware", None)
 }
 
 /// Loads and verifies an arbitrary component UI bundle from `dir` fail-closed.
@@ -350,16 +383,18 @@ pub fn load_surface_bundle_from_dir(
             manifest.surface
         ));
     }
-    if let Some(expected_ver) = pinned_version {
-        if manifest.version != expected_ver {
-            return HardwareBundleLoad::Invalid(format!(
-                "unpinned {expected_surface} bundle version '{}' (expected '{expected_ver}')",
-                manifest.version
-            ));
-        }
-    } else if manifest.version.trim().is_empty() {
+    if !is_valid_bundle_semver(&manifest.version) {
         return HardwareBundleLoad::Invalid(format!(
-            "empty bundle version for surface '{expected_surface}'"
+            "invalid semver bundle version '{}' for surface '{expected_surface}'",
+            manifest.version
+        ));
+    }
+    if let Some(expected_ver) = pinned_version
+        && manifest.version != expected_ver
+    {
+        return HardwareBundleLoad::Invalid(format!(
+            "unpinned {expected_surface} bundle version '{}' (expected '{expected_ver}')",
+            manifest.version
         ));
     }
     if manifest.entry != "index.html" {
@@ -514,6 +549,47 @@ fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, 
     Ok(out)
 }
 
+fn is_valid_bundle_semver(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 64 {
+        return false;
+    }
+    let (without_build, build) = match raw.split_once('+') {
+        Some((l, r)) => (l, Some(r)),
+        None => (raw, None),
+    };
+    if let Some(b) = build
+        && (b.is_empty()
+            || !b
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-'))
+    {
+        return false;
+    }
+    let (core, pre) = match without_build.split_once('-') {
+        Some((l, r)) => (l, Some(r)),
+        None => (without_build, None),
+    };
+    if let Some(p) = pre
+        && (p.is_empty()
+            || !p
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-'))
+    {
+        return false;
+    }
+    let mut parts = core.split('.');
+    let valid_num = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|c| c.is_ascii_digit())
+            && (s.len() == 1 || !s.starts_with('0'))
+    };
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(maj), Some(min), Some(pat), None)
+            if valid_num(maj) && valid_num(min) && valid_num(pat)
+    )
+}
+
 fn is_valid_bundle_rel_path(rel: &str) -> bool {
     !rel.is_empty()
         && rel.len() <= MAX_REL_PATH_LEN
@@ -539,5 +615,100 @@ fn content_type_for_path(rel_path: &str) -> &'static str {
         "json" => "application/json; charset=utf-8",
         "png" => "image/png",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod prefix_and_fallback_tests {
+    use super::*;
+    use owo_config::{ComponentManifest, PolicyTier, PurgeMetadata, UiSurfaceManifest};
+
+    fn write_min_bundle(
+        dir: &Path,
+        surface: &str,
+        version: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        fs::create_dir_all(dir)?;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+        let html = b"<!doctype html><html><head></head><body>ok</body></html>";
+        fs::write(dir.join("index.html"), html)?;
+        let manifest = serde_json::json!({
+            "schemaVersion": 1,
+            "surface": surface,
+            "version": version,
+            "entry": "index.html",
+            "files": {
+                "index.html": {
+                    "sha256": sha256_hex(html),
+                    "bytes": html.len(),
+                }
+            }
+        });
+        fs::write(
+            dir.join("bundle-manifest.json"),
+            serde_json::to_vec(&manifest)?,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_prefix_relative_bundle_dir_and_runtime_bundles_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = std::env::temp_dir().join(format!("owo-bundle-prefix-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let share_comp = base.join("share/owo/components");
+        let ui_dir = base.join("share/owo/ui/hardware");
+        fs::create_dir_all(&share_comp)?;
+        write_min_bundle(&ui_dir, "hardware", "0.3.0")?;
+
+        let discovered = DiscoveredManifest {
+            manifest: ComponentManifest {
+                schema_version: 1,
+                protocol_version: None,
+                min_protocol_version: None,
+                spec_version: None,
+                service_id: "hardware".into(),
+                display_name: "OwO Hardware".into(),
+                binary_path: "libexec/owo-hw-broker".into(),
+                direct_socket: None,
+                config_file: None,
+                config_schema_path: None,
+                ui_surface: Some(UiSurfaceManifest {
+                    surface: "hardware".into(),
+                    title: "OwO Hardware".into(),
+                    description: "Hardware".into(),
+                    bundle_dir: "share/owo/ui/hardware".into(),
+                    icon: None,
+                }),
+                csp_opt_in: Vec::new(),
+                supports_mux_metal_stage: false,
+                default_policy_tier: PolicyTier::Allow,
+                purge_metadata: PurgeMetadata {
+                    runtime_dir: "hardware".into(),
+                    bundle_id: None,
+                    keychain_service: None,
+                    tcc_reset: false,
+                },
+                cold_start: None,
+            },
+            manifest_path: share_comp.join("hardware.json"),
+            root_dir: share_comp,
+            source_kind: ManifestSourceKind::ShareDir,
+            code_signed: false,
+            resolved_schema_path: None,
+        };
+
+        let loaded = resolve_surface_bundle_from_manifests("hardware", &[discovered]);
+        assert!(matches!(loaded, HardwareBundleLoad::Loaded(b) if b.version() == "0.3.0"));
+
+        // Generalized `<runtime_dir>/bundles/<surface>` fallback works for any surface (e.g. macros).
+        let cfg = base.join("cfg");
+        let rt = base.join("rt");
+        write_min_bundle(&rt.join("bundles/macros"), "macros", "1.2.3")?;
+        let fallback = resolve_surface_bundle_with_manifests("macros", &cfg, &rt, &[]);
+        assert!(matches!(fallback, HardwareBundleLoad::Loaded(b) if b.version() == "1.2.3"));
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
     }
 }

@@ -6,6 +6,12 @@
   "style": "two-color-pincer-line",
   "generator": "generate_owo_buddies.py",
   "tokensSource": "../../tokens/tokens.json",
+  "vectorFigma": {
+    "fileKey": "vEAXvPK7qIWqYlbe8EB2Zc",
+    "pageNodeId": "78:2",
+    "frameNodeId": "80:2",
+    "url": "https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=80-2"
+  },
   "logical_grid_size": 16,
   "upscale_factor": 4,
   "max_colors_per_frame": 2,
@@ -272,7 +278,9 @@
       },
       "signatureAnimation": "Snipping/raising claws and 4 scuttling pixel legs",
       "stripPath": "strips/pincer.png",
+      "svg": "svg/pincer.svg",
       "svgPath": "svg/pincer.svg",
+      "figmaNodeId": "111:68",
       "sheetRowOffset": 0,
       "sheetYOffsetPx": 0
     },
@@ -291,7 +299,9 @@
       },
       "signatureAnimation": "Wiggling antenna nubs and alternating stubby feet",
       "stripPath": "strips/owo_bot.png",
+      "svg": "svg/owo_bot.svg",
       "svgPath": "svg/owo_bot.svg",
+      "figmaNodeId": "111:69",
       "sheetRowOffset": 4,
       "sheetYOffsetPx": 256
     },
@@ -310,7 +320,9 @@
       },
       "signatureAnimation": "Alternating pixel cat-ear twitch and wagging side tail",
       "stripPath": "strips/neko.png",
+      "svg": "svg/neko.svg",
       "svgPath": "svg/neko.svg",
+      "figmaNodeId": "111:70",
       "sheetRowOffset": 8,
       "sheetYOffsetPx": 512
     },
@@ -329,7 +341,9 @@
       },
       "signatureAnimation": "Keypress bounce and wiggling switch-stem nub",
       "stripPath": "strips/clack.png",
+      "svg": "svg/clack.svg",
       "svgPath": "svg/clack.svg",
+      "figmaNodeId": "111:71",
       "sheetRowOffset": 12,
       "sheetYOffsetPx": 768
     },
@@ -348,7 +362,9 @@
       },
       "signatureAnimation": "Bouncing nub arms and alternating stubby frog feet",
       "stripPath": "strips/pip.png",
+      "svg": "svg/pip.svg",
       "svgPath": "svg/pip.svg",
+      "figmaNodeId": "111:72",
       "sheetRowOffset": 16,
       "sheetYOffsetPx": 1024
     },
@@ -367,7 +383,9 @@
       },
       "signatureAnimation": "Wiggling feelers and 3 marching IC pin-feet",
       "stripPath": "strips/hex.png",
+      "svg": "svg/hex.svg",
       "svgPath": "svg/hex.svg",
+      "figmaNodeId": "111:73",
       "sheetRowOffset": 20,
       "sheetYOffsetPx": 1280
     },
@@ -386,7 +404,9 @@
       },
       "signatureAnimation": "Fluttering axolotl side frills and alternating stubby feet",
       "stripPath": "strips/spark.png",
+      "svg": "svg/spark.svg",
       "svgPath": "svg/spark.svg",
+      "figmaNodeId": "111:74",
       "sheetRowOffset": 24,
       "sheetYOffsetPx": 1536
     },
@@ -405,7 +425,9 @@
       },
       "signatureAnimation": "Rippling 3-bump bottom hem and gentle float",
       "stripPath": "strips/wisp.png",
+      "svg": "svg/wisp.svg",
       "svgPath": "svg/wisp.svg",
+      "figmaNodeId": "111:75",
       "sheetRowOffset": 28,
       "sheetYOffsetPx": 1792
     },
@@ -424,7 +446,9 @@
       },
       "signatureAnimation": "Flapping side wings, ear-tuft perk and alternating 2-toed talon-feet",
       "stripPath": "strips/hoot.png",
+      "svg": "svg/hoot.svg",
       "svgPath": "svg/hoot.svg",
+      "figmaNodeId": "111:76",
       "sheetRowOffset": 32,
       "sheetYOffsetPx": 2048
     },
@@ -443,7 +467,9 @@
       },
       "signatureAnimation": "Wiggling 4-tentacle wave and bobbing side mantle fins",
       "stripPath": "strips/squid.png",
+      "svg": "svg/squid.svg",
       "svgPath": "svg/squid.svg",
+      "figmaNodeId": "111:77",
       "sheetRowOffset": 36,
       "sheetYOffsetPx": 2304
     },
@@ -462,7 +488,9 @@
       },
       "signatureAnimation": "Perking 2-leaf top sprout bounce and alternating stubby feet",
       "stripPath": "strips/sprout.png",
+      "svg": "svg/sprout.svg",
       "svgPath": "svg/sprout.svg",
+      "figmaNodeId": "111:78",
       "sheetRowOffset": 40,
       "sheetYOffsetPx": 2560
     },
@@ -481,7 +509,9 @@
       },
       "signatureAnimation": "Bristling dorsal spikes, wagging dino tail and 2 wide stomping feet",
       "stripPath": "strips/byte.png",
+      "svg": "svg/byte.svg",
       "svgPath": "svg/byte.svg",
+      "figmaNodeId": "111:79",
       "sheetRowOffset": 44,
       "sheetYOffsetPx": 2816
     },
@@ -500,7 +530,9 @@
       },
       "signatureAnimation": "Wide scalloped pixel wing beats and gentle airborne flutter",
       "stripPath": "strips/moth.png",
+      "svg": "svg/moth.svg",
       "svgPath": "svg/moth.svg",
+      "figmaNodeId": "111:80",
       "sheetRowOffset": 48,
       "sheetYOffsetPx": 3072
     },
@@ -519,7 +551,9 @@
       },
       "signatureAnimation": "Buzzing zigzag lightning tail, ear twitch and snappy alternating fox feet",
       "stripPath": "strips/bolt.png",
+      "svg": "svg/bolt.svg",
       "svgPath": "svg/bolt.svg",
+      "figmaNodeId": "111:81",
       "sheetRowOffset": 52,
       "sheetYOffsetPx": 3328
     },
@@ -538,7 +572,9 @@
       },
       "signatureAnimation": "Marching 3 stubby turtle feet that retract into the ridged dome shell while snoozing",
       "stripPath": "strips/shell.png",
+      "svg": "svg/shell.svg",
       "svgPath": "svg/shell.svg",
+      "figmaNodeId": "111:82",
       "sheetRowOffset": 56,
       "sheetYOffsetPx": 3584
     },
@@ -557,7 +593,9 @@
       },
       "signatureAnimation": "Gentle cumulus float and pattering floating rain-drop feet",
       "stripPath": "strips/cloud.png",
+      "svg": "svg/cloud.svg",
       "svgPath": "svg/cloud.svg",
+      "figmaNodeId": "111:83",
       "sheetRowOffset": 60,
       "sheetYOffsetPx": 3840
     }

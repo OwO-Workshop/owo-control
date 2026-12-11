@@ -1,0 +1,8 @@
+<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <g id="icon/helper">
+    <path id="Vector" d="M13 4.5H5.5C4.12 4.5 3 5.62 3 7V17.5C3 18.88 4.12 20 5.5 20H18.5C19.88 20 21 18.88 21 17.5V12" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>
+    <path id="Vector_2" d="M7 10.5L10 13.25L7 16" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>
+    <path id="Vector_3" d="M12 16H16" stroke-width="1.75" stroke-linecap="round" stroke="currentColor"/>
+    <path id="Vector_4" d="M18.5 2.5L19.45 5.05L22 6L19.45 6.95L18.5 9.5L17.55 6.95L15 6L17.55 5.05L18.5 2.5Z" fill="currentColor" stroke-width="0.9" stroke-linejoin="round" stroke="currentColor"/>
+  </g>
+</svg>

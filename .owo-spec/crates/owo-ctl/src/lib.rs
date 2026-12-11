@@ -115,8 +115,9 @@ pub use model::{
 };
 pub use peer::{
     AuditToken, CallerOrigin, INVALID_AUDIT_TOKEN, MAX_PID_ANCESTRY_HOPS, PeerAuthPolicy,
-    PeerCodeSigningIdentity, VerifiedPeer, is_pid_descendant_of, parent_pid,
-    validate_audit_token_fields, validate_peer_code_signing, verify_peer, verify_peer_with_policy,
+    PeerCodeSigningIdentity, VerifiedPeer, is_launchd_socket_activation_peer, is_pid_descendant_of,
+    parent_pid, validate_audit_token_fields, validate_peer_code_signing,
+    verify_client_peer_with_policy, verify_peer, verify_peer_with_policy,
 };
 pub use reconnect::{BackoffConfig, ReconnectMachine, ReconnectState};
 pub use server::{CtlServerSession, ServerConfig, negotiate_hello};

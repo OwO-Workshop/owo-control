@@ -662,7 +662,7 @@ impl HubRouter {
         all_conns: &[ConnId],
         now: Instant,
     ) -> Vec<RouteAction> {
-        let params: CommandInvokeParams = match serde_json::from_value(params_val) {
+        let params: CommandInvokeParams = match serde_json::from_value(params_val.clone()) {
             Ok(p) => p,
             Err(e) => {
                 return vec![RouteAction::ReplyErr {
@@ -720,8 +720,19 @@ impl HubRouter {
             }];
         }
 
-        // Step 1: Resolve target product and CommandSpec.
+        // Step 1: Resolve target product and CommandSpec (with on-demand cold-start if declared).
         let Some(target_prod) = self.registry.get(service_id) else {
+            if let Some(manifest) = self.discovered_manifests.get(service_id).cloned()
+                && manifest.manifest.cold_start.is_some()
+            {
+                return vec![RouteAction::ColdStartAndRetryInvoke {
+                    conn_id,
+                    req_id,
+                    service_id: service_id.to_owned(),
+                    params_val,
+                    manifest,
+                }];
+            }
             return vec![RouteAction::ReplyErr {
                 conn_id,
                 req_id,

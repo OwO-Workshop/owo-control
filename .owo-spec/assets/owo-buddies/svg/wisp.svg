@@ -1,32 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="64" height="64" shape-rendering="crispEdges" role="img" aria-label="OwO Buddy - Wisp">
-  <title>OwO Buddy - Wisp</title>
-  <rect x="4" y="4" width="7" height="1" fill="#949494"/>
-  <rect x="3" y="5" width="9" height="1" fill="#949494"/>
-  <rect x="2" y="6" width="2" height="1" fill="#949494"/>
-  <rect x="4" y="6" width="1" height="1" fill="#FFFFFF"/>
-  <rect x="5" y="6" width="5" height="1" fill="#949494"/>
-  <rect x="10" y="6" width="1" height="1" fill="#FFFFFF"/>
-  <rect x="11" y="6" width="2" height="1" fill="#949494"/>
-  <rect x="2" y="7" width="2" height="1" fill="#949494"/>
-  <rect x="4" y="7" width="1" height="1" fill="#FFFFFF"/>
-  <rect x="5" y="7" width="5" height="1" fill="#949494"/>
-  <rect x="10" y="7" width="1" height="1" fill="#FFFFFF"/>
-  <rect x="11" y="7" width="2" height="1" fill="#949494"/>
-  <rect x="2" y="8" width="11" height="1" fill="#949494"/>
-  <rect x="2" y="9" width="4" height="1" fill="#949494"/>
-  <rect x="6" y="9" width="1" height="1" fill="#FFFFFF"/>
-  <rect x="7" y="9" width="1" height="1" fill="#949494"/>
-  <rect x="8" y="9" width="1" height="1" fill="#FFFFFF"/>
-  <rect x="9" y="9" width="4" height="1" fill="#949494"/>
-  <rect x="2" y="10" width="5" height="1" fill="#949494"/>
-  <rect x="7" y="10" width="1" height="1" fill="#FFFFFF"/>
-  <rect x="8" y="10" width="5" height="1" fill="#949494"/>
-  <rect x="2" y="11" width="11" height="1" fill="#949494"/>
-  <rect x="2" y="12" width="11" height="1" fill="#949494"/>
-  <rect x="2" y="13" width="3" height="1" fill="#949494"/>
-  <rect x="6" y="13" width="3" height="1" fill="#949494"/>
-  <rect x="10" y="13" width="3" height="1" fill="#949494"/>
-  <rect x="2" y="14" width="3" height="1" fill="#949494"/>
-  <rect x="6" y="14" width="3" height="1" fill="#949494"/>
-  <rect x="10" y="14" width="3" height="1" fill="#949494"/>
+<svg width="44" height="44" viewBox="0 0 44 44" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <g id="buddy/wisp">
+    <path id="Vector" d="M9.8999 21.3125C9.8999 12.65 14.8499 7.97498 21.9999 7.97498C29.1499 7.97498 34.0999 12.65 34.0999 21.3125V36.025C34.0999 38.225 31.8999 39.325 30.2499 37.675L27.7749 35.2L25.0249 38.225C23.3749 39.875 20.6249 39.875 18.9749 38.225L16.2249 35.2L13.7499 37.675C12.0999 39.325 9.8999 38.225 9.8999 36.025V21.3125Z" fill="url(#paint0_linear_78_2)"/>
+    <path id="Vector_2" opacity="0.22" d="M21.9999 15.125C26.4044 15.125 29.9749 14.14 29.9749 12.925C29.9749 11.7099 26.4044 10.725 21.9999 10.725C17.5955 10.725 14.0249 11.7099 14.0249 12.925C14.0249 14.14 17.5955 15.125 21.9999 15.125Z" fill="white"/>
+    <path id="Vector_3" d="M18.0125 18.6313C18.0125 17.6061 17.1815 16.775 16.1563 16.775C15.1311 16.775 14.3 17.6061 14.3 18.6313V20.9688C14.3 21.994 15.1311 22.825 16.1563 22.825C17.1815 22.825 18.0125 21.994 18.0125 20.9688V18.6313Z" fill="white"/>
+    <path id="Vector_4" d="M29.7001 18.6313C29.7001 17.6061 28.869 16.775 27.8438 16.775C26.8186 16.775 25.9875 17.6061 25.9875 18.6313V20.9688C25.9875 21.994 26.8186 22.825 27.8438 22.825C28.869 22.825 29.7001 21.994 29.7001 20.9688V18.6313Z" fill="white"/>
+    <path id="Vector_5" d="M19.5249 26.675L21.9999 29.15L24.4749 26.675" stroke-width="2.26875" stroke-linecap="round" stroke-linejoin="round" stroke="white"/>
+  </g>
+  <defs>
+    <linearGradient id="paint0_linear_78_2" x1="12.3199" y1="7.97498" x2="38.1189" y2="32.76" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#C4C6CC"/>
+      <stop offset="0.52" stop-color="#949494"/>
+      <stop offset="1" stop-color="#64676F"/>
+    </linearGradient>
+  </defs>
 </svg>

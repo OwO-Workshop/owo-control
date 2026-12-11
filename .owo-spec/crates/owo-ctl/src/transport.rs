@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use crate::MAX_SUN_PATH_BYTES;
 use crate::error::CtlError;
-use crate::peer::{PeerAuthPolicy, VerifiedPeer, verify_peer_with_policy};
+use crate::peer::{
+    PeerAuthPolicy, VerifiedPeer, verify_client_peer_with_policy, verify_peer_with_policy,
+};
 
 /// Canonical `owod` socket filename.
 pub const DEFAULT_SOCKET_NAME: &str = "owod.sock";
@@ -503,7 +505,8 @@ impl CtlUnixListener {
             .map_err(|err| CtlError::io(format!("set_nonblocking {}", self.path.display()), err))
     }
 
-    /// Accepts one connection, sets `SO_NOSIGPIPE`, and runs fail-closed peer authentication.
+    /// Accepts one connection, sets `SO_NOSIGPIPE`, and runs strict fail-closed server peer
+    /// authentication (`peer_euid == geteuid()`; never permits `launchd` UID 0).
     pub fn accept_verified(&self) -> Result<(UnixStream, VerifiedPeer), CtlError> {
         let (stream, _addr) = self
             .listener
@@ -526,8 +529,10 @@ impl Drop for CtlUnixListener {
     }
 }
 
-/// Connects to a verified `0600` `AF_UNIX` socket, sets `SO_NOSIGPIPE` and timeouts,
-/// and runs mutual fail-closed peer authentication before reading byte 0.
+/// Connects to a verified `0600` `AF_UNIX` socket (inside a verified `0700` user-owned parent dir),
+/// sets `SO_NOSIGPIPE` and timeouts, and runs mutual fail-closed peer authentication before reading
+/// byte 0 — permitting macOS `launchd` socket activation (`peer_euid == 0 && LOCAL_PEERPID == 1`)
+/// on the client side only.
 pub fn connect_verified(
     path: &Path,
     timeout: Duration,
@@ -535,7 +540,9 @@ pub fn connect_verified(
     connect_verified_with_policy(path, timeout, &PeerAuthPolicy::default())
 }
 
-/// Connects to a verified `0600` `AF_UNIX` socket with an explicit [`PeerAuthPolicy`].
+/// Connects to a verified `0600` `AF_UNIX` socket with an explicit [`PeerAuthPolicy`],
+/// permitting macOS `launchd` socket activation (`peer_euid == 0 && LOCAL_PEERPID == 1`) on the
+/// client side only when `!policy.verify_code_signing`.
 pub fn connect_verified_with_policy(
     path: &Path,
     timeout: Duration,
@@ -551,6 +558,6 @@ pub fn connect_verified_with_policy(
     stream
         .set_write_timeout(Some(timeout))
         .map_err(|err| CtlError::io("set_write_timeout", err))?;
-    let peer = verify_peer_with_policy(stream.as_raw_fd(), policy)?;
+    let peer = verify_client_peer_with_policy(stream.as_raw_fd(), policy)?;
     Ok((stream, peer))
 }

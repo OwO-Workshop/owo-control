@@ -15,9 +15,11 @@ use owo_cli::ui_guard::{
     ApiEndpoint, Denial, Method, Request, Route, STRICT_CSP, TransportMode, route,
 };
 use owo_cli::ui_hardware_bundle::{
-    HardwareBundleLoad, PINNED_HARDWARE_BUNDLE_SCHEMA_VERSION, PINNED_HARDWARE_BUNDLE_VERSION,
-    load_hardware_bundle_from_dir, sha256_hex,
+    HardwareBundleLoad, PINNED_HARDWARE_BUNDLE_SCHEMA_VERSION, load_hardware_bundle_from_dir,
+    sha256_hex,
 };
+
+const TEST_BUNDLE_VERSION: &str = "0.2.0";
 use owo_cli::ui_http::{UiLoopbackServer, UiUnixServer};
 use owo_config::{ensure_secure_dir, write_atomic_secure};
 use owo_ipc::{
@@ -308,16 +310,16 @@ fn bundle_loader_verifies_integrity_version_and_rejects_tampering_or_symlinks()
         HardwareBundleLoad::Missing
     ));
 
-    // Valid pinned bundle -> Loaded
+    // Valid semver bundle -> Loaded
     let ok_dir = env.root.join("bundle-ok");
     write_fake_bundle(
         &ok_dir,
-        PINNED_HARDWARE_BUNDLE_VERSION,
+        TEST_BUNDLE_VERSION,
         PINNED_HARDWARE_BUNDLE_SCHEMA_VERSION,
     )?;
     match load_hardware_bundle_from_dir(&ok_dir) {
         HardwareBundleLoad::Loaded(bundle) => {
-            assert_eq!(bundle.version(), PINNED_HARDWARE_BUNDLE_VERSION);
+            assert_eq!(bundle.version(), TEST_BUNDLE_VERSION);
             assert!(bundle.asset("assets/hardware-studio.js").is_some());
         }
         other => return Err(format!("expected Loaded bundle, got {other:?}").into()),
@@ -327,7 +329,7 @@ fn bundle_loader_verifies_integrity_version_and_rejects_tampering_or_symlinks()
     let tampered_dir = env.root.join("bundle-tampered");
     write_fake_bundle(
         &tampered_dir,
-        PINNED_HARDWARE_BUNDLE_VERSION,
+        TEST_BUNDLE_VERSION,
         PINNED_HARDWARE_BUNDLE_SCHEMA_VERSION,
     )?;
     fs::write(
@@ -339,17 +341,29 @@ fn bundle_loader_verifies_integrity_version_and_rejects_tampering_or_symlinks()
         HardwareBundleLoad::Invalid(_)
     ));
 
-    // Wrong version -> Invalid
-    let wrong_ver = env.root.join("bundle-wrong-ver");
-    write_fake_bundle(&wrong_ver, "9.9.9", PINNED_HARDWARE_BUNDLE_SCHEMA_VERSION)?;
+    // Malformed (non-SemVer) version -> Invalid
+    let bad_ver = env.root.join("bundle-bad-ver");
+    write_fake_bundle(
+        &bad_ver,
+        "not-a-semver",
+        PINNED_HARDWARE_BUNDLE_SCHEMA_VERSION,
+    )?;
     assert!(matches!(
-        load_hardware_bundle_from_dir(&wrong_ver),
+        load_hardware_bundle_from_dir(&bad_ver),
         HardwareBundleLoad::Invalid(_)
+    ));
+
+    // Higher valid SemVer version -> Loaded (no stale hardcoded version pin)
+    let newer_ver = env.root.join("bundle-newer-ver");
+    write_fake_bundle(&newer_ver, "9.9.9", PINNED_HARDWARE_BUNDLE_SCHEMA_VERSION)?;
+    assert!(matches!(
+        load_hardware_bundle_from_dir(&newer_ver),
+        HardwareBundleLoad::Loaded(_)
     ));
 
     // Wrong schemaVersion -> Invalid
     let wrong_schema = env.root.join("bundle-wrong-schema");
-    write_fake_bundle(&wrong_schema, PINNED_HARDWARE_BUNDLE_VERSION, 2)?;
+    write_fake_bundle(&wrong_schema, TEST_BUNDLE_VERSION, 2)?;
     assert!(matches!(
         load_hardware_bundle_from_dir(&wrong_schema),
         HardwareBundleLoad::Invalid(_)
@@ -359,7 +373,7 @@ fn bundle_loader_verifies_integrity_version_and_rejects_tampering_or_symlinks()
     let sym_dir = env.root.join("bundle-sym");
     write_fake_bundle(
         &sym_dir,
-        PINNED_HARDWARE_BUNDLE_VERSION,
+        TEST_BUNDLE_VERSION,
         PINNED_HARDWARE_BUNDLE_SCHEMA_VERSION,
     )?;
     let outside = env.root.join("outside.js");
@@ -382,7 +396,7 @@ fn hardware_bundle_serves_in_loopback_and_unix_modes_under_strict_csp() -> Resul
     let bundle_dir = env.root.join("bundle");
     write_fake_bundle(
         &bundle_dir,
-        PINNED_HARDWARE_BUNDLE_VERSION,
+        TEST_BUNDLE_VERSION,
         PINNED_HARDWARE_BUNDLE_SCHEMA_VERSION,
     )?;
 
@@ -496,7 +510,7 @@ fn missing_or_tampered_bundle_falls_back_to_readonly_status_card() -> Result<(),
     let tampered_dir = env.root.join("tampered");
     write_fake_bundle(
         &tampered_dir,
-        PINNED_HARDWARE_BUNDLE_VERSION,
+        TEST_BUNDLE_VERSION,
         PINNED_HARDWARE_BUNDLE_SCHEMA_VERSION,
     )?;
     fs::write(tampered_dir.join("assets/hardware-studio.js"), "evil();\n")?;
@@ -854,7 +868,7 @@ fn manifest_ui_surface_bundle_dir_mounts_hardware_and_arbitrary_components_fail_
     write_surface_bundle(
         &hw_bundle_dir,
         "hardware",
-        PINNED_HARDWARE_BUNDLE_VERSION,
+        TEST_BUNDLE_VERSION,
         "Hardware Manifest Mounted",
     )?;
     let hw_manifest = json!({

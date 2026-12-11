@@ -63,6 +63,7 @@
     new Set(['idle', 'thinking', 'working', 'happy', 'alert', 'sleeping'])
   );
   const MAX_TOASTS = 4;
+  const MIN_HOLD_DURATION_MS = 800;
 
   let runtimeToken = null;
   let approvalIdSeq = 0;
@@ -526,6 +527,225 @@
     });
   }
 
+  function bindHoldAction(el, onConfirm, opts) {
+    if (!(el instanceof Element)) {
+      throw new Error('OwOUI.bindHoldAction: target must be a DOM Element');
+    }
+    if (typeof onConfirm !== 'function') {
+      throw new Error('OwOUI.bindHoldAction: onConfirm must be a function');
+    }
+
+    const cfg = opts && typeof opts === 'object' ? opts : {};
+    const rawDuration = Number(cfg.durationMs);
+    const durationMs =
+      Number.isFinite(rawDuration) && rawDuration > 0
+        ? Math.max(MIN_HOLD_DURATION_MS, Math.round(rawDuration))
+        : MIN_HOLD_DURATION_MS;
+    const onStart = typeof cfg.onStart === 'function' ? cfg.onStart : null;
+    const onCancel = typeof cfg.onCancel === 'function' ? cfg.onCancel : null;
+
+    const existingClasses = String(el.className || '')
+      .split(/\s+/)
+      .filter(Boolean);
+    if (!existingClasses.includes('owo-hold-btn')) {
+      existingClasses.push('owo-hold-btn');
+      el.className = existingClasses.join(' ');
+    }
+    el.setAttribute('data-owo-hold-duration', String(durationMs));
+
+    let timer = null;
+    let holding = false;
+    let activeKey = null;
+    let activePointerId = null;
+    let destroyed = false;
+
+    function isDisabled() {
+      return (
+        Boolean(el.disabled) ||
+        el.hasAttribute('disabled') ||
+        el.getAttribute('aria-disabled') === 'true'
+      );
+    }
+
+    function detachDocListeners() {
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('pointerup', onPointerEnd);
+        document.removeEventListener('pointercancel', onPointerEnd);
+      }
+    }
+
+    function cancelHold() {
+      if (!holding) {
+        return false;
+      }
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      holding = false;
+      activeKey = null;
+      activePointerId = null;
+      detachDocListeners();
+      el.removeAttribute('data-owo-holding');
+      if (onCancel) {
+        onCancel(el);
+      }
+      return true;
+    }
+
+    function startHold(event, source) {
+      if (destroyed || holding || isDisabled()) {
+        return;
+      }
+      holding = true;
+      el.setAttribute('data-owo-holding', 'true');
+      el.removeAttribute('data-owo-hold-confirmed');
+      if (
+        source === 'pointer' &&
+        typeof document !== 'undefined' &&
+        typeof document.addEventListener === 'function'
+      ) {
+        document.addEventListener('pointerup', onPointerEnd);
+        document.addEventListener('pointercancel', onPointerEnd);
+      }
+      if (onStart) {
+        onStart(el);
+      }
+      timer = setTimeout(() => {
+        timer = null;
+        holding = false;
+        activeKey = null;
+        activePointerId = null;
+        detachDocListeners();
+        el.removeAttribute('data-owo-holding');
+        el.setAttribute('data-owo-hold-confirmed', 'true');
+        if (typeof CustomEvent === 'function' && typeof el.dispatchEvent === 'function') {
+          el.dispatchEvent(new CustomEvent('owo:hold-confirm', { detail: { durationMs } }));
+        }
+        onConfirm(event);
+      }, durationMs);
+    }
+
+    function onPointerDown(event) {
+      if (event && event.button !== undefined && event.button !== 0) {
+        return;
+      }
+      activePointerId = event && event.pointerId !== undefined ? event.pointerId : null;
+      startHold(event, 'pointer');
+    }
+
+    function onPointerEnd(event) {
+      if (!holding || activeKey !== null) {
+        return;
+      }
+      if (
+        activePointerId !== null &&
+        event &&
+        event.pointerId !== undefined &&
+        event.pointerId !== activePointerId
+      ) {
+        return;
+      }
+      cancelHold();
+    }
+
+    function onPointerLeave() {
+      if (holding && activeKey === null) {
+        cancelHold();
+      }
+    }
+
+    function onKeyDown(event) {
+      if (!event) {
+        return;
+      }
+      if (event.key === 'Escape') {
+        cancelHold();
+        return;
+      }
+      const isHoldKey = event.key === ' ' || event.key === 'Spacebar' || event.key === 'Enter';
+      if (!isHoldKey || event.ctrlKey || event.metaKey || event.altKey) {
+        return;
+      }
+      if (typeof event.preventDefault === 'function') {
+        event.preventDefault();
+      }
+      if (event.repeat || holding) {
+        return;
+      }
+      activeKey = event.key;
+      startHold(event, 'keyboard');
+    }
+
+    function onKeyUp(event) {
+      if (!holding || activeKey === null || !event) {
+        return;
+      }
+      if (
+        event.key === activeKey ||
+        event.key === ' ' ||
+        event.key === 'Spacebar' ||
+        event.key === 'Enter'
+      ) {
+        cancelHold();
+      }
+    }
+
+    function onBlur() {
+      cancelHold();
+    }
+
+    function onContextMenu() {
+      cancelHold();
+    }
+
+    function onClick(event) {
+      if (event && typeof event.preventDefault === 'function') {
+        event.preventDefault();
+      }
+      if (event && typeof event.stopImmediatePropagation === 'function') {
+        event.stopImmediatePropagation();
+      } else if (event && typeof event.stopPropagation === 'function') {
+        event.stopPropagation();
+      }
+    }
+
+    el.addEventListener('pointerdown', onPointerDown);
+    el.addEventListener('pointerup', onPointerEnd);
+    el.addEventListener('pointercancel', onPointerEnd);
+    el.addEventListener('pointerleave', onPointerLeave);
+    el.addEventListener('keydown', onKeyDown);
+    el.addEventListener('keyup', onKeyUp);
+    el.addEventListener('blur', onBlur);
+    el.addEventListener('contextmenu', onContextMenu);
+    el.addEventListener('click', onClick);
+
+    function destroy() {
+      if (destroyed) {
+        return;
+      }
+      destroyed = true;
+      cancelHold();
+      el.removeEventListener('pointerdown', onPointerDown);
+      el.removeEventListener('pointerup', onPointerEnd);
+      el.removeEventListener('pointercancel', onPointerEnd);
+      el.removeEventListener('pointerleave', onPointerLeave);
+      el.removeEventListener('keydown', onKeyDown);
+      el.removeEventListener('keyup', onKeyUp);
+      el.removeEventListener('blur', onBlur);
+      el.removeEventListener('contextmenu', onContextMenu);
+      el.removeEventListener('click', onClick);
+      el.removeAttribute('data-owo-holding');
+    }
+
+    return Object.freeze({
+      destroy,
+      cancel: cancelHold,
+      isHolding: () => holding,
+      durationMs,
+    });
+  }
+
   const api = Object.freeze({
     PRESETS,
     normalizeTheme,
@@ -540,6 +760,7 @@
     call,
     toast,
     confirmApproval,
+    bindHoldAction,
   });
 
   if (root && typeof root === 'object') {

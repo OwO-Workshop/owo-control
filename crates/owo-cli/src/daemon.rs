@@ -25,6 +25,12 @@ use crate::ctl_client::{
 /// Canonical macOS LaunchAgent label for `owod`.
 pub const OWOD_LAUNCH_AGENT_LABEL: &str = "dev.constdecimalserrno.owod";
 
+/// Legacy UI LaunchAgent label retired in favor of `owod`'s built-in `ui.sock` listener.
+const LEGACY_CONTROL_UI_LABEL: &str = "dev.owo.control-ui";
+
+/// Canonical macOS LaunchAgent label for `owo-hw-broker`.
+const HW_BROKER_LAUNCH_AGENT_LABEL: &str = "dev.constdecimalserrno.owo-hw-broker";
+
 /// Environment variable disabling automatic on-demand `owod` LaunchAgent bootstrapping
 /// (e.g. in isolated test sandboxes).
 pub const ENV_DISABLE_AUTO_BOOTSTRAP: &str = "OWO_DISABLE_AUTO_BOOTSTRAP";
@@ -127,6 +133,7 @@ pub fn maybe_auto_bootstrap_owod() -> AutoBootstrapOutcome {
         &SystemLaunchctlRunner,
     );
     if matches!(outcome, AutoBootstrapOutcome::Bootstrapped(_)) {
+        maybe_bootstrap_hw_broker(&paths.launch_agents_dir, &default_libexec_search_dirs());
         // Give launchd up to 250ms to create the SockPathName socket before first connect.
         for _ in 0..10 {
             if fs::symlink_metadata(&paths.owod_socket).is_ok() {
@@ -586,6 +593,43 @@ impl DaemonActionReport {
     }
 }
 
+/// Best-effort cleanup of the retired `dev.owo.control-ui.plist` LaunchAgent so it does
+/// not conflict with `owod` over `ui.sock`.
+fn cleanup_legacy_control_ui_plist(
+    launch_agents_dir: &Path,
+    uid: u32,
+    runner: &dyn LaunchctlRunner,
+) {
+    let legacy_plist = launch_agents_dir.join(format!("{LEGACY_CONTROL_UI_LABEL}.plist"));
+    let Ok(meta) = fs::symlink_metadata(&legacy_plist) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return;
+    }
+    let target = format!("gui/{uid}/{LEGACY_CONTROL_UI_LABEL}");
+    let _ = runner.run(&["bootout", &target]);
+    let _ = fs::remove_file(&legacy_plist);
+}
+
+/// Best-effort bootstrap of `owo-hw-broker`'s LaunchAgent when the binary is installed
+/// in a trusted `libexec/` directory and its plist is not yet present.
+pub fn maybe_bootstrap_hw_broker(launch_agents_dir: &Path, libexec_dirs: &[PathBuf]) {
+    let broker_plist = launch_agents_dir.join(format!("{HW_BROKER_LAUNCH_AGENT_LABEL}.plist"));
+    if fs::symlink_metadata(&broker_plist).is_ok() {
+        return;
+    }
+    let Some(bin) = resolve_libexec_binary("owo-hw-broker", libexec_dirs) else {
+        return;
+    };
+    let _ = Command::new(&bin)
+        .arg("install-agent")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 /// Installs the `dev.constdecimalserrno.owod` LaunchAgent plist and bootstraps it with `launchctl`.
 pub fn daemon_install(
     paths: &DaemonPaths,
@@ -615,6 +659,7 @@ pub fn daemon_install(
     ensure_socket_dir(&paths.runtime_dir).map_err(|e| e.to_string())?;
     ensure_socket_dir(&paths.log_dir).map_err(|e| e.to_string())?;
     ensure_launch_agents_dir(&paths.launch_agents_dir)?;
+    cleanup_legacy_control_ui_plist(&paths.launch_agents_dir, uid, runner);
     write_plist_atomic(&paths.plist_path, &plist_xml)?;
 
     let domain = format!("gui/{uid}");
@@ -987,7 +1032,11 @@ pub fn run_daemon_command_with(
                     "cannot locate `owod` in trusted libexec/ directories; pass --bin <abs-path>",
                 )?,
             };
-            daemon_install(paths, &bin, uid, dry_run, runner)?
+            let report = daemon_install(paths, &bin, uid, dry_run, runner)?;
+            if !dry_run {
+                maybe_bootstrap_hw_broker(&paths.launch_agents_dir, libexec_dirs);
+            }
+            report
         }
         "ensure" => {
             let disable_env = std::env::var(ENV_DISABLE_AUTO_BOOTSTRAP).ok();

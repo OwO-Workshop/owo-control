@@ -111,6 +111,21 @@ impl LazyLoopbackSession {
         self.server.url_for_target(surface, path)
     }
 
+    /// Accepts one pending loopback connection without blocking and returns a worker job so
+    /// HTTP/1.1 handling runs off `owod`'s kqueue reactor thread (preventing self-dial deadlocks).
+    pub fn try_accept_job(
+        &mut self,
+        now: Instant,
+    ) -> Result<Option<Box<dyn FnOnce() -> bool + Send>>, String> {
+        match self.server.try_accept_job()? {
+            Some(job) => {
+                self.last_activity = now;
+                Ok(Some(job))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Accepts and handles one pending loopback HTTP/1.1 connection.
     ///
     /// Returns `Ok(true)` if `/api/bye` requested closing the loopback listener back to 0 TCP ports.

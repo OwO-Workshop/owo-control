@@ -146,7 +146,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "default": "JetBrains Mono",
+          "default": "0xProto",
           "description": "Monospace font family for terminal canvases and TUI/CLI surfaces."
         },
         "font_size_pt": {

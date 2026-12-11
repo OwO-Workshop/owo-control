@@ -9,7 +9,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,6 +28,7 @@ use crate::auth::PeerAuthCache;
 use crate::launchd::{ManagedSocket, open_vnode_watch_dir, set_nonblock_cloexec};
 use crate::lifecycle::{PendingComponentOp, PendingUiClose, PendingUpdateApply};
 use crate::limits::{EnqueueOutcome, EventCoalesceKey, OutboundLanes, PeerRateLimiter};
+use crate::reactor_lifecycle::PendingColdStartInvoke;
 use crate::router::{HubRouter, PendingForward, PendingForwards, RouteAction};
 use crate::state::{ConnId, now_unix_ms};
 use crate::ui::{LazyLoopbackSession, OwodUiContext};
@@ -116,7 +117,7 @@ type WorkerQueue = Arc<(Mutex<VecDeque<WorkerTask>>, Condvar)>;
 
 /// Bounded 4-thread `QOS_CLASS_USER_INITIATED` worker pool for blocking helpers (`ui.sock`,
 /// `owo-fetch`, `codesign`) that wakes the reactor via `EVFILT_USER` (`WAKE_IDENT`).
-struct WorkerPool {
+pub(crate) struct WorkerPool {
     queue: WorkerQueue,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     handles: Vec<thread::JoinHandle<()>>,
@@ -176,7 +177,7 @@ impl WorkerPool {
         }
     }
 
-    fn spawn<F: FnOnce() + Send + 'static>(&self, task: F) {
+    pub(crate) fn spawn<F: FnOnce() + Send + 'static>(&self, task: F) {
         let (lock, cvar) = &*self.queue;
         if let Ok(mut guard) = lock.lock() {
             guard.push_back(Box::new(task));
@@ -204,19 +205,19 @@ impl Drop for WorkerPool {
 
 pub(crate) struct PeerConn {
     stream: UnixStream,
-    peer: VerifiedPeer,
-    origin: CallerOrigin,
-    role: Option<PeerRole>,
-    instance_id: Option<String>,
+    pub(crate) peer: VerifiedPeer,
+    pub(crate) origin: CallerOrigin,
+    pub(crate) role: Option<PeerRole>,
+    pub(crate) instance_id: Option<String>,
     peer_protocol_version: Option<String>,
     negotiated_protocol_version: Option<String>,
     protocol_compat: ProtocolCompat,
-    handshaken: bool,
+    pub(crate) handshaken: bool,
     max_frame_bytes: usize,
     decoder: FrameDecoder,
     outbound: OutboundLanes,
     write_armed: bool,
-    rate_limiter: PeerRateLimiter,
+    pub(crate) rate_limiter: PeerRateLimiter,
     next_daemon_req_id: u64,
     pub(crate) inflight_from_peer: usize,
     pub(crate) inflight_to_peer: usize,
@@ -266,7 +267,7 @@ impl PeerConn {
 /// Pure `kqueue` reactor implementing the full `owod` daemon lifecycle (`OWOD.md` §2.4–2.6).
 pub struct OwodReactor {
     // Declared BEFORE `kq` so Rust drops (joins) all worker threads before closing `kq`.
-    workers: WorkerPool,
+    pub(crate) workers: WorkerPool,
     pub(crate) kq: Arc<OwnedFd>,
     ctl_sock: ManagedSocket,
     ui_sock: Option<ManagedSocket>,
@@ -278,11 +279,13 @@ pub struct OwodReactor {
     auth_cache: PeerAuthCache,
     pub(crate) ui_ctx: OwodUiContext,
     pub(crate) loopback: Option<LazyLoopbackSession>,
-    active_ui_sessions: Arc<AtomicUsize>,
+    pub(crate) loopback_close_requested: Arc<AtomicBool>,
+    pub(crate) active_ui_sessions: Arc<AtomicUsize>,
     pub(crate) peers: HashMap<ConnId, PeerConn>,
     fd_to_conn: HashMap<RawFd, ConnId>,
     pid_to_conns: HashMap<i32, Vec<ConnId>>,
     pending_forwards: PendingForwards,
+    pub(crate) pending_cold_start_invokes: Vec<PendingColdStartInvoke>,
     pub(crate) pending_component_ops: Vec<PendingComponentOp>,
     pub(crate) pending_ui_closes: Vec<PendingUiClose>,
     pub(crate) pending_updates: Vec<PendingUpdateApply>,
@@ -446,11 +449,13 @@ impl OwodReactor {
             auth_cache: PeerAuthCache::new(),
             ui_ctx,
             loopback: None,
+            loopback_close_requested: Arc::new(AtomicBool::new(false)),
             active_ui_sessions: Arc::new(AtomicUsize::new(0)),
             peers: HashMap::new(),
             fd_to_conn: HashMap::new(),
             pid_to_conns: HashMap::new(),
             pending_forwards: PendingForwards::default(),
+            pending_cold_start_invokes: Vec::new(),
             pending_component_ops: Vec::new(),
             pending_ui_closes: Vec::new(),
             pending_updates: Vec::new(),
@@ -528,6 +533,9 @@ impl OwodReactor {
                                 now,
                             );
                         } else if ev.ident == WAKE_IDENT {
+                            if self.loopback_close_requested.swap(false, Ordering::AcqRel) {
+                                self.close_loopback();
+                            }
                             self.sync_idle_and_tick_timers();
                         }
                     }
@@ -561,6 +569,7 @@ impl OwodReactor {
         self.peers.is_empty()
             && self.active_ui_sessions.load(Ordering::Acquire) == 0
             && self.loopback.is_none()
+            && self.pending_cold_start_invokes.is_empty()
     }
 
     fn all_flushed(&self) -> bool {
@@ -664,12 +673,8 @@ impl OwodReactor {
             self.accept_ui_peers();
             return;
         }
-        if let Some(ref mut lb) = self.loopback
-            && fd == lb.raw_fd()
-        {
-            if matches!(lb.handle_readable(now), Ok(true)) {
-                self.close_loopback();
-            }
+        if self.loopback.as_ref().is_some_and(|lb| fd == lb.raw_fd()) {
+            self.accept_loopback_peers(now);
             return;
         }
         if let Some(&conn_id) = self.fd_to_conn.get(&fd) {
@@ -792,6 +797,8 @@ impl OwodReactor {
     }
 
     pub(crate) fn close_loopback(&mut self) {
+        self.loopback_close_requested
+            .store(false, Ordering::Release);
         if let Some(lb) = self.loopback.take() {
             let _ = delete_kevent(self.kq.as_raw_fd(), lb.raw_fd() as usize, libc::EVFILT_READ);
         }
@@ -1124,7 +1131,7 @@ impl OwodReactor {
         }
     }
 
-    fn execute_actions(&mut self, actions: Vec<RouteAction>, now: Instant) {
+    pub(crate) fn execute_actions(&mut self, actions: Vec<RouteAction>, now: Instant) {
         for action in actions {
             match action {
                 RouteAction::HandshakeCompleted {
@@ -1174,6 +1181,15 @@ impl OwodReactor {
                     req_id,
                     result,
                 } => {
+                    let newly_registered_service =
+                        if result.get("registered") == Some(&Value::Bool(true)) {
+                            result
+                                .get("service_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        } else {
+                            None
+                        };
                     if let Some(conn) = self.peers.get_mut(&conn_id) {
                         conn.inflight_from_peer = conn.inflight_from_peer.saturating_sub(1);
                     }
@@ -1183,6 +1199,9 @@ impl OwodReactor {
                         false,
                         now,
                     );
+                    if let Some(svc_id) = newly_registered_service {
+                        self.retry_cold_start_invokes_for(&svc_id, now);
+                    }
                 }
                 RouteAction::ReplyErr {
                     conn_id,
@@ -1312,6 +1331,17 @@ impl OwodReactor {
                     deadline_ms,
                 } => {
                     self.begin_drain(target_version, reason, deadline_ms, now);
+                }
+                RouteAction::ColdStartAndRetryInvoke {
+                    conn_id,
+                    req_id,
+                    service_id,
+                    params_val,
+                    manifest,
+                } => {
+                    self.exec_cold_start_and_retry_invoke(
+                        conn_id, req_id, service_id, params_val, manifest, now,
+                    );
                 }
                 RouteAction::ComponentStart {
                     conn_id,
@@ -1645,6 +1675,8 @@ impl OwodReactor {
             );
         }
 
+        self.expire_cold_start_invokes(now);
+
         // 3. Close idle lazy loopback session back to 0 TCP ports.
         if let Some(ref lb) = self.loopback
             && lb.is_idle_expired(now)
@@ -1744,7 +1776,7 @@ fn delete_kevent(kq: RawFd, ident: usize, filter: i16) -> Result<(), CtlError> {
     apply_kevents(kq, &[ev])
 }
 
-fn trigger_wake(kq: RawFd) {
+pub(crate) fn trigger_wake(kq: RawFd) {
     let ev = libc::kevent {
         ident: WAKE_IDENT,
         filter: libc::EVFILT_USER,

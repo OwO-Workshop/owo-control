@@ -115,7 +115,7 @@ Per [`CHARTER.md`](../CHARTER.md) Pillar 2 and [`policies/security.md`](../polic
 
 ## Embedded UI Contract (`[data-owo-embedded="true"]` · Figma Page 08)
 
-Normative visual design: [Figma Page 08 — OwO Speak](https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-9) (`4` frames), [`policies/ui-design-governance.md`](../policies/ui-design-governance.md), and [`design/ui-grid-and-chrome.md`](../design/ui-grid-and-chrome.md).
+Normative visual design: [Figma Page 08 — OwO Speak](https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-9) (`5` frames), [`policies/ui-design-governance.md`](../policies/ui-design-governance.md), and [`design/ui-grid-and-chrome.md`](../design/ui-grid-and-chrome.md).
 
 - **Embedded chrome (`html[data-owo-embedded="true"]`):** Hides `.owo-topbar`, collapses `.owo-sidebar` into a single `32px` inline tab strip (`--owo-subnav-height: 32px`), and inherits host theme CSS variables with zero per-app chrome overrides and zero MCP visual overrides.
 - **Locked 4-Tab Layout (`Transcript · Overview · Settings · Permissions` — starts on `Transcript`):**
@@ -123,6 +123,24 @@ Normative visual design: [Figma Page 08 — OwO Speak](https://www.figma.com/des
   2. **`Overview`** — Active dictation/meeting engine health, local model status, and vault summary.
   3. **`Settings`** — Dictation hotkey, glossary/snippets, and retention preferences.
   4. **`Permissions`** — Microphone, System Audio, and Accessibility TCC status with 1-click daemon-raised grant requests.
+
+### Floating Dictation Pill — All 11 `HudState` States (Figma Page 08 · Frame 05)
+
+Normative pill spec: [Page 08 Frame 05 — Floating Dictation Pill — All 11 States (120Hz Metal HUD)](https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=224-361) ([offline PNG](../design/figma/frames/08-05-floating-dictation-pill-all-11-states.png)). Active capsule is `148 × 32 pt` (`r = 16 pt`, `4 pt` pad, `24 pt` `×`/`✓` circles, `80 × 28 pt` Metal SDF canvas); condensed idle capsule is `56 × 12 pt` (`r = 6 pt`, `0.16 s` CoreAnimation resize, `18 pt` Dock clearance).
+
+| `HudState` | Shader Mode | Accent / Border (OwO Brass) | Refresh Budget | Buttons | Trigger & Transition |
+|---|---:|---|---|---|---|
+| `Hidden` | `0` | `#7C5CFF` Idle Violet / `#262930` | `0 Hz · 0 mW` | None | `HudEvent::Hide` or `resting_pill_enabled = false`; panel `orderOut` |
+| `Resting` | `8` | `#C8A86B` Satin Brass / `#262930` | `0 Hz · 0 mW` | Click → Start | Persistent `56×12 pt` idle capsule; click expands (`0.16 s`) → `Starting` |
+| `Starting` | `9` | `#8DB4FF` Starlight / `#8DB4FF` @ 42% | `120 Hz` | `×` Cancel | Audio/ASR warmup; procedural SDF ticking clock (`>= 300 ms`) → `Listening` |
+| `Listening` | `1` | `#39C5CF` Telemetry Cyan / `#262930` | `120 Hz` | `×` · `✓` | `Fn` hold or double-tap lock; 8-band live Metal SDF bars → `Processing` |
+| `CommandListening` | `7` | `#C8A86B` Satin Brass / `#C8A86B` @ 65% | `120 Hz` | `×` · `✓` | `Fn+Cmd` Command Mode listening; Brass border + bars → `Processing` |
+| `Processing` | `2` | `#E3B341` Working Amber / `#C8A86B` @ 34% | `120 Hz` | `×` Cancel | Local ASR/LLM cleanup; traveling Amber wave → `Committed` or `Error` |
+| `MeetingRecording` | `3` | `#39C5CF` Cyan / `#C8A86B` @ 55% | `120 Hz` | `×` · `✓` | Dual-channel `Me` + `Others` Process Tap; Cyan bands in Brass border |
+| `MeetingDetected` | `10` | `#C8A86B` Satin Brass / `#C8A86B` @ 55% | `120 Hz` | `×` Snooze · `✓` Start | Auto meeting prompt with calm breathing Brass wave → `MeetingRecording` |
+| `Committed` | `4` | `#56D364` Status Green / `#56D364` @ 55% | `120 Hz` | Auto `600 ms` | Procedural SDF checkmark + green bloom (`600 ms`) → `Resting` / `Hidden` |
+| `Error` | `5` | `#FF6A5C` Alert Coral / `#FF6A5C` @ 65% | `120 Hz` | `×` · `2500 ms` | Permission, dead-tap, or injection alert; fast Coral wave (`2500 ms`) → Idle |
+| `Sleeping` | `6` | `#282A5C` Indigo / `#7C5CFF` @ 32% | `120 Hz` | `×` Cancel | Low-power suspended visual breath; `ReturnToIdle` drops to `0 Hz` `Resting` |
 
 ---
 

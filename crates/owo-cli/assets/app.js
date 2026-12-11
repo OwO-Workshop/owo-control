@@ -651,6 +651,41 @@
     }
   }
 
+  async function controlComponent(serviceId, action) {
+    const endpoint = action === 'restart' ? '/api/component/restart' : '/api/component/start';
+    try {
+      await window.OwOUI.call(endpoint, { service_id: serviceId });
+      window.OwOUI.toast(`${action === 'restart' ? 'Restarted' : 'Started'} ${serviceId}`, 'ok');
+      await refreshAll();
+    } catch (err) {
+      window.OwOUI.toast(err.message || `Failed to ${action} ${serviceId}`, 'error');
+    }
+  }
+
+  function renderBundleSurface(container, prod) {
+    const toolbar = el('div', 'owo-row owo-bundle-toolbar');
+    const badge = prod.status_badge || 'stopped';
+    toolbar.appendChild(el('span', pillClass(badge), badge.toUpperCase()));
+    if (prod.health_summary) {
+      toolbar.appendChild(el('span', 'owo-muted', prod.health_summary));
+    }
+    const isRunning = badge === 'running' || badge === 'busy' || badge === 'degraded';
+    toolbar.appendChild(
+      makeButton(isRunning ? 'Restart' : 'Start', 'owo-btn owo-btn-sm', () =>
+        controlComponent(prod.service_id, isRunning ? 'restart' : 'start')
+      )
+    );
+    container.appendChild(toolbar);
+
+    const token = window.OwOUI && typeof window.OwOUI.getToken === 'function' ? window.OwOUI.getToken() : null;
+    const hashSuffix = token ? `#t=${encodeURIComponent(token)}` : '';
+    const frame = el('iframe', 'owo-bundle-frame');
+    frame.src = `/${encodeURIComponent(prod.surface)}?embedded=1${hashSuffix}`;
+    frame.title = prod.label || prod.surface;
+    frame.setAttribute('loading', 'eager');
+    container.appendChild(frame);
+  }
+
   function renderProductSurface(container, productId) {
     const status = state.status || {};
     const discovery = status.discovery || {};
@@ -663,7 +698,7 @@
       const fbBadge = fbMode === 'invalid' ? 'integrity failed' : 'bundle missing';
       const fbKind = fbMode === 'invalid' ? 'insecure' : 'idle';
       const fbMsg = fbMode === 'invalid'
-        ? 'OwO Hardware bundle failed pinned version or SHA-256 integrity verification. Showing read-only local status card.'
+        ? 'OwO Hardware bundle failed SemVer or SHA-256 integrity verification. Showing read-only local status card.'
         : 'OwO Hardware bundle is not installed. Showing read-only local status card. Install OwO Hardware or set OWO_HARDWARE_BUNDLE_DIR to enable Terminal and Pad controls.';
       const fbCard = makeCard('OwO Hardware Bundle (Fallback)', fbBadge, fbKind);
       fbCard.body.appendChild(el('p', 'owo-muted', fbMsg));
@@ -671,6 +706,10 @@
     }
 
     const { card, body } = makeCard(`Local 0600 AF_UNIX Status (${productId})`, productId, 'read-only');
+    const actionRow = el('div', 'owo-row');
+    actionRow.appendChild(makeButton('Start', 'owo-btn owo-btn-sm', () => controlComponent(productId, 'start')));
+    actionRow.appendChild(makeButton('Restart', 'owo-btn owo-btn-sm', () => controlComponent(productId, 'restart')));
+    body.appendChild(actionRow);
     if (allSockets.length === 0) {
       body.appendChild(el('div', 'owo-empty', 'No local sockets discovered.'));
     } else {
@@ -681,8 +720,21 @@
         left.appendChild(el('strong', '', sock.service));
         left.appendChild(el('code', '', sock.socket_path));
         row.appendChild(left);
-        const stateLabel = sock.reachable ? 'live' : sock.exists && !sock.permissions_ok ? 'insecure' : 'offline';
-        row.appendChild(el('span', pillClass(stateLabel), stateLabel));
+        const stateKind = sock.reachable
+          ? 'live'
+          : sock.exists && !sock.permissions_ok
+            ? 'insecure'
+            : sock.exists
+              ? 'error'
+              : 'stopped';
+        const stateLabel = sock.reachable
+          ? 'live'
+          : sock.exists && !sock.permissions_ok
+            ? 'insecure'
+            : sock.exists
+              ? 'stale socket'
+              : 'stopped';
+        row.appendChild(el('span', pillClass(stateKind), stateLabel));
         list.appendChild(row);
       }
       body.appendChild(list);
@@ -738,6 +790,7 @@
     renderConsoleDrawer,
     refreshAll,
     stagePolicyEnable,
+    controlComponent,
     copyTranscriptText,
     unwrapServicePayload,
     renderProductSurface,
@@ -823,7 +876,9 @@
         break;
       default: {
         const dynProd = productsList().find((p) => p.surface === state.surface || p.service_id === state.surface);
-        if (dynProd && dynProd.source === 'manifest') {
+        if (dynProd && dynProd.panel_kind === 'bundle' && !document.documentElement.dataset.owoBundleFallback) {
+          renderBundleSurface(main, dynProd);
+        } else if (dynProd && dynProd.source === 'manifest') {
           surfacesPanel.renderDynamicManifestProductSurface(main, dynProd);
         } else {
           renderProductSurface(main, state.surface);

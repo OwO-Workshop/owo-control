@@ -45,7 +45,8 @@ pub use manifest::{
     UiSurfaceManifest, default_component_share_dirs, default_manifest_app_dirs,
     discover_component_manifests, discover_component_manifests_in_dirs, load_app_bundle_manifest,
     load_share_manifest, parse_and_validate_manifest_json, read_manifest_file_safe,
-    verify_codesign_strict, verify_manifest_dir_safe,
+    resolve_share_manifest_relative_path, share_manifest_install_prefix, verify_codesign_strict,
+    verify_manifest_dir_safe,
 };
 pub use model::{
     ActionDecision, AgentProfile, HardwareConfig, HarnessConfig, HarnessWorkspaceConfig,
