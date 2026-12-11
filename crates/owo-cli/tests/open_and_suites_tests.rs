@@ -391,7 +391,30 @@ fn owo_open_suite_standalone_fallback_and_fail_closed_denial() -> Result<(), Box
     assert!(urls[1].as_str().is_some_and(|u| u.contains("/maker#t=")));
     assert!(urls[2].as_str().is_some_and(|u| u.contains("/print#t=")));
 
-    // 2. Security/policy denial from owod MUST fail closed without falling back to browser tabs.
+    // 2. Built-in `game` suite (`pixel`/`engine` not installed) degrades cleanly with empty urls.
+    let out_game = env
+        .owo_cmd()
+        .args([
+            "open",
+            "game",
+            "--detach",
+            "--no-open",
+            "--idle-timeout-secs",
+            "1",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        out_game.status.success(),
+        "owo open game fallback failed: {}",
+        String::from_utf8_lossy(&out_game.stderr)
+    );
+    let payload_game: Value = serde_json::from_str(String::from_utf8(out_game.stdout)?.trim())?;
+    assert_eq!(payload_game["opened_in"], json!("none"));
+    assert_eq!(payload_game["suite"], json!("game"));
+    assert_eq!(payload_game["urls"], json!([]));
+
+    // 3. Security/policy denial from owod MUST fail closed without falling back to browser tabs.
     let env_deny = OpenTestEnv::new("suitedeny")?;
     let (_seen, server) = spawn_mock_owod(&env_deny.runtime_dir, true)?;
     let out_deny = env_deny

@@ -13,8 +13,8 @@ use crate::ctl_client::{
 };
 use crate::discovery::discover_validated_manifests;
 use crate::ui_api::{dynamic_surfaces_from_manifests, require_signed_components_in};
-use crate::ui_guard::{UiTarget, unknown_surface_error};
-use crate::ui_http::{open_standalone_surfaces, run_ui_command};
+use crate::ui_guard::{UiTarget, is_allowed_surface, unknown_surface_error};
+use crate::ui_http::{StandaloneSuiteOptions, open_standalone_surfaces, run_ui_command};
 
 const DEFAULT_IDLE_SECS: u64 = 600;
 const MUX_OPEN_SUITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -48,10 +48,17 @@ pub fn try_open_suite_in_mux(
         let validated = validate_suite_workspace(ws).map_err(|e| e.to_string())?;
         args.insert("workspace".to_owned(), Value::String(validated));
     }
-    if let Some(folder) = folder_name
-        && !folder.trim().is_empty()
-    {
-        args.insert("folder_name".to_owned(), Value::String(folder.to_owned()));
+    if let Some(folder) = folder_name {
+        if folder.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("suite folder_name must not contain control characters".to_string());
+        }
+        let trimmed = folder.trim();
+        if trimmed.len() > 64 {
+            return Err("suite folder_name must be at most 64 bytes".to_string());
+        }
+        if !trimmed.is_empty() {
+            args.insert("folder_name".to_owned(), Value::String(trimmed.to_owned()));
+        }
     }
 
     let owod_res = connect_owod_client(runtime_dir, client_name, origin, MUX_OPEN_SUITE_TIMEOUT)
@@ -194,17 +201,25 @@ pub fn run_open_command(
             return Ok(());
         }
 
-        let surfaces = suite_standalone_surfaces(&suite_def.sessions);
+        let manifests =
+            discover_validated_manifests(app_search_dirs, require_signed_components_in(config_dir));
+        let dynamic_surfaces = dynamic_surfaces_from_manifests(&manifests);
+        let surfaces: Vec<String> = suite_standalone_surfaces(&suite_def.sessions)
+            .into_iter()
+            .filter(|s| is_allowed_surface(s, &dynamic_surfaces))
+            .collect();
         return open_standalone_surfaces(
             config_dir,
             runtime_dir,
             app_search_dirs,
             &normalized,
             &surfaces,
-            detach,
-            no_open,
-            as_json,
-            idle_secs,
+            StandaloneSuiteOptions {
+                detach,
+                no_open,
+                as_json,
+                idle_secs,
+            },
         );
     }
 

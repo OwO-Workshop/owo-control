@@ -76,17 +76,17 @@ pub fn is_valid_suite_slug(slug: &str) -> bool {
 
 /// Validates a suite workspace path/identifier against `owo.schema.json` constraints.
 pub fn validate_suite_workspace(raw: &str) -> Result<String, ConfigError> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(ConfigError::InvalidPath {
+            path: raw.to_string(),
+            reason: "suite workspace must not contain control characters".to_string(),
+        });
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 256 {
         return Err(ConfigError::InvalidPath {
             path: raw.to_string(),
             reason: "suite workspace must be 1..=256 bytes".to_string(),
-        });
-    }
-    if trimmed.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
-        return Err(ConfigError::InvalidPath {
-            path: raw.to_string(),
-            reason: "suite workspace must not contain control characters".to_string(),
         });
     }
     validate_no_traversal(Path::new(trimmed))?;

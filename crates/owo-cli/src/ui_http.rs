@@ -559,28 +559,35 @@ pub fn run_ui_command(
     server.serve()
 }
 
+/// Launch options for opening standalone suite UI surfaces on one loopback server.
+#[derive(Debug, Clone, Copy)]
+pub struct StandaloneSuiteOptions {
+    pub detach: bool,
+    pub no_open: bool,
+    pub as_json: bool,
+    pub idle_secs: u64,
+}
+
 /// Opens one or more standalone UI surfaces for a workspace suite on a single loopback server.
-#[allow(clippy::too_many_arguments)]
 pub fn open_standalone_surfaces(
     config_dir: &Path,
     runtime_dir: &Path,
     app_search_dirs: &[PathBuf],
     suite_slug: &str,
     surfaces: &[String],
-    detach: bool,
-    no_open: bool,
-    as_json: bool,
-    idle_secs: u64,
+    opts: StandaloneSuiteOptions,
 ) -> Result<(), String> {
     let Some(first) = surfaces.first() else {
-        if as_json {
+        if opts.as_json {
             let text = serde_json::to_string(&json!({
                 "opened_in": "none",
                 "suite": suite_slug,
                 "urls": [],
             }))
             .map_err(|e| e.to_string())?;
-            println!("{text}");
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "{text}").map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())?;
         } else {
             println!(
                 "Suite '{suite_slug}' has no standalone UI surfaces to open (OwO Mux is not running)."
@@ -593,22 +600,23 @@ pub fn open_standalone_surfaces(
         eprintln!("owo open: config bootstrap skipped: {err}");
     }
 
-    if detach {
+    if opts.detach {
         let first_target = UiTarget {
             surface: first.clone(),
             path: None,
         };
         let (port, first_url) =
-            spawn_detached_loopback(config_dir, runtime_dir, &first_target, idle_secs)?;
+            spawn_detached_loopback(config_dir, runtime_dir, &first_target, opts.idle_secs)?;
         let token = first_url
             .split_once("#t=")
             .map(|(_, tok)| tok)
-            .unwrap_or_default();
+            .filter(|tok| !tok.is_empty())
+            .ok_or_else(|| "detached ui server readiness url missing session token".to_string())?;
         let urls: Vec<String> = surfaces
             .iter()
             .map(|s| format!("http://127.0.0.1:{port}/{s}#t={token}"))
             .collect();
-        finish_suite_browser_launch(suite_slug, port, &urls, no_open, as_json)?;
+        finish_suite_browser_launch(suite_slug, port, &urls, opts.no_open, opts.as_json)?;
         return Ok(());
     }
 
@@ -617,9 +625,9 @@ pub fn open_standalone_surfaces(
         runtime_dir.to_path_buf(),
         app_search_dirs.to_vec(),
     );
-    let server = UiLoopbackServer::bind_ephemeral(state, Duration::from_secs(idle_secs))?;
+    let server = UiLoopbackServer::bind_ephemeral(state, Duration::from_secs(opts.idle_secs))?;
     let urls: Vec<String> = surfaces.iter().map(|s| server.url_for_surface(s)).collect();
-    finish_suite_browser_launch(suite_slug, server.port(), &urls, no_open, as_json)?;
+    finish_suite_browser_launch(suite_slug, server.port(), &urls, opts.no_open, opts.as_json)?;
     server.serve()
 }
 
