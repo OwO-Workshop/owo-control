@@ -275,3 +275,56 @@ fn service_tool_def_safety_kill_switch_defaults_false_and_roundtrips() -> Result
     assert_eq!(rt, ks);
     Ok(())
 }
+
+#[test]
+fn launchd_socket_activation_peer_policy_and_connect_fail_closed() -> Result<(), Box<dyn Error>> {
+    // Only macOS launchd (UID 0, PID 1) qualifies for client-side socket-activation peer acceptance.
+    assert!(owo_ipc::is_launchd_socket_activation_peer(0, 1));
+    assert!(!owo_ipc::is_launchd_socket_activation_peer(0, 2));
+    assert!(!owo_ipc::is_launchd_socket_activation_peer(0, 0));
+    assert!(!owo_ipc::is_launchd_socket_activation_peer(0, -1));
+    assert!(!owo_ipc::is_launchd_socket_activation_peer(501, 1));
+    assert!(!owo_ipc::is_launchd_socket_activation_peer(501, 501));
+
+    // Live same-UID 0600 socket in 0700 dir succeeds through connect_verified_ctl_with_policy.
+    let tmp = ShortTempDir::new("lchd")?;
+    let sock_path = tmp.path.join("ctl.sock");
+    let listener = UnixIpcListener::bind(&sock_path)?;
+    let accept_handle = thread::spawn(move || listener.accept_verified().map(|_| ()));
+
+    let (_stream, peer) = owo_ipc::connect_verified_ctl_with_policy(
+        &sock_path,
+        Duration::from_secs(2),
+        &owo_ctl::PeerAuthPolicy::default(),
+    )?;
+    // SAFETY: `geteuid()` is thread-safe and infallible.
+    let my_uid = unsafe { libc::geteuid() };
+    assert_eq!(peer.euid, my_uid);
+    assert_eq!(peer.pid, std::process::id() as i32);
+    let _ = accept_handle.join();
+
+    // Wrong-mode (0644) and symlinked sockets MUST fail closed before connecting.
+    let bad_sock = tmp.path.join("bad.sock");
+    let _bad_listener = UnixIpcListener::bind(&bad_sock)?;
+    fs::set_permissions(&bad_sock, fs::Permissions::from_mode(0o644))?;
+    assert!(matches!(
+        owo_ipc::connect_verified_ctl_with_policy(
+            &bad_sock,
+            Duration::from_secs(1),
+            &owo_ctl::PeerAuthPolicy::default(),
+        ),
+        Err(owo_ctl::CtlError::InsecurePermissions { .. })
+    ));
+
+    let link_sock = tmp.path.join("link.sock");
+    symlink(&bad_sock, &link_sock)?;
+    assert!(matches!(
+        owo_ipc::connect_verified_ctl_with_policy(
+            &link_sock,
+            Duration::from_secs(1),
+            &owo_ctl::PeerAuthPolicy::default(),
+        ),
+        Err(owo_ctl::CtlError::SymlinkRefused(_))
+    ));
+    Ok(())
+}

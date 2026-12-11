@@ -363,11 +363,12 @@ fn run_single_session<T: HardwareTransport, H: VialHidTransport>(
     reconnect: &mut ReconnectMachine,
 ) -> Result<(), CtlError> {
     reconnect.on_connect_start();
-    let mut client = CtlClient::connect_with_policy(
+    let (stream, peer) = owo_ipc::connect_verified_ctl_with_policy(
         &config.owod_socket_path,
         CONNECT_TIMEOUT,
         &config.peer_policy,
     )?;
+    let mut client = CtlClient::from_stream(stream, peer);
     reconnect.on_transport_connected();
 
     let hello = HelloParams {

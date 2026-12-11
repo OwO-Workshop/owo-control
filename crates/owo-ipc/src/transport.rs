@@ -11,7 +11,7 @@ use std::time::Duration;
 pub use owo_ctl::MAX_SUN_PATH_BYTES;
 
 use crate::error::IpcError;
-use crate::peer::{PeerCredentials, verify_peer};
+use crate::peer::{PeerCredentials, verify_client_peer_with_policy, verify_peer};
 
 static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
@@ -251,12 +251,34 @@ impl Drop for UnixIpcListener {
     }
 }
 
+/// Connects to a verified `0600` `AF_UNIX` socket (inside a verified `0700` user-owned parent dir),
+/// sets `SO_NOSIGPIPE` and timeouts, and authenticates the listening peer — permitting macOS
+/// `launchd` socket activation (`peer_euid == 0 && LOCAL_PEERPID == 1`) on the client side only.
+pub fn connect_verified_ctl_with_policy(
+    path: &Path,
+    timeout: Duration,
+    policy: &owo_ctl::PeerAuthPolicy,
+) -> Result<(UnixStream, owo_ctl::VerifiedPeer), owo_ctl::CtlError> {
+    owo_ctl::verify_socket_file(path)?;
+    let stream = UnixStream::connect(path)
+        .map_err(|err| owo_ctl::CtlError::io(format!("connect {}", path.display()), err))?;
+    owo_ctl::set_nosigpipe(stream.as_raw_fd())?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|err| owo_ctl::CtlError::io("set_read_timeout", err))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|err| owo_ctl::CtlError::io("set_write_timeout", err))?;
+    let peer = verify_client_peer_with_policy(stream.as_raw_fd(), policy)?;
+    Ok((stream, peer))
+}
+
 /// Connects to a verified `0600` `AF_UNIX` socket and verifies peer credentials before returning.
 pub fn connect_verified(
     path: &Path,
     timeout: Duration,
 ) -> Result<(UnixStream, PeerCredentials), IpcError> {
-    owo_ctl::connect_verified(path, timeout)
+    connect_verified_ctl_with_policy(path, timeout, &owo_ctl::PeerAuthPolicy::default())
         .map(|(stream, peer)| (stream, PeerCredentials::from(peer)))
         .map_err(|err| IpcError::from_ctl_with_path(err, path))
 }
@@ -280,37 +302,109 @@ pub fn activate_launchd_socket(name: &str) -> Result<UnixListener, IpcError> {
     let mut fds_ptr: *mut libc::c_int = std::ptr::null_mut();
     let mut cnt: usize = 0;
 
-    // SAFETY: `c_name` is NUL-terminated; `fds_ptr` and `cnt` are valid out-pointers.
-    let rc = unsafe { launch_activate_socket(c_name.as_ptr(), &mut fds_ptr, &mut cnt) };
-    if rc != 0 {
-        return Err(IpcError::Io {
-            path: PathBuf::from(name),
-            source: std::io::Error::from_raw_os_error(rc),
-        });
-    }
-    if fds_ptr.is_null() || cnt == 0 {
-        if !fds_ptr.is_null() {
-            // SAFETY: `fds_ptr` was allocated by `launch_activate_socket` and must be freed with `free`.
-            unsafe { libc::free(fds_ptr.cast::<libc::c_void>()) };
+    // SAFETY: `c_name` is NUL-terminated; `fds_ptr` and `cnt` are valid out-pointers for
+    // `launch_activate_socket`. Any returned `fds_ptr` buffer is freed with `libc::free`, extra
+    // descriptors are closed, and ownership of `slice[0]` transfers to `UnixListener::from_raw_fd`.
+    unsafe {
+        let rc = launch_activate_socket(c_name.as_ptr(), &mut fds_ptr, &mut cnt);
+        if rc != 0 {
+            return Err(IpcError::Io {
+                path: PathBuf::from(name),
+                source: std::io::Error::from_raw_os_error(rc),
+            });
         }
-        return Err(IpcError::InvalidPath {
-            path: name.to_owned(),
-            reason: "launch_activate_socket returned zero file descriptors".into(),
-        });
-    }
-
-    // SAFETY: `fds_ptr` points to `cnt >= 1` valid descriptors allocated by libSystem; ownership of
-    // `first` transfers to `UnixListener::from_raw_fd`.
-    let listener = unsafe {
+        if fds_ptr.is_null() || cnt == 0 {
+            if !fds_ptr.is_null() {
+                libc::free(fds_ptr.cast::<libc::c_void>());
+            }
+            return Err(IpcError::InvalidPath {
+                path: name.to_owned(),
+                reason: "launch_activate_socket returned zero file descriptors".into(),
+            });
+        }
         let slice = std::slice::from_raw_parts(fds_ptr, cnt);
         let first = slice[0];
         for &extra in &slice[1..] {
             libc::close(extra);
         }
         libc::free(fds_ptr.cast::<libc::c_void>());
-        UnixListener::from_raw_fd(first)
+        Ok(UnixListener::from_raw_fd(first))
+    }
+}
+
+/// macOS-only client-side verification for `launchd` (UID 0, PID 1) socket-activated listeners.
+#[cfg(target_os = "macos")]
+pub(crate) fn verify_launchd_peer_macos(
+    fd: std::os::fd::RawFd,
+    expected_uid: u32,
+) -> Result<owo_ctl::VerifiedPeer, owo_ctl::CtlError> {
+    const LOCAL_PEERPID: libc::c_int = 0x002;
+    const LOCAL_PEERTOKEN: libc::c_int = 0x006;
+
+    let mut peer_uid: libc::uid_t = 0;
+    let mut peer_gid: libc::gid_t = 0;
+    let mut pid_val: libc::pid_t = 0;
+    let mut pid_len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let mut token_val: owo_ctl::AuditToken = [0u32; 8];
+    let mut token_len = std::mem::size_of::<owo_ctl::AuditToken>() as libc::socklen_t;
+
+    // SAFETY: All out-pointers (`peer_uid`, `peer_gid`, `pid_val`, `token_val`) and length
+    // arguments match the exact Darwin ABI sizes for `getpeereid`, `LOCAL_PEERPID`, and
+    // `LOCAL_PEERTOKEN` (`audit_token_t` = `[u32; 8]`).
+    let (eid_rc, pid_rc, tok_rc) = unsafe {
+        let eid = libc::getpeereid(fd, &mut peer_uid, &mut peer_gid);
+        let pid = libc::getsockopt(
+            fd,
+            libc::SOL_LOCAL,
+            LOCAL_PEERPID,
+            (&mut pid_val as *mut libc::pid_t).cast::<libc::c_void>(),
+            &mut pid_len,
+        );
+        let tok = libc::getsockopt(
+            fd,
+            libc::SOL_LOCAL,
+            LOCAL_PEERTOKEN,
+            token_val.as_mut_ptr().cast::<libc::c_void>(),
+            &mut token_len,
+        );
+        (eid, pid, tok)
     };
-    Ok(listener)
+
+    if eid_rc != 0 {
+        return Err(owo_ctl::CtlError::PeerAuth(format!(
+            "getpeereid() failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    if pid_rc != 0 || pid_len as usize != std::mem::size_of::<libc::pid_t>() || pid_val <= 0 {
+        return Err(owo_ctl::CtlError::PeerAuth(format!(
+            "LOCAL_PEERPID failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    if !crate::peer::is_launchd_socket_activation_peer(peer_uid, pid_val) {
+        return Err(owo_ctl::CtlError::PeerUidMismatch {
+            peer_uid,
+            expected_uid,
+        });
+    }
+    if tok_rc != 0 || token_len as usize != std::mem::size_of::<owo_ctl::AuditToken>() {
+        return Err(owo_ctl::CtlError::PeerAuth(format!(
+            "mandatory LOCAL_PEERTOKEN failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    owo_ctl::validate_audit_token_fields(&token_val, 0, Some(peer_gid), Some(pid_val))?;
+
+    Ok(owo_ctl::VerifiedPeer {
+        euid: peer_uid,
+        egid: peer_gid,
+        pid: pid_val,
+        pidversion: token_val[7] as i32,
+        audit_token: token_val,
+        code_signing: None,
+        origin: owo_ctl::CallerOrigin::LocalCli,
+    })
 }
 
 /// Non-macOS stub for [`activate_launchd_socket`].

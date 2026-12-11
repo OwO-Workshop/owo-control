@@ -346,7 +346,9 @@ pub(crate) fn connect_owod_client(
     timeout: Duration,
 ) -> Result<CtlClient<UnixStream>, CtlError> {
     let sock_path = resolve_owod_socket_path(runtime_dir)?;
-    let mut client = CtlClient::connect(&sock_path, timeout)?;
+    let (stream, peer) =
+        owo_ipc::connect_verified_ctl_with_policy(&sock_path, timeout, &PeerAuthPolicy::default())?;
+    let mut client = CtlClient::from_stream(stream, peer);
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
         protocol_version: PROTOCOL_VERSION,
@@ -491,8 +493,12 @@ pub fn connect_owod(cfg: &OwodClientConfig) -> OwodOutcome<CtlClient<UnixStream>
 fn connect_once(
     cfg: &OwodClientConfig,
 ) -> Result<(CtlClient<UnixStream>, owo_ctl::HelloResult), CtlError> {
-    let mut client =
-        CtlClient::connect_with_policy(&cfg.socket_path, cfg.connect_timeout, &cfg.auth_policy)?;
+    let (stream, peer) = owo_ipc::connect_verified_ctl_with_policy(
+        &cfg.socket_path,
+        cfg.connect_timeout,
+        &cfg.auth_policy,
+    )?;
+    let mut client = CtlClient::from_stream(stream, peer);
     let hello = build_hello_params(&cfg.expected_version);
     let hello_res = client.handshake(&hello)?;
     if hello_res.protocol_compat == Some(ProtocolCompat::Incompatible) {
